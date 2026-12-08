@@ -31,6 +31,9 @@ namespace cgmli {
         bool addStates(const MultiFrame& frame, const backend::StateEstimate& prediction,
             const ImuMeasurementDeque& imu, std::string& error);
         bool addState(const backend::StateEstimate& prediction, std::string& error);
+        bool initializeGravityDirection(const Eigen::Vector3d& direction,double sigmaRad,std::string& error) {
+            return backend_.initializeGravityDirection(direction,sigmaRad,error);
+        }
         bool applyFrontendUpdate(StateId id,const std::optional<kinematics::Transformation>& T_WB,
             const std::vector<KeypointIdentifier>& rejected,std::string& error) {
             return backend_.applyFrontendUpdate(id,T_WB,rejected,error);
@@ -48,6 +51,10 @@ namespace cgmli {
         bool setCameraTimeOffsetBounds(double lower, double upper, std::string& error) {
             return backend_.configureParameter({backend::BlockKind::CameraTimeOffset, 0}, true,
                 Eigen::VectorXd::Constant(1, lower), Eigen::VectorXd::Constant(1, upper), error);
+        }
+        bool setLidarTimeOffsetBounds(double lower,double upper,std::string& error) {
+            return backend_.configureParameter({backend::BlockKind::LidarTimeOffset,0},true,
+                Eigen::VectorXd::Constant(1,lower),Eigen::VectorXd::Constant(1,upper),error);
         }
         bool addLandmark(LandmarkId id, const KeypointIdentifier& anchor, std::optional<double> inverseDepth,
             std::string& error, const backend::ObservationOptions& options = {});
@@ -93,6 +100,7 @@ namespace cgmli {
         size_t numLandmarks() const { return backend_.window().landmarks().size(); }
         bool getObservedIds(StateId id, std::set<StateId>& ids) const;
         StateId mostOverlappedStateId(StateId id) const;
+            backend::SolveReport refineFrontendState(StateId id,int iterations,int threads,bool initialized) { return backend_.refineFrontendState(id,iterations,threads,initialized); }
         backend::StepReport optimize(std::optional<backend::MarginalizationPolicy> policy = std::nullopt,
             const backend::CalibrationUpdatePolicy& calibration = {}, const backend::SolutionValidator& validator = {},
             const backend::MapCommitGates& mapGates = {}, const backend::SolveBudget& budget = {});

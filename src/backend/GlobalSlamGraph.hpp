@@ -26,6 +26,7 @@ public:
     MapPointVector mapPoints() const;
     std::vector<kinematics::Transformation> cameraExtrinsics() const;
     bool lastLoopClosed() const { return lastLoopClosed_; }
+    const Eigen::Vector3d& gravityDirection() const { return gravityDirection_; }
 private:
     class PlaceIndex;
     std::unique_ptr<PlaceIndex> places_;
@@ -67,5 +68,6 @@ private:
     bool lastLoopClosed_=false;
     bool bundleAdjusted_=false;
     std::map<StateId,SpeedAndBias> bundleSpeedBias_;
+    Eigen::Vector3d gravityDirection_=Eigen::Vector3d::UnitZ();
 };
 } }

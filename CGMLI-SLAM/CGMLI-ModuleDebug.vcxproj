@@ -1,4 +1,4 @@
-<?xml version='1.0' encoding='utf-8'?>
+﻿<?xml version='1.0' encoding='utf-8'?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" DefaultTargets="Build">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -17,10 +17,13 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ClInclude Include="..\src\lidar\HashMapCapacity.hpp" />
+    <ClInclude Include="..\src\pipeline\RuntimeStationarity.hpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>
     <Keyword>Win32Proj</Keyword>
+    <PreferredToolArchitecture Condition="'$(Platform)'=='x64'">x64</PreferredToolArchitecture>
     <ProjectGuid>{6458ECBD-927C-4BDB-BCAC-4B2C8E1D253C}</ProjectGuid>
     <RootNamespace>CGMLIModuleDebug</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
@@ -216,6 +219,7 @@
     <ClInclude Include="..\src\backend\BackendProblem.hpp" />
     <ClCompile Include="..\src\backend\BackendTypes.cpp" />
     <ClInclude Include="..\src\backend\BackendTypes.hpp" />
+    <ClInclude Include="..\src\backend\GravityDirection.hpp" />
     <ClCompile Include="..\src\backend\FixedLagBackend.cpp" />
     <ClInclude Include="..\src\backend\FixedLagBackend.hpp" />
     <ClCompile Include="..\src\backend\LeftSE3Manifold.cpp" />
@@ -320,6 +324,12 @@
     <ClInclude Include="..\src\pipeline\StateOutput.hpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\src\lidar\LidarFrontend.cpp" />
+    <ClCompile Include="..\src\lidar\LocalMap.cpp" />
+    <ClInclude Include="..\src\lidar\LidarFrontend.hpp" />
+    <ClInclude Include="..\src\lidar\LocalMap.hpp" />
+    <ClCompile Include="..\src\lidar\PointCloud.cpp" />
+    <ClInclude Include="..\src\lidar\PointCloud.hpp" />
     <ClCompile Include="..\src\offline\HiltiBinReader.cpp" />
     <ClInclude Include="..\src\offline\HiltiBinReader.hpp" />
     <ClCompile Include="..\src\offline\HiltiDatasetReader.cpp" />
@@ -343,5 +353,16 @@
     <ClCompile Include="..\src\debug\ModuleDebug.cpp" />
     <ClInclude Include="..\src\debug\ModuleDebug.hpp" />
     <ClInclude Include="..\src\debug\ModuleDebugArtifacts.hpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\lidar\Deskew.cpp" />
+    <ClCompile Include="..\src\lidar\PointPlaneFactor.cpp" />
+    <ClCompile Include="..\src\lidar\HierarchicalHashMap.cpp" />
+    <ClInclude Include="..\src\lidar\DeskewMath.hpp" />
+    <ClInclude Include="..\src\lidar\HashVoxelMath.hpp" />
+    <ClInclude Include="..\src\lidar\HashVoxelStorage.hpp" />
+    <ClInclude Include="..\src\lidar\HierarchicalHashMap.hpp" />
+    <ClInclude Include="..\src\lidar\CudaHashMap.hpp" />
+    <CudaCompile Include="..\src\lidar\CudaHashMap.cu" Condition="'$(CgmliCudaOrb)'=='true'" />
   </ItemGroup>
 </Project>

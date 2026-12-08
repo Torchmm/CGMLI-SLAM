@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <opencv2/core.hpp>
+#include <lidar/PointCloud.hpp>
 
 namespace cgmli { namespace offline {
 
@@ -19,7 +20,9 @@ struct HiltiTopics {
     // Camera IDs must use this same order in the selected estimator calibration.
     std::array<std::string,4> cameras{{"/oak_cam_front/left/image_raw", "/oak_cam_left/left/image_raw",
         "/oak_cam_rear/left/image_raw", "/oak_cam_right/left/image_raw"}};
+    size_t cameraCount=4; // Active prefix, in calibration order.
     std::string imu="/imu/data", lidar="/rslidar_points";
+    bool readCameras=true,requireLidar=true;
 };
 struct ReadLimits {
     uint64_t maximumMetadataBytes=16*1024*1024, maximumPayloadBytes=256*1024*1024;
@@ -48,12 +51,8 @@ struct ImuSample {
     std::array<double,3> gyro{}, acceleration{};
     // Quaternion/covariance are preserved, never used as a fabricated pose prior.
 };
-struct CloudField { std::string name; uint32_t offset=0, datatype=0, count=0; };
-struct LidarPoint {
-    float x=0, y=0, z=0, intensity=0;
-    uint16_t ring=0;
-    int64_t timestampNs=0; // Absolute point time, not the scan header or a float32 epoch.
-};
+using CloudField=lidar::CloudField;
+using LidarPoint=lidar::Point;
 struct LidarScan {
     int64_t timestampNs=0, bagNs=0, firstPointNs=0, lastPointNs=0;
     std::string topic, frameId;
@@ -81,6 +80,7 @@ public:
     HiltiBinReader(const std::filesystem::path&,const HiltiTopics& = {},const ReadLimits& = {});
     const std::vector<RecordIndex>& records() const { return records_; }
     const std::array<std::vector<size_t>,4>& cameras() const { return cameras_; }
+    size_t cameraCount() const { return topics_.readCameras?topics_.cameraCount:0; }
     const std::vector<size_t>& imu() const { return imu_; }
     const std::vector<size_t>& lidar() const { return lidar_; }
     const IndexStatistics& statistics() const { return statistics_; }
@@ -108,11 +108,11 @@ private:
 
 struct ImagePacketIndex {
     int64_t timestampNs=0, firstImageNs=0, lastImageNs=0;
-    std::array<int64_t,4> imageTimestampNs{}; // Original exposure midpoints, in camera-ID order.
+    std::array<int64_t,4> imageTimestampNs{}; // Original header times; active prefix in camera-ID order.
     std::vector<size_t> records;
 };
 struct ImageGroupingStatistics {
-    size_t unmatchedImages=0; // Images excluded because no complete four-camera bundle was found.
+    size_t unmatchedImages=0; // Images excluded because no complete configured-camera bundle was found.
     int64_t maxBundleSpanNs=0,maxCameraOffsetNs=0;
 };
 // Match one unused image per camera within a bounded midpoint-time span. Incomplete

@@ -11,8 +11,9 @@
 | `imu_parameters` | IMU 使用开关、`T_BS`、连续噪声密度、偏置随机游走、初始偏置先验、重力及缩放 | 四个噪声参数取官方值；其余工程设定有单独注释 |
 | `frontend_parameters` | ORB 数量、金字塔、FAST/Hamming 门限、关键帧视差/运动门限及线程设置 | 填写可供调试的初值，保留默认 GravityCameraAware/SparseBox 路径 |
 | `estimator_parameters` | 滑窗规模、优化预算、健康检查、重试、回环和最终 BA 开关 | 默认保留 10 帧，先运行局部 VIO，关闭回环和最终 BA |
-| `output_parameters` | 可视化开关 | 结构体默认关闭，当前用户调试配置已开启；`display_matches: true` 统一开启特征、同帧匹配、时序匹配和重投影调试图 |
-| `lidar_reference` | LiDAR 到 IMU 的 `T_SL` 及时间约定 | 官方外参，仅留参考，不启用点云融合 |
+| `output_parameters` | 可视化开关 | 结构体默认关闭，当前用户调试配置已开启；`display_matches: true` 显示最多四路相机的 feature tracks |
+| `slam_mode` | `vio`、`lio` 或 `lvio` | 默认 `vio` |
+| `lidar` | LiDAR 到 IMU 的 `T_SL`、固定时偏和体素/因子设置 | `lio` 和 `lvio` 使用 |
 
 ## 相机编号和坐标约定
 
@@ -52,7 +53,9 @@
 
 ## LiDAR
 
-官方 `calibration_lidar.yaml` 的 `T_here_imu0` 同样需要取逆才能得到 `T_SL`。该值已存入 `lidar_reference`。此节不被 `ViParametersReader` 当成活动的 `lidar:` 节读取；当前 VIO 应用只读取 LiDAR 扫描元数据并计数，跳过未使用的点云载荷，尚未接入 LIO。读取器默认完整解码及 `--inspect` 仍保留；未来接入 LIO 时需启用完整点云。非均匀垂直扫描的角分辨率没有编造数值。
+官方 `calibration_lidar.yaml` 的 `T_here_imu0` 取逆得到 `T_SL`，已存入 `lidar`。在 Hilti 配置中只需修改 `slam_mode`。自定义 `lio` 配置可省略 `cameras`、`camera_parameters` 和 `frontend_parameters`。`td_lidar_s` 默认 `0.0`，`point_ring_capacity` 默认 `500000`。需要在线估计时可独立开启 `lidar.online_calibration.do_extrinsics` 和 `estimate_td_lidar`。详见 [LiDAR 前端](../src/lidar/README.md)。
+
+离线回放时可在 `output_parameters` 下设置 `display_lidar: true` 打开 SlamViz 的局部点云地图、当前扫描和点到面匹配图层。该选项在 `lio` 和 `lvio` 下生效。Hilti 离线配置使用 `lvio`，同时显示来自估计器的四路 feature tracks。
 
 ## 调用和静态核对
 
@@ -83,3 +86,23 @@ python config/tools/check_hilti_config.py
 ## v15种子接纳与晋升
 
 `keyframe_only_new_landmarks`已删除。使用 `require_keyframe_anchor_for_promotion: true` 限制rho的参考，非关键帧仍保留种子。`max_tracking_seeds: 1000` 控制全rig新种子接纳，`seed_max_untracked_seconds: 0.5`清理失跟纯种子；两者独立于成熟点预算，设0分别关闭额外上限/超时。超时按数据时间而非运行耗时，持续跟踪的种子不按出生年龄过期。已消费或有活跃优化证据的身份不被此清理路径删除。
+
+## 启动静止确认
+
+按用户最新要求，启动仅使用 IMU 判断静止，已取消激光几何确认、对应后台核查和 `startup_require_lidar_stationarity` 参数。
+
+取最近约 0.5 秒 IMU，要求覆盖至少 0.4 秒、至少 10 个样本，时间戳和采样间隔有效；检查加速度波动、角速度波动、平均角速度和重力模长差。通过后进行重力对齐，速度置零，陀螺零偏取角速度均值，加计零偏取 `a0`。日志 `[Init][IMU]` 保留检测量和拒绝原因。
+
+IMU 统计量无法唯一排除恒定加速度或匀速运动，应使用真实静止的启动片段。之前的 0.2 m/s² 是构造反例，未被认定为实测启动加速度。本次取消激光启动检查没有改变后端点面因子或地图模型，也不代表 Z 漂移已解决。
+
+## 重力方向联合状态
+
+`imu_parameters.estimate_gravity_direction: true` 启用一个全局 S² 重力方向变量：存储三维单位向量，优化两个自由度。模长始终由 `g` 指定；Quad-Easy 保持 9.622，Hilti 保持 9.81。`sigma_gravity_direction_rad: 0.1` 是初始化方向的局部角度标准差，单位为弧度。未提供开关的旧配置默认关闭，保持旧的固定方向模型。
+
+方向与姿态、速度、陀螺零偏、加计零偏共同进入 IMU 因子和滑窗优化。移出旧帧时仍保留该全局变量，历史先验保存完整的交叉信息，不按帧重置方向或将其交叉列清零。Quad-Easy 启用 `preserve_lidar_information: true`，使被移出帧的有效激光信息也参与同一次联合边缘化。Hilti 维持原来的 `false`：对照回放中恢复历史固定地图激光信息会导致后段失配，此问题尚未解决；关闭该选项仍保留重力与 IMU 状态的联合历史交叉项。SECOND_NEW 的原始 IMU 拼接、超长区间抑制和零偏触发的重新积分沿用原有机制。
+
+内部地图使用固定坐标系 M；动力学减去 `g * direction_M`，物理重力则为其负值。预测、CPU/CUDA 去畸变和点面因子读取同一接受状态。公开轨迹、速度、地图、当前点云、平面和法向统一转到重力向上的坐标系；更新方向时会重发历史轨迹，最终 CSV 也用同一个最终参考方向。传感器坐标系中的零偏和角速度不旋转。
+
+日志 `[GravityDirection]` 记录方向、固定模长及倾角；`[GravityPrior]` 每 30 帧记录是否保留重力列，以及它与姿态、速度、两类零偏的先验交叉块范数。非零交叉项说明信息确实进入历史先验，其大小本身不代表估计一定准确。GPU 四参数 IMU 打包格式不接受新增状态，此类 IMU 和包含 S² 的历史先验由完整的主机因子求值，CUDA 点云地图及去畸变仍可使用。
+
+建模借鉴 [FAST-LIO 的联合 S² 状态与动力学 Jacobian](https://github.com/hku-mars/FAST_LIO/blob/main/include/use-ikfom.hpp)；本工程通过滑窗的联合边缘化保留历史信息。当前实现允许修正整张地图相对重力的共同倾斜，尚未显式优化每个历史平面或每个建图参考帧的几何误差。

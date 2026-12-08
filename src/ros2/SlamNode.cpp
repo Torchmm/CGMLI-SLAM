@@ -1,4 +1,5 @@
 #include "ImageSynchronizer.hpp"
+#include "RosVisualizationOutput.hpp"
 #include <common/ViParametersReader.hpp>
 #include <pipeline/ThreadedSlam.hpp>
 
@@ -8,17 +9,16 @@
 #include <cv_bridge/cv_bridge.h>
 #endif
 #include <builtin_interfaces/msg/time.hpp>
-#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
 #include <glog/logging.h>
 
 #include <cmath>
 #include <condition_variable>
 #include <deque>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,38 +51,44 @@ public:
         const auto config = declare_parameter<std::string>("estimator_config", "");
         const auto topics = declare_parameter<std::vector<std::string>>("camera_topics", std::vector<std::string>{});
         const auto imuTopic = declare_parameter<std::string>("imu_topic", "/imu/data");
+        const auto lidarTopic = declare_parameter<std::string>("lidar_topic", "/rslidar_points");
         const auto odomTopic = declare_parameter<std::string>("odom_topic", "odom");
+        const auto mapTopic = declare_parameter<std::string>("map_points_topic", "map_points");
+        const auto lidarMapTopic = declare_parameter<std::string>("lidar_map_topic", "");
+        const auto lidarMatchesTopic = declare_parameter<std::string>("lidar_matches_topic", "");
         const auto vocabulary = declare_parameter<std::string>("vocabulary_path", "");
-        worldFrame_ = declare_parameter<std::string>("world_frame", "odom");
-        imuFrame_ = declare_parameter<std::string>("imu_frame", "imu_link");
+        const auto worldFrame = declare_parameter<std::string>("world_frame", "odom");
+        const auto imuFrame = declare_parameter<std::string>("imu_frame", "imu_link");
         const auto cameraDepth = declare_parameter<int64_t>("camera_queue_size", 8);
-        if (config.empty() || imuTopic.empty() || odomTopic.empty() || worldFrame_.empty() ||
-            imuFrame_.empty() || cameraDepth < 1 || cameraDepth > 100)
+        if (config.empty() || imuTopic.empty() || odomTopic.empty() || worldFrame.empty() ||
+            imuFrame.empty() || cameraDepth < 1 || cameraDepth > 100)
             throw std::invalid_argument("Set estimator_config and valid topics, frames and camera_queue_size (1..100)");
 
         ViParametersReader reader(config);
-        if (!reader.getParameters(parameters_) || !parameters_.imu.use ||
-            topics.size() != parameters_.nCameraSystem.numCameras())
-            throw std::invalid_argument("Estimator YAML must enable IMU and camera_topics must follow its camera order");
+        if (!reader.getParameters(parameters_) || !parameters_.imu.use)
+            throw std::invalid_argument("Estimator YAML must enable IMU");
+        const bool visual=usesVision(parameters_.mode);
+        if(visual && topics.size()!=parameters_.nCameraSystem.numCameras())
+            throw std::invalid_argument("camera_topics must follow the estimator camera order");
         std::set<std::string> uniqueTopics;
-        for (size_t i = 0; i < topics.size(); ++i) {
+        for (size_t i = 0; visual && i < topics.size(); ++i) {
             if (!parameters_.nCameraSystem.cameraType(i).isUsed) continue;
             if (topics[i].empty() || !uniqueTopics.insert(topics[i]).second)
                 throw std::invalid_argument("Enabled cameras require distinct nonempty topics");
             cameraIndices_.push_back(i);
         }
         const double tolerance = parameters_.camera.timestamp_tolerance;
-        if (cameraIndices_.empty() || !std::isfinite(tolerance) || tolerance < 0 || tolerance > 0.05)
+        if (visual && (cameraIndices_.empty() || !std::isfinite(tolerance) || tolerance < 0 || tolerance > 0.05))
             throw std::invalid_argument("Enable at least one camera and set timestamp_tolerance in [0, 0.05] seconds");
-        synchronizer_.emplace(cameraIndices_.size(), uint64_t(std::llround(tolerance * nsPerSecond)), size_t(cameraDepth));
+        if(visual) synchronizer_.emplace(cameraIndices_.size(), uint64_t(std::llround(tolerance * nsPerSecond)), size_t(cameraDepth));
 
         parameters_.output.display_matches = false;
         parameters_.output.display_overhead = false;
-        estimator_ = std::make_unique<ThreadedSlam>(parameters_, vocabulary);
-        odometry_ = create_publisher<nav_msgs::msg::Odometry>(odomTopic, rclcpp::QoS(10));
-        estimator_->setOptimisedGraphCallback([this](const State& state, const TrackingState&, auto, auto) {
-            publishOdometry(state);
-        });
+        parameters_.output.display_lidar = false;
+        const bool lidar=usesLidar(parameters_.mode);
+        auto visualization = std::make_shared<RosVisualizationOutput>(*this,odomTopic,mapTopic,
+            lidar?lidarMapTopic:"",lidar?lidarMatchesTopic:"",worldFrame,imuFrame);
+        estimator_ = std::make_unique<ThreadedSlam>(parameters_, vocabulary, std::move(visualization));
         auto imageQos = rclcpp::SensorDataQoS();
         imageQos.keep_last(size_t(cameraDepth));
         for (size_t i = 0; i < cameraIndices_.size(); ++i) {
@@ -93,8 +99,16 @@ public:
         auto imuQos = rclcpp::SensorDataQoS();
         imuQos.keep_last(1000);
         imu_ = create_subscription<Imu>(imuTopic, imuQos, [this](Imu::ConstSharedPtr imu) { receiveImu(*imu); });
-        RCLCPP_INFO(get_logger(), "IMU <- %s, odometry -> %s, image synchronization tolerance %.3f ms",
-            imu_->get_topic_name(), odometry_->get_topic_name(), tolerance * 1000);
+        if(usesLidar(parameters_.mode)) {
+            if(lidarTopic.empty()) throw std::invalid_argument("Active lidar configuration requires lidar_topic");
+            auto lidarQos=rclcpp::SensorDataQoS();
+            lidarQos.keep_last(4);
+            cloud_=create_subscription<sensor_msgs::msg::PointCloud2>(lidarTopic,lidarQos,
+                [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) { receiveCloud(*cloud); });
+            RCLCPP_INFO(get_logger(), "LiDAR <- %s",cloud_->get_topic_name());
+        }
+        RCLCPP_INFO(get_logger(), "IMU <- %s, image synchronization tolerance %.3f ms",
+            imu_->get_topic_name(), tolerance * 1000);
         worker_ = std::thread(&SlamNode::process, this);
     }
 
@@ -112,6 +126,29 @@ public:
     bool failed() const { return failed_; }
 
 private:
+    void receiveCloud(const sensor_msgs::msg::PointCloud2& cloud) {
+        const auto stamp=nanoseconds(cloud.header.stamp);
+        if(!stamp) {
+            RCLCPP_WARN_THROTTLE(get_logger(),throttleClock_,5000,"Invalid LiDAR scan header stamp");
+            return;
+        }
+        try {
+            std::vector<lidar::CloudField> fields;
+            for(const auto& field:cloud.fields) fields.push_back({field.name,field.offset,field.datatype,field.count});
+            const lidar::CloudLayout layout{cloud.width,cloud.height,cloud.point_step,cloud.row_step,cloud.is_bigendian};
+            size_t invalid=0;
+            auto points=lidar::decodePoints(layout,fields,cloud.data,int64_t(*stamp),1000000,invalid);
+            if(invalid)
+                RCLCPP_WARN_THROTTLE(get_logger(),throttleClock_,5000,"Skipped %zu invalid LiDAR points",invalid);
+            if(estimator_->addLidarScan(int64_t(*stamp),std::move(points)) && parameters_.mode==SlamMode::Lio) {
+                { std::lock_guard<std::mutex> lock(mutex_); dirty_=true; }
+                wake_.notify_one();
+            }
+        } catch(const std::exception& e) {
+            RCLCPP_WARN_THROTTLE(get_logger(),throttleClock_,5000,"LiDAR scan rejected: %s",e.what());
+        }
+    }
+
     struct ImuSample {
         uint64_t stamp;
         Eigen::Vector3d acceleration, gyro;
@@ -224,41 +261,12 @@ private:
         if (failed_ && rclcpp::ok()) rclcpp::shutdown();
     }
 
-    void publishOdometry(const State& state) {
-        if (!rclcpp::ok()) return;
-        const uint64_t stamp = state.timestamp.toNSec();
-        if (stamp / nsPerSecond > uint64_t(std::numeric_limits<int32_t>::max())) return;
-        nav_msgs::msg::Odometry msg;
-        msg.header.stamp.sec = int32_t(stamp / nsPerSecond);
-        msg.header.stamp.nanosec = uint32_t(stamp % nsPerSecond);
-        msg.header.frame_id = worldFrame_;
-        msg.child_frame_id = imuFrame_;
-        const auto& p = state.T_WS.r();
-        const auto q = state.T_WS.q();
-        msg.pose.pose.position.x = p.x();
-        msg.pose.pose.position.y = p.y();
-        msg.pose.pose.position.z = p.z();
-        msg.pose.pose.orientation.x = q.x();
-        msg.pose.pose.orientation.y = q.y();
-        msg.pose.pose.orientation.z = q.z();
-        msg.pose.pose.orientation.w = q.w();
-        const Eigen::Vector3d velocity = q.conjugate() * state.v_W;
-        msg.twist.twist.linear.x = velocity.x();
-        msg.twist.twist.linear.y = velocity.y();
-        msg.twist.twist.linear.z = velocity.z();
-        msg.twist.twist.angular.x = state.omega_S.x();
-        msg.twist.twist.angular.y = state.omega_S.y();
-        msg.twist.twist.angular.z = state.omega_S.z();
-        odometry_->publish(msg);
-    }
-
     ViParameters parameters_;
     std::vector<size_t> cameraIndices_;
     std::optional<Synchronizer> synchronizer_;
-    std::string worldFrame_, imuFrame_;
     rclcpp::Clock throttleClock_{RCL_STEADY_TIME};
-    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_;
     rclcpp::Subscription<Imu>::SharedPtr imu_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
     std::vector<rclcpp::Subscription<Image>::SharedPtr> images_;
     std::mutex mutex_;
     std::condition_variable wake_;

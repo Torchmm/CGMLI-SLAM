@@ -392,7 +392,8 @@ namespace cgmli {
             out.success=true; return out;
         }
         bool BackendOptimizer::statisticalGate(const std::vector<GateEntry>& entries,size_t& rejected,std::string& error,int threads,
-            ResidualStatisticsArray* evaluated,ResidualStatisticsArray* admitted,double* statisticsMs) const {
+            ResidualStatisticsArray* evaluated,ResidualStatisticsArray* admitted,double* statisticsMs,
+            std::vector<FactorId>* rejectedLidar) const {
             // Evaluate the sensor's whitened residual directly, before applying Huber/Cauchy.
             // Otherwise robust attenuation could hide a statistically implausible measurement.
             // Evaluation failure/nonfinite residual aborts the solve rather than inventing a cost.
@@ -456,6 +457,7 @@ namespace cgmli {
                 if(decisions[i]==1) {
                     auto& f=*entries[i].factor;
                     f.lifecycle=FactorLifecycle::Rejected; f.reason="whitened pre-loss NIS gate"; ++rejected;
+                    if(rejectedLidar && f.kind==FactorKind::Lidar) rejectedLidar->push_back(f.id);
                 }
             }
             const auto quantiles=[](ResidualStatisticsArray* target,std::array<std::vector<double>,5>& samples) {
@@ -553,6 +555,7 @@ namespace cgmli {
             budget.timeSeconds=std::min(0.008,requested.timeSeconds.value_or(options_.maxSolverTimeSeconds));
             budget.numThreads=std::min(2,requested.numThreads.value_or(options_.numThreads));
             budget.cameraRotationOnly=false;
+            budget.lidarRotationOnly=false;
             budget.calibrationBlockViolation={};
             out=optimizeImpl(local,hasSupport,budget,false,observations,latest);
             out.lightweightOldImu=oldNis;
@@ -666,12 +669,13 @@ namespace cgmli {
                 auto& s=statistics[3]; s.factors=1; s.components=r.size(); s.squaredNorm=r.squaredNorm();
                 s.maxNis=s.medianNis=s.p95Nis=s.squaredNorm; s.robustCost=0.5*s.squaredNorm; return std::isfinite(s.squaredNorm);
             };
-            const auto gate=[&](size_t& rejected,ResidualStatisticsArray& evaluated,double& phaseMs,ResidualStatisticsArray* admitted=nullptr) {
+            const auto gate=[&](size_t& rejected,ResidualStatisticsArray& evaluated,double& phaseMs,
+                 std::vector<FactorId>& rejectedLidar,ResidualStatisticsArray* admitted=nullptr) {
                 const auto beginning=std::chrono::steady_clock::now();
                 // Explicit refresh at graph values: the last Ceres trial need not
                 // be the accepted state. Never reuse loss-corrected residuals.
                 gateVisualCache.PrepareForEvaluation(false,true);
-                const bool valid=statisticalGate(gateEntries,rejected,out.message,numThreads,&evaluated,admitted,&out.residualStatisticsMs);
+                const bool valid=statisticalGate(gateEntries,rejected,out.message,numThreads,&evaluated,admitted,&out.residualStatisticsMs,&rejectedLidar);
                 const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-beginning).count();
                 phaseMs+=elapsed; out.gatingMs+=elapsed;
                 out.gateVisualPrepareMs=gateVisualCache.posePrepareMs+gateVisualCache.cameraPrepareMs
@@ -680,7 +684,7 @@ namespace cgmli {
             };
             out.preNisSkipped=requested.skipPreNis;
             if (!requested.skipPreNis) {
-                if (!gate(out.preRejected,out.preGateResiduals,out.preNisMs,&out.preSolveResiduals)) return rollback(out.message);
+                if (!gate(out.preRejected,out.preGateResiduals,out.preNisMs,out.lidarPreRejected,&out.preSolveResiduals)) return rollback(out.message);
                 const auto statisticsStarted=std::chrono::steady_clock::now();
                 if(!priorStatistics(out.preGateResiduals)) return rollback("invalid historical prior residual statistics");
                 out.preSolveResiduals[3]=out.preGateResiduals[3]; out.residualStatisticsValid=true;
@@ -787,11 +791,13 @@ namespace cgmli {
                                         9,std::vector<int>{3,4,5,6,7,8});
                                 problem.SetManifold(block.value.data(),workspace->velocityManifold.get());
                             }
-                            if (requested.cameraRotationOnly && k.kind == BlockKind::CameraExtrinsic && !block.constant) {
+                            if (!block.constant && ((requested.cameraRotationOnly && k.kind==BlockKind::CameraExtrinsic)
+                                || (requested.lidarRotationOnly && k.kind==BlockKind::LidarExtrinsic))) {
                                 // Only this Ceres problem uses the restricted tangent. The graph,
                                 // marginalizer and FEJ prior keep the canonical six-dimensional tangent.
-                                workspace->rigRotationManifold = std::make_unique<detail::SolveWorkspace::RigRotationManifold>(
-                                    ::ceres::SubsetManifold(3, {0, 1, 2}), LeftSO3Manifold());
+                                if(!workspace->rigRotationManifold)
+                                    workspace->rigRotationManifold = std::make_unique<detail::SolveWorkspace::RigRotationManifold>(
+                                        ::ceres::SubsetManifold(3, {0, 1, 2}), LeftSO3Manifold());
                                 problem.SetManifold(block.value.data(), workspace->rigRotationManifold.get());
                             }
                         }
@@ -1053,7 +1059,7 @@ namespace cgmli {
                 // Remove live outliers even when there is no time to refit. Window
                 // maintenance archives them BEFORE any marginalization linearization.
                 ResidualStatisticsArray survivingResiduals;
-                if (!gate(rejected,out.postSolveResiduals,out.postNisMs,&survivingResiduals)) return rollback(out.message);
+                if (!gate(rejected,out.postSolveResiduals,out.postNisMs,out.lidarPostRejected,&survivingResiduals)) return rollback(out.message);
                 const auto postStatisticsStarted=std::chrono::steady_clock::now();
                 if(!priorStatistics(out.postSolveResiduals)) return rollback("invalid optimized historical prior residual statistics");
                 out.residualStatisticsValid=true;

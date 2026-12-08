@@ -76,37 +76,6 @@ RecordIndex header(const std::array<uint8_t,32>& bytes,uint64_t offset) {
     result.sensorNs=scalar<int64_t>(bytes.data()+8,false); result.bagNs=scalar<int64_t>(bytes.data()+16,false);
     result.payloadBytes=scalar<uint64_t>(bytes.data()+24,false); return result;
 }
-size_t fieldBytes(uint32_t datatype) {
-    switch(datatype) {
-    case 1: case 2: return 1;
-    case 3: case 4: return 2;
-    case 5: case 6: case 7: return 4;
-    case 8: return 8;
-    default: fail("unsupported PointField datatype");
-    }
-}
-double pointScalar(const uint8_t* point,const CloudField& field,bool bigEndian) {
-    const auto data=point+field.offset;
-    switch(field.datatype) {
-    case 1: return scalar<int8_t>(data,bigEndian);
-    case 2: return scalar<uint8_t>(data,bigEndian);
-    case 3: return scalar<int16_t>(data,bigEndian);
-    case 4: return scalar<uint16_t>(data,bigEndian);
-    case 5: return scalar<int32_t>(data,bigEndian);
-    case 6: return scalar<uint32_t>(data,bigEndian);
-    case 7: return scalar<float>(data,bigEndian);
-    case 8: return scalar<double>(data,bigEndian);
-    default: fail("unsupported point scalar");
-    }
-}
-int64_t pointTime(double seconds) {
-    // Robot timestamp is an absolute FLOAT64 second count. Never reduce this to
-    // float32 or cast seconds to an integer before multiplying by 1e9.
-    const long double ns=static_cast<long double>(seconds)*1000000000.0L;
-    if(!std::isfinite(seconds) || seconds<0 || ns>=static_cast<long double>(std::numeric_limits<int64_t>::max()))
-        fail("invalid absolute LiDAR point time");
-    return int64_t(std::round(ns));
-}
 }
 
 struct HiltiBinReader::RawRecord { RecordIndex index; YAML::Node metadata; std::vector<uint8_t> payload; };
@@ -116,9 +85,13 @@ HiltiBinReader::HiltiBinReader(const std::filesystem::path& path,const HiltiTopi
     if(path.extension()==".partial") fail("conversion is incomplete; select finalized data.bin");
     if(!limits.maximumMetadataBytes || !limits.maximumPayloadBytes || !limits.maximumRecords
         || !limits.maximumImagePixels || !limits.maximumScanPoints) fail("invalid read limits");
-    std::set<std::string> selected(topics.cameras.begin(),topics.cameras.end());
-    if(selected.size()!=4 || selected.count("") || topics.imu.empty() || topics.lidar.empty()
-        || selected.count(topics.imu) || selected.count(topics.lidar) || topics.imu==topics.lidar) fail("topics must identify four distinct cameras, an IMU and a LiDAR");
+    std::set<std::string> selected;
+    if(topics.readCameras) {
+        if(topics.cameraCount<1 || topics.cameraCount>topics.cameras.size()) fail("camera count must be between one and four");
+        selected.insert(topics.cameras.begin(),topics.cameras.begin()+topics.cameraCount);
+    }
+    if((topics.readCameras && selected.size()!=topics.cameraCount) || selected.count("") || topics.imu.empty() || topics.lidar.empty()
+        || selected.count(topics.imu) || selected.count(topics.lidar) || topics.imu==topics.lidar) fail("topics must identify distinct active cameras, an IMU and a LiDAR");
     const bool directory=std::filesystem::is_directory(path_);
     const auto receipt=(directory?path_:path_.parent_path())/"summary.json";
     YAML::Node summary;
@@ -132,7 +105,10 @@ HiltiBinReader::HiltiBinReader(const std::filesystem::path& path,const HiltiTopi
         selected.insert(topics.imu); selected.insert(topics.lidar);
         const auto root=std::filesystem::canonical(path_);
         for(const auto& topic:selected) {
-            if(!summary["topic_files"][topic]) fail("summary is missing selected topic: "+topic);
+            if(!summary["topic_files"][topic]) {
+                if(topic==topics_.lidar && !topics_.requireLidar) continue;
+                fail("summary is missing selected topic: "+topic);
+            }
             const auto filename=std::filesystem::u8path(summary["topic_files"][topic].as<std::string>());
             // The converter emits flat filenames. Do not follow a manifest path
             // outside its dataset, including an unexpected symlink destination.
@@ -191,8 +167,9 @@ bool HiltiBinReader::indexCsv() {
         if(kind<1 || kind>4 || item.sensorNs<0 || item.offset!=ends[fileId] || item.offset>lengths[fileId]
             || item.recordBytes<32 || item.recordBytes>lengths[fileId]-item.offset
             || item.recordBytes-32>limits_.maximumMetadataBytes+limits_.maximumPayloadBytes) fail("invalid CSV record bounds/order");
-        item.kind=RecordKind(kind); const auto camera=std::find(topics_.cameras.begin(),topics_.cameras.end(),fields[4]);
-        if(camera!=topics_.cameras.end()) {
+        item.kind=RecordKind(kind); const auto cameraEnd=topics_.cameras.begin()+cameraCount();
+        const auto camera=std::find(topics_.cameras.begin(),cameraEnd,fields[4]);
+        if(camera!=cameraEnd) {
             if(item.kind!=RecordKind::Image && item.kind!=RecordKind::CompressedImage) fail("CSV camera kind mismatch");
             item.camera=int(camera-topics_.cameras.begin());
         } else if(item.kind!=(fields[4]==topics_.imu?RecordKind::Imu:RecordKind::PointCloud2)) fail("CSV sensor kind mismatch");
@@ -234,15 +211,16 @@ void HiltiBinReader::index() {
             const auto type=string(metadata,"msgtype"); string(metadata,"frame_id"); integer(metadata,"connection_id");
             ++statistics_.totalRecords; ++statistics_.topicRecords[topic];
             if(statistics_.totalRecords>limits_.maximumRecords) fail("record count exceeds configured memory bound");
-            const auto camera=std::find(topics_.cameras.begin(),topics_.cameras.end(),topic);
-            const bool selected=camera!=topics_.cameras.end() || topic==topics_.imu || topic==topics_.lidar;
+            const auto cameraEnd=topics_.cameras.begin()+cameraCount();
+            const auto camera=std::find(topics_.cameras.begin(),cameraEnd,topic);
+            const bool selected=camera!=cameraEnd || topic==topics_.imu || topic==topics_.lidar;
             if(selected) {
                 if(item.sensorNs<0) fail("selected sensor record has no header timestamp: "+topic);
                 const char* expectedType=item.kind==RecordKind::Image?"sensor_msgs/msg/Image":
                     item.kind==RecordKind::CompressedImage?"sensor_msgs/msg/CompressedImage":
                     item.kind==RecordKind::Imu?"sensor_msgs/msg/Imu":"sensor_msgs/msg/PointCloud2";
                 if(type!=expectedType) fail("selected metadata message type disagrees with record kind");
-                if(camera!=topics_.cameras.end()) {
+                if(camera!=cameraEnd) {
                     if(item.kind!=RecordKind::Image && item.kind!=RecordKind::CompressedImage) fail("camera topic has wrong record kind");
                     item.camera=int(camera-topics_.cameras.begin());
                 } else if(topic==topics_.imu) {
@@ -266,9 +244,9 @@ void HiltiBinReader::index() {
         if(!stream.empty() && records_[stream.back()].sensorNs>=item.sensorNs) fail("duplicate/non-increasing timestamp in a selected topic");
         stream.push_back(i);
     }
-    for(size_t c=0;c<4;++c) if(cameras_[c].empty()) fail("selected camera topic is absent: "+topics_.cameras[c]);
+    for(size_t c=0;c<cameraCount();++c) if(cameras_[c].empty()) fail("selected camera topic is absent: "+topics_.cameras[c]);
     if(imu_.empty()) fail("selected IMU topic is absent: "+topics_.imu);
-    if(lidar_.empty()) fail("selected LiDAR topic is absent: "+topics_.lidar);
+    if(topics_.requireLidar && lidar_.empty()) fail("selected LiDAR topic is absent: "+topics_.lidar);
     statistics_.selectedRecords=records_.size();
     LOG(INFO) << "[Dataset] Sensor index ready; total_records=" << statistics_.totalRecords
         << " selected_records=" << statistics_.selectedRecords << " file_bytes=" << statistics_.fileBytes
@@ -351,47 +329,26 @@ LidarScan HiltiBinReader::readLidar(size_t record,bool decodePoints) {
     result.width=integer(raw.metadata,"width"); result.height=integer(raw.metadata,"height");
     result.pointStep=integer(raw.metadata,"point_step"); result.rowStep=integer(raw.metadata,"row_step");
     result.bigEndian=boolean(raw.metadata,"is_bigendian"); result.dense=boolean(raw.metadata,"is_dense");
-    const uint64_t count=uint64_t(result.width)*result.height;
-    if(!result.height || !result.pointStep || count>limits_.maximumScanPoints
-        || uint64_t(result.rowStep)<uint64_t(result.width)*result.pointStep
-        || uint64_t(result.rowStep)*result.height!=raw.index.payloadBytes) fail("point cloud dimensions/stride mismatch");
+    const lidar::CloudLayout layout{result.width,result.height,result.pointStep,result.rowStep,result.bigEndian};
     const auto fields=raw.metadata["fields"];
     if(!fields.IsSequence() || fields.size()>256) fail("invalid PointCloud2 field table");
-    std::map<std::string,size_t> byName;
-    for(const auto& node:fields) {
-        CloudField field{string(node,"name"),integer(node,"offset"),integer(node,"datatype"),integer(node,"count")};
-        if(!field.count || uint64_t(field.offset)+uint64_t(field.count)*fieldBytes(field.datatype)>result.pointStep
-            || !byName.emplace(field.name,result.fields.size()).second) fail("invalid/duplicate point field");
-        result.fields.push_back(field);
+    for(const auto& node:fields)
+        result.fields.push_back({string(node,"name"),integer(node,"offset"),integer(node,"datatype"),integer(node,"count")});
+    try {
+        if(!decodePoints) {
+            lidar::validateCloudLayout(layout,raw.index.payloadBytes,limits_.maximumScanPoints);
+            lidar::validatePointFields(layout,result.fields);
+            return result;
+        }
+        result.points=lidar::decodePoints(layout,result.fields,raw.payload,result.timestampNs,
+            limits_.maximumScanPoints,result.invalidPoints);
+    } catch(const std::invalid_argument& error) {
+        fail(error.what());
     }
-    const auto required=[&](const char* name)->const CloudField& {
-        const auto it=byName.find(name); if(it==byName.end()) fail(std::string("missing Robot point field: ")+name);
-        const auto& field=result.fields[it->second]; if(field.count!=1) fail("Robot scalar point field has count != 1"); return field;
-    };
-    const auto& x=required("x"); const auto& y=required("y"); const auto& z=required("z");
-    const auto& intensity=required("intensity"); const auto& ring=required("ring"); const auto& timestamp=required("timestamp");
-    if(timestamp.datatype!=8) fail("Robot absolute point timestamp must remain FLOAT64");
-    // A VIO-only consumer needs scan provenance/counts, not unused point values.
-    // Full consumers and --inspect retain payload reading and per-point validation.
-    if(!decodePoints) return result;
-    result.points.reserve(size_t(count));
-    for(uint32_t row=0;row<result.height;++row) for(uint32_t column=0;column<result.width;++column) {
-        const auto point=raw.payload.data()+uint64_t(row)*result.rowStep+uint64_t(column)*result.pointStep;
-        const double px=pointScalar(point,x,result.bigEndian),py=pointScalar(point,y,result.bigEndian),pz=pointScalar(point,z,result.bigEndian);
-        const double value=pointScalar(point,intensity,result.bigEndian),laser=pointScalar(point,ring,result.bigEndian);
-        const double seconds=pointScalar(point,timestamp,result.bigEndian);
-        if(!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || !std::isfinite(value) || !std::isfinite(seconds)) { ++result.invalidPoints; continue; }
-        if(!std::isfinite(laser) || laser<0 || laser>65535 || laser!=std::floor(laser)) fail("invalid LiDAR ring");
-        LidarPoint decoded; decoded.x=float(px); decoded.y=float(py); decoded.z=float(pz); decoded.intensity=float(value);
-        if(!std::isfinite(decoded.x) || !std::isfinite(decoded.y) || !std::isfinite(decoded.z) || !std::isfinite(decoded.intensity)) fail("point cannot be represented in float32");
-        decoded.ring=uint16_t(laser); decoded.timestampNs=pointTime(seconds);
-        // Robot scan header is its last point. Reject a relative-time convention
-        // or clock mismatch instead of silently inventing per-point timing.
-        const long double relative=static_cast<long double>(decoded.timestampNs)-result.timestampNs;
-        if(relative < -1000000000.0L || relative > 2000000.0L) fail("point time is inconsistent with Robot last-point scan header");
-        if(result.points.empty()) result.firstPointNs=result.lastPointNs=decoded.timestampNs;
-        else { result.firstPointNs=std::min(result.firstPointNs,decoded.timestampNs); result.lastPointNs=std::max(result.lastPointNs,decoded.timestampNs); }
-        result.points.push_back(decoded);
+    if(!result.points.empty()) {
+        const auto [first,last]=std::minmax_element(result.points.begin(),result.points.end(),
+            [](const auto& a,const auto& b){ return a.timestampNs<b.timestampNs; });
+        result.firstPointNs=first->timestampNs; result.lastPointNs=last->timestampNs;
     }
     result.originalData=std::move(raw.payload); return result;
 }
@@ -401,8 +358,11 @@ std::vector<ImagePacketIndex> makeImagePackets(const HiltiBinReader& reader,int6
     if(toleranceNs<0 || toleranceNs>50000000) fail("image bundle tolerance must be between 0 and 50 ms");
     std::array<size_t,4> cursors{}; std::vector<ImagePacketIndex> packets; ImageGroupingStatistics result;
     const auto& cameras=reader.cameras(); const auto& records=reader.records();
+    const size_t count=reader.cameraCount();
+    if(!count) fail("image grouping requires selected cameras");
     size_t totalImages=0;
-    for(const auto& camera:cameras) {
+    for(size_t c=0;c<count;++c) {
+        const auto& camera=cameras[c];
         totalImages+=camera.size();
         for(size_t i=1;i<camera.size();++i) {
             // A window smaller than half a stream's frame spacing prevents a
@@ -413,33 +373,36 @@ std::vector<ImagePacketIndex> makeImagePackets(const HiltiBinReader& reader,int6
     }
     for(;;) {
         bool exhausted=false;
-        for(size_t c=0;c<4;++c) exhausted=exhausted || cursors[c]==cameras[c].size();
+        for(size_t c=0;c<count;++c) exhausted=exhausted || cursors[c]==cameras[c].size();
         if(exhausted) break;
         ImagePacketIndex packet;
-        for(size_t c=0;c<4;++c) packet.imageTimestampNs[c]=records[cameras[c][cursors[c]]].sensorNs;
-        packet.firstImageNs=*std::min_element(packet.imageTimestampNs.begin(),packet.imageTimestampNs.end());
-        packet.lastImageNs=*std::max_element(packet.imageTimestampNs.begin(),packet.imageTimestampNs.end());
+        for(size_t c=0;c<count;++c) packet.imageTimestampNs[c]=records[cameras[c][cursors[c]]].sensorNs;
+        const auto timeEnd=packet.imageTimestampNs.begin()+count;
+        packet.firstImageNs=*std::min_element(packet.imageTimestampNs.begin(),timeEnd);
+        packet.lastImageNs=*std::max_element(packet.imageTimestampNs.begin(),timeEnd);
         if(packet.lastImageNs-packet.firstImageNs>toleranceNs) {
             // The oldest images cannot match the newer head of every stream.
             // Advance them to recover after a missing camera frame, without reusing
             // an image or silently emitting a partial camera packet.
-            for(size_t c=0;c<4;++c) if(packet.imageTimestampNs[c]==packet.firstImageNs) ++cursors[c];
+            for(size_t c=0;c<count;++c) if(packet.imageTimestampNs[c]==packet.firstImageNs) ++cursors[c];
             continue;
         }
         int64_t offsetSum=0;
-        for(size_t c=0;c<4;++c) {
+        for(size_t c=0;c<count;++c) {
             offsetSum+=packet.imageTimestampNs[c]-packet.firstImageNs;
             packet.records.push_back(cameras[c][cursors[c]++]);
         }
         // Subtract the epoch first: summing absolute ns would overflow int64 and
         // converting to floating-point seconds would lose sub-microsecond precision.
-        packet.timestampNs=packet.firstImageNs+(offsetSum+2)/4;
+        packet.timestampNs=packet.firstImageNs+(offsetSum+int64_t(count/2))/int64_t(count);
         result.maxBundleSpanNs=std::max(result.maxBundleSpanNs,packet.lastImageNs-packet.firstImageNs);
-        for(const auto time:packet.imageTimestampNs)
+        for(size_t c=0;c<count;++c) {
+            const auto time=packet.imageTimestampNs[c];
             result.maxCameraOffsetNs=std::max(result.maxCameraOffsetNs,std::abs(time-packet.timestampNs));
+        }
         packets.push_back(std::move(packet));
     }
-    result.unmatchedImages=totalImages-4*packets.size();
+    result.unmatchedImages=totalImages-count*packets.size();
     if(statistics) *statistics=result;
     return packets;
 }

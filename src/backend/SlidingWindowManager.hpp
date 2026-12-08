@@ -132,6 +132,7 @@ namespace cgmli {
             /// Failure leaves the live graph/window unchanged under the hook's immutability contract.
             MarginalizationReport marginalize(MarginalizationPolicy policy, const LandmarkReanchorHook& reanchor = {});
             size_t size() const { return order_.size(); }
+            bool migratesTrackedLandmarks() const { return options_.vinsLandmarkMigration; }
             bool needsMarginalization() const { return size() > options_.windowSize; }
             /// Borrowed views for the backend thread only; do not retain them across mutation.
             const BackendGraph& graph() const { return graph_; }
@@ -172,6 +173,10 @@ namespace cgmli {
                 Eigen::Vector3d& point,std::string& error) const;
             bool reanchorOutgoing(StateId outgoing,BackendGraph& graph,LandmarkStore& landmarks,
                 std::vector<LandmarkId>& changed,std::string& error,std::map<LandmarkId,std::string>* reasons=nullptr);
+            // AFTER Schur has removed the old coordinates: initialize fresh ranges
+            // and rebuild surviving measured rays, without transporting a depth prior.
+            bool migrateVinsDepths(const std::vector<LandmarkEstimate>& saved,MarginalizationReport& report,
+                BackendGraph& graph,LandmarkStore& landmarks,const FrameStore& frames,std::string& error);
             /// Prepare redundancy removal on private graph/store copies. Native IMU
             /// edges are replaced, never both replayed and absorbed into the prior.
             bool prepareEviction(MarginalizationReport& report,BackendGraph& graph,LandmarkStore& landmarks,

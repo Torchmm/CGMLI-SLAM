@@ -1,4 +1,4 @@
-<?xml version='1.0' encoding='utf-8'?>
+﻿<?xml version='1.0' encoding='utf-8'?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
   <ItemGroup>
     <Filter Include="源文件">
@@ -43,6 +43,8 @@
     <Filter Include="源文件\pipeline">
       <UniqueIdentifier>{27408857-00b7-41af-a5af-c6ad15f61026}</UniqueIdentifier>
     </Filter>
+    <ClInclude Include="..\src\lidar\HashMapCapacity.hpp" />
+    <ClInclude Include="..\src\pipeline\RuntimeStationarity.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\utils\Duration.cpp">
@@ -247,6 +249,9 @@
       <Filter>源文件\backend</Filter>
     </ClCompile>
     <ClInclude Include="..\src\backend\BackendTypes.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\GravityDirection.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
     <ClCompile Include="..\src\backend\FixedLagBackend.cpp">
@@ -483,6 +488,12 @@
     <Filter Include="源文件\app">
       <UniqueIdentifier>{0d19d79b-fad7-4ae0-9120-5b611eed88ca}</UniqueIdentifier>
     </Filter>
+    <ClCompile Include="..\src\lidar\LidarFrontend.cpp"><Filter>源文件\offline</Filter></ClCompile>
+    <ClCompile Include="..\src\lidar\LocalMap.cpp"><Filter>源文件\offline</Filter></ClCompile>
+    <ClInclude Include="..\src\lidar\LidarFrontend.hpp"><Filter>源文件\offline</Filter></ClInclude>
+    <ClInclude Include="..\src\lidar\LocalMap.hpp"><Filter>源文件\offline</Filter></ClInclude>
+    <ClCompile Include="..\src\lidar\PointCloud.cpp"><Filter>源文件\offline</Filter></ClCompile>
+    <ClInclude Include="..\src\lidar\PointCloud.hpp"><Filter>源文件\offline</Filter></ClInclude>
     <ClCompile Include="..\src\offline\HiltiBinReader.cpp">
       <Filter>源文件\offline</Filter>
     </ClCompile>
@@ -581,5 +592,16 @@
     <ClInclude Include="..\src\debug\ModuleDebugArtifacts.hpp">
       <Filter>Module Debug</Filter>
     </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\lidar\Deskew.cpp" />
+    <ClCompile Include="..\src\lidar\PointPlaneFactor.cpp" />
+    <ClCompile Include="..\src\lidar\HierarchicalHashMap.cpp" />
+    <ClInclude Include="..\src\lidar\DeskewMath.hpp" />
+    <ClInclude Include="..\src\lidar\HashVoxelMath.hpp" />
+    <ClInclude Include="..\src\lidar\HashVoxelStorage.hpp" />
+    <ClInclude Include="..\src\lidar\HierarchicalHashMap.hpp" />
+    <ClInclude Include="..\src\lidar\CudaHashMap.hpp" />
+    <CudaCompile Include="..\src\lidar\CudaHashMap.cu" />
   </ItemGroup>
 </Project>

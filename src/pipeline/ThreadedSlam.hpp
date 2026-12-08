@@ -1,4 +1,5 @@
 #pragma once
+#include <pipeline/RuntimeStationarity.hpp>
 
 #include <atomic>
 #include <exception>
@@ -9,6 +10,8 @@
 #include <backend/GlobalSlamGraph.hpp>
 #include <frontend/Frontend.hpp>
 #include <visualization/ViVisualizer.hpp>
+#include <lidar/LidarFrontend.hpp>
+#include <lidar/LocalMap.hpp>
 #include <utils/ThreadsafeQueue.hpp>
 #include <utils/Timer.hpp>
 
@@ -26,7 +29,8 @@ class ThreadedSlam : public ViInterface {
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     CGMLI_DEFINE_EXCEPTION(Exception,std::runtime_error)
-    ThreadedSlam(ViParameters&,std::string vocabularyPath);
+    ThreadedSlam(ViParameters&,std::string vocabularyPath,
+        std::shared_ptr<ViVisualizer::Output> visualizationOutput={});
     ~ThreadedSlam() override;
     bool addImages(const Time&,const std::map<size_t,cv::Mat>&,
         const std::map<size_t,cv::Mat>& depthImages={}) override final;
@@ -36,26 +40,27 @@ public:
         const std::map<size_t,Time>& originalTimes,const std::map<size_t,cv::Mat>& depthImages={});
     bool addImuMeasurement(const Time&,const Eigen::Vector3d&,const Eigen::Vector3d&) override final;
     bool addLidarMeasurement(const Time&,const Eigen::Vector3d&) override final;
+    bool addLidarScan(int64_t scanEndNs,std::vector<lidar::Point> points);
     bool addDepthMeasurement(const Time&,const cv::Mat&,const std::optional<cv::Mat>& = std::nullopt) override final;
     void setBlocking(bool value) override final { blocking_=value; }
     bool processFrame();
     /// Control-thread diagnostic for replay/drain loops; waiting for IMU still
     /// counts as pending input. A terminal fault quarantines that input while
     /// any previously launched worker still counts. Do not poll from an output worker.
-    bool hasPendingWork() const { return optimizationThread_.joinable() || (!faulted_ && (staged_ || preparedFrame_ || !cameraQueue_.Empty())); }
+    bool hasPendingWork() const { return optimizationThread_.joinable() || (!faulted_ && (staged_ || preparedFrame_ || !epochQueue_.Empty())); }
     /// Input-consumption diagnostic for a single-thread replay producer. A frame
     /// already handed to the backend does not prevent feeding the next image/IMU.
-    bool hasPendingImages() const { return !faulted_ && (preparedFrame_ || !cameraQueue_.Empty()); }
+    bool hasPendingImages() const { return !faulted_ && (preparedFrame_ || !epochQueue_.Empty()); }
     /// A broken physical IMU interval cannot be repaired by retrying an optimizer.
     /// Stop this instance and explicitly initialize a new estimation segment.
     bool hasFatalError() const { return faulted_; }
-    void display(std::map<std::string,cv::Mat>&) override final;
     void stopThreading();
     void setFinalTrajectoryCsvFile(const std::string& path,bool rpg=false) { trajectoryFile_=path; rpg_=rpg; }
     void setMapCsvFile(const std::string& path) { mapFile_=path; }
     void writeFinalTrajectoryCsv();
     void doFinalBa();
     bool saveMap();
+    bool saveLidarMap(const std::string& path);
     // LiDAR/depth submapping remains deferred and reports unavailable.
     bool exportSe2Map() { return false; }
     bool createFinalSe2Map() { return false; }
@@ -69,6 +74,10 @@ private:
     // Standalone regression access permits deterministic failed-solve injection
     // without exposing a production callback that could mutate a running writer.
     friend struct ThreadedSlamRegressionAccess;
+    struct EpochInput {
+        Time timestamp;
+        std::vector<CameraMeasurement> cameras;
+    };
     struct Publication {
         State state{};
         TrackingState tracking{};
@@ -82,6 +91,8 @@ private:
     void cacheFeatureDebug(const MultiFramePtr&);
     void prepareFeatureDebug(const MultiFramePtr&,const FrontendAssociationReport&);
     bool stage(const MultiFramePtr&,const State&);
+    bool stageLidar(ViSlamBackend&,const std::optional<backend::StateEstimate>&,const State&);
+    void commitLidar(const backend::StepReport&);
     void launchOptimization();
     bool waitForOptimization();
     bool finishOptimization();
@@ -95,6 +106,22 @@ private:
         const char* reason="disabled";
     };
     CameraCalibrationDecision cameraCalibrationDecision();
+    struct CalibrationMotion {
+        double angularVariation=0, angularSecondAxis=0, accelerationVariation=0;
+        double velocityVariation=0, translationSpan=0, speed=0;
+        double attitudeSpan=0,leverArmExcitation=0;
+        bool ready=false, rotation=false, timeOffset=false, translation=false;
+    };
+    CalibrationMotion calibrationMotion(bool checkLeverArm=false) const;
+    struct LidarCalibrationDecision {
+        bool rotation=false,timeOffset=false,translation=false;
+        size_t matches=0,timedMatches=0;
+        double attitudeSpan=0,leverArmExcitation=0;
+        const char* reason="disabled";
+    };
+    LidarCalibrationDecision lidarCalibrationDecision() const;
+    lidar::Calibration lidarCalibration() const;
+    void recordLidarCalibration(const LidarCalibrationDecision&,const backend::StepReport&);
     static CameraCalibrationDecision calibrationRetryDecision(CameraCalibrationDecision,
         const std::vector<backend::BlockKey>& rejected);
     void recordCameraCalibration(const CameraCalibrationDecision&, const backend::StepReport&);
@@ -112,8 +139,27 @@ private:
     ViParameters parameters_;
     backend::BackendOptions options_;
     ViSlamBackend estimator_;
-    Frontend frontend_;
-    ViVisualizer visualizer_;
+    std::optional<Frontend> frontend_;
+    std::shared_ptr<ViVisualizer::Output> visualizationOutput_;
+    std::unique_ptr<lidar::Frontend> lidarFrontend_;
+    std::unique_ptr<lidar::LocalMap> lidarMap_;
+    uint64_t startupImuAttempts_=0;
+    bool captureLidarDebug_=false;
+    std::shared_ptr<ViVisualizer::LidarDebugData> lidarViewThisStep_;
+    std::shared_ptr<const std::vector<Eigen::Vector3f>> lidarMapView_;
+    struct LidarInterval {
+        StateId id;
+        Time begin,end;
+        ImuMeasurementDeque imu;
+        std::optional<lidar::MapUpdate> prepared;
+        std::vector<backend::FactorId> factorIds;
+    };
+    std::deque<LidarInterval> lidarIntervals_;
+    std::map<StateId,lidar::PendingMapCommit> pendingLidarMap_;
+    std::vector<StateId> stagedLidar_;
+    StateId scheduledLidarAnchor_;
+    size_t lidarMatchesThisStep_=0,lidarRankThisStep_=0,lidarFactorUpdates_=0,lidarMapCommits_=0,lidarExpired_=0;
+    std::mutex lidarInputMutex_; // Serializes scan ordering with LIO epoch enqueue.
     std::unique_ptr<backend::GlobalSlamGraph> global_;
     std::atomic_bool blocking_{false},shutdown_{false},stopping_{false},faulted_{false};
     // Input callbacks may have independent producers. Keep diagnostic counters
@@ -121,13 +167,12 @@ private:
     std::atomic<uint64_t> droppedCameraPackets_{0},droppedImuSamples_{0};
     uint64_t startupImageDrops_=0,imuCoverageWaits_=0; // Control-thread diagnostics only.
     std::thread optimizationThread_,publishingThread_,visualizationThread_;
-    threadsafe::Queue<std::vector<CameraMeasurement>> cameraQueue_;
+    threadsafe::Queue<EpochInput> epochQueue_;
     threadsafe::Queue<ImuMeasurement,Eigen::aligned_allocator<ImuMeasurement>> imuQueue_;
     threadsafe::Queue<Publication> publicationQueue_;
-    threadsafe::Queue<ViVisualizer::VisualizationData::Ptr> visualizationQueue_;
-    threadsafe::Queue<std::map<std::string,cv::Mat>> visualizationImages_;
-    threadsafe::Queue<cv::Mat> overheadImages_;
+    threadsafe::Queue<ViVisualizer::VisualizationData::ConstPtr> visualizationQueue_;
     ImuMeasurementDeque imuBuffer_;
+    std::deque<pipeline::RuntimeVisualFrame> stationaryVisualHistory_;
     AlignedMap<StateId,ImuMeasurementDeque> imuByFrame_;
     AlignedMap<StateId,Eigen::Vector3d> gyroByFrame_;
     pipeline::StateHistory localHistory_,outputHistory_;
@@ -160,8 +205,11 @@ private:
     int consecutiveLightweightFrames_=0;
     // Worker-owned stage progress. A failed solve cannot advance either stage.
     unsigned rotationCalibrationUpdates_=0, timeCalibrationUpdates_=0, trackingCalibrationUpdates_=0;
+    size_t lidarRotationUpdates_=0,lidarTranslationUpdates_=0,lidarTimeUpdates_=0;
+    std::string lidarCalibrationPhase_;
     std::optional<CameraCalibrationDecision> pendingCalibrationRetry_;
     std::string cameraCalibrationPhase_;
+    bool frontendWasInitialized_=false;
     bool accepted_=false,staged_=false,vocabularyLoaded_=false;
     bool optimizationRetryable_=true; // Worker writes; control thread reads only after join.
     std::exception_ptr optimizationError_;

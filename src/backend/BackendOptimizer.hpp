@@ -67,7 +67,8 @@ namespace cgmli {
                 std::vector<const double*> parameters; // Valid only during one optimize() transaction.
             };
             bool statisticalGate(const std::vector<GateEntry>& entries,size_t& rejected,std::string& error,int threads,
-                ResidualStatisticsArray* evaluated=nullptr,ResidualStatisticsArray* admitted=nullptr,double* statisticsMs=nullptr) const;
+                ResidualStatisticsArray* evaluated=nullptr,ResidualStatisticsArray* admitted=nullptr,double* statisticsMs=nullptr,
+                std::vector<FactorId>* rejectedLidar=nullptr) const;
             BackendOptions options_;
             Marginalizer marginalizer_;
             std::shared_ptr<detail::VisualCudaWorkspace> visualCudaWorkspace_;

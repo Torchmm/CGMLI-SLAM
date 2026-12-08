@@ -34,6 +34,8 @@ namespace cgmli {
             // Blocks must be global calibration variables. All start frozen regardless of
             // their incoming flags; a per-step observability policy is needed to unlock them.
             bool initializeCalibration(const std::vector<ParameterBlock>& blocks, std::string& error);
+            /// Persistent global S2 state; owned by no epoch and retained by Schur.
+            bool initializeGravityDirection(const Eigen::Vector3d& direction,double sigmaRad,std::string& error);
             /// Forward staging operations without implicitly solving or publishing predictions.
             bool append(const StateEstimate& prediction, std::string& error) { return window_.append(prediction, error); }
             bool append(const StateEstimate& prediction, const MultiFrame& frame, const ImuMeasurementDeque& imu, std::string& error);
@@ -78,8 +80,9 @@ namespace cgmli {
             bool setKeyframe(StateId id, bool value) { return window_.setKeyframe(id, value); }
             // Atomic solve + marginalization + snapshot publication; on failure retain inserted measurements for retry.
             // nullopt chooses from the penultimate keyframe flag. Empty calibration freezes
-            // all globals; validator adds application quality checks; reanchor executes only
+            // calibration globals; gravity remains a joint state. Validator adds application quality checks; reanchor executes only
             // when eviction is needed. Callbacks are synchronous and must not reenter this object.
+            SolveReport refineFrontendState(StateId id,int iterations,int threads,bool initialized);
             StepReport step(std::optional<MarginalizationPolicy> policy = std::nullopt,
                 const CalibrationUpdatePolicy& calibration = {}, const SolutionValidator& validator = {},
                 const MapCommitGates& mapGates = {}, const LandmarkReanchorHook& reanchor = {}, const SolveBudget& budget = {});

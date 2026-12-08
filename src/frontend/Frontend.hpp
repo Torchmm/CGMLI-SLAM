@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <utility>
+#include <optional>
 #include <frontend/OrbFrontendFeatures.hpp>
 #include <frontend/FrontendAssociation.hpp>
 #include <common/ViFrontendInterface.hpp>
@@ -20,6 +21,12 @@ namespace cgmli {
     };
     struct FrontendAssociationReport {
         bool committed = false, trackingAccepted = false, metricPose = false;
+        bool okvisTracking=false;
+        size_t localRefinements=0,absoluteAttempts=0,pixelOutliers=0;
+        bool predictionRefined=false, largeErrorRecovery=false;
+        size_t recoveryStage=0, ransacIterations=0;
+        std::optional<kinematics::Transformation> recoveryPose;
+        std::string trackingPath="unavailable";
         size_t newTracks = 0, newObservations = 0, initializedTracks = 0, inliers = 0;
         std::string message;
         std::vector<FrontendLoopCandidate> localLoopCandidates;
@@ -33,8 +40,8 @@ namespace cgmli {
      *
      * Contract: initializeRig -> extract all cameras -> addStates(frame,prediction,imu)
      * -> dataAssociationAndInitialization -> supply other factors -> optimize.
-     * A successful association stages measurements; it never solves, marginalizes or
-     * publishes a state. Inspect lastAssociationReport() for visual tracking quality.
+     * Association refines the newest state on a private checkpoint with fixed
+     * history/map, then commits once. It never marginalizes or publishes.
      */
     class Frontend : public ViFrontendInterface {
     public:
@@ -82,7 +89,8 @@ namespace cgmli {
         void clear();
         /// Drop uncommitted tracking diagnostics after a backend rollback without
         /// changing extractors, descriptor profiles or the accepted window's map.
-        void resetTrackingState();
+        /// Restore the initialization flag saved with that pre-insertion window.
+        void resetTrackingState(bool acceptedInitialization=false);
 
     private:
         struct PoseDecision {
@@ -90,9 +98,11 @@ namespace cgmli {
             size_t inliers = 0;
             bool metric = false;
             bool reducedBudget = false;
+            bool predictionRefined=false, strongRecovery=false, largeErrorRecovery=false;
             std::set<KeypointIdentifier> rejected;
         };
-        bool runRansac3d2d(const Estimator&, const frontend_association::Plan&, PoseDecision&,bool forceFullBudget=false) const;
+        bool runRansac3d2d(const Estimator&, const frontend_association::Plan&, PoseDecision&,
+            bool forceFullBudget=false,bool predictionOnly=false) const;
         bool runRansac2d2d(const Estimator&, const frontend_association::Plan&, PoseDecision&) const;
         class DBoW;
         std::unique_ptr<DBoW> dBow_;
@@ -113,6 +123,7 @@ namespace cgmli {
         StateId lastAssociatedState_;
         FrontendAssociationReport lastReport_;
         std::size_t absoluteBudgetEpochs_=0;
+        mutable std::size_t attemptedRansacIterations_=0;
         ImuPropagator imuPropagator_;
     };
 }

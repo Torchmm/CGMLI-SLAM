@@ -1,4 +1,6 @@
 #include "FixedLagBackend.hpp"
+#include "GravityDirection.hpp"
+#include "BackendFactors.hpp"
 #include <factor/BodyImuFactor.hpp>
 #include <Eigen/Cholesky>
 #include <cmath>
@@ -14,6 +16,39 @@
 
 namespace cgmli { namespace backend {
 FixedLagBackend::FixedLagBackend(const BackendOptions& o) : options_(o),window_(o),optimizer_(o) { options_.validate(); }
+SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int threads,bool initialized) {
+    SolveReport report;
+    if(window_.order_.empty() || window_.order_.back()!=id || iterations<1 || threads<1) {
+        report.message="frontend refinement requires the newest unpublished state and a valid budget";return report;
+    }
+    if(const auto published=snapshot()) for(const auto& state:published->states) if(state.id==id) {
+        report.message="frontend refinement cannot change published state";return report;
+    }
+    auto graph=window_.graph_;
+    for(auto& item:graph.blocks) item.second.constant=
+        item.first!=BlockKey::pose(id) && item.first!=BlockKey::speedBias(id);
+    // Do not discard visual measurements at an inaccurate prediction. The
+    // frontend explicitly removes four-pixel outliers after this local solve.
+    for(auto& item:graph.factors) item.second.nisThreshold=std::numeric_limits<double>::infinity();
+    if(!initialized) {
+        auto reference=graph.blocks.at(BlockKey::pose(id));
+        auto pose=blockPose(reference);pose.set(window_.estimate(window_.order_.front())->T_WB.r(),pose.q());
+        reference.value=ParameterBlock::pose(reference.key,pose,id).value;
+        Eigen::Matrix<double,3,6> S=Eigen::Matrix<double,3,6>::Zero();S.leftCols<3>().setIdentity();S*=1e4;
+        auto prior=makeParameterPrior(reference,S);prior.lifecycle=FactorLifecycle::Active;
+        prior.id=window_.nextFactorId_;graph.factors.emplace(prior.id,std::move(prior));
+    }
+    auto options=options_;options.maxIterations=iterations;options.maxOutlierRefits=0;
+    options.preferLandmarkSchur=false;options.visualBatchMode=VisualBatchMode::Host;
+    options.linearSolver=BackendLinearSolver::DenseQr;
+    BackendOptimizer local(options);SolveBudget budget;
+    budget.maxIterations=iterations;budget.minIterations=0;budget.numThreads=threads;
+    budget.timeSeconds=std::numeric_limits<double>::max();budget.skipPreNis=true;budget.allowOnlineSchur=false;
+    report=local.optimize(graph,{},budget);
+    if(report.accepted) for(const auto key:{BlockKey::pose(id),BlockKey::speedBias(id)})
+        window_.graph_.blocks.at(key).value=graph.blocks.at(key).value;
+    return report;
+}
 bool FixedLagBackend::append(const StateEstimate& prediction,const MultiFrame& frame,
     const ImuMeasurementDeque& imu,std::string& error) {
     auto staged=window_;
@@ -31,6 +66,19 @@ bool FixedLagBackend::initializeCalibration(const std::vector<ParameterBlock>& b
         if (!candidate.addParameter(std::move(block),error)) return false;
     }
     window_=std::move(candidate); return true;
+}
+bool FixedLagBackend::initializeGravityDirection(const Eigen::Vector3d& direction,double sigmaRad,std::string& error) {
+    if(window_.size() || !validGravityDirection(direction) || !std::isfinite(sigmaRad) || sigmaRad<=0) {
+        error="invalid or late gravity-direction initialization";return false;
+    }
+    auto candidate=window_;
+    if(!candidate.addParameter(ParameterBlock::gravityDirection(direction),error)) return false;
+    FactorRecord prior;prior.kind=FactorKind::Other;prior.keys={BlockKey::gravityDirection()};
+    prior.cost=std::make_shared<GravityDirectionPrior>(direction,sigmaRad);
+    const auto added=candidate.addFactor(std::move(prior));
+    if(!added.accepted()) {error=added.message;return false;}
+    if(!candidate.valid(error)) return false;
+    window_=std::move(candidate);return true;
 }
 bool FixedLagBackend::applyFrontendUpdate(StateId id,const std::optional<kinematics::Transformation>& T_WB,
     const std::vector<KeypointIdentifier>& rejected,std::string& error) {
@@ -112,8 +160,8 @@ bool FixedLagBackend::applyFrontendBatch(StateId id,const VisualUpdateBatch& bat
     // Health changes and all promoted/added tracks share one activation sweep.
     // This is still a private candidate; every error discards all its mutations.
     staged.deferPendingActivation_=true;
-    if(!staged.setHealth(id,visual,lidar) || !staged.applyVisualUpdatesImpl(batch,error)
-        || !staged.setKeyframe(id,keyframe)) return false;
+    if(!staged.setHealth(id,visual,lidar) || !staged.setKeyframe(id,keyframe)
+        || !staged.applyVisualUpdatesImpl(batch,error)) return false;
     staged.deferPendingActivation_=false; staged.activatePending();
     const auto validationStarted=std::chrono::steady_clock::now();
     if(!staged.valid(error)) return false;
@@ -146,6 +194,8 @@ std::shared_ptr<const BackendSnapshot> FixedLagBackend::makeSnapshot(uint64_t re
     // Copy accepted surviving states and matching calibration. No raw optimization
     // pointers escape, so readers cannot observe writes during the next transaction.
     auto snapshot=std::make_shared<BackendSnapshot>(); snapshot->revision=revision;
+    const auto gravity=window_.graph().blocks.find(BlockKey::gravityDirection());
+    if(gravity!=window_.graph().blocks.end()) {snapshot->estimatesGravityDirection=true;snapshot->gravityDirection=gravity->second.value;}
     for (auto id:window_.order()) snapshot->states.push_back(*window_.estimate(id));
     for (const auto& p:window_.graph().blocks) if (p.first.isCalibration()) snapshot->calibration.emplace(p.first,p.second.value);
     for(const auto& item:window_.landmarks().landmarks()) {
@@ -196,9 +246,16 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     try {
         // Compute permission decisions from one immutable graph view, before changing any constant flags.
         std::map<BlockKey,bool> allow;
+        const auto& order=window_.order();
+        const auto recent=order.end()-std::min<size_t>(4,order.size());
+        // A virtual cloud closes at the next epoch and belongs to its own
+        // earlier anchor. Its health is independent of the newest image.
+        const bool lidarHealthy=std::any_of(recent,order.end(),[&](StateId id) {
+            return window_.epochs().at(id).lidar==SensorHealth::Valid;
+        });
         for (const auto& item:window_.graph_.blocks) if (!scoped && item.first.isCalibration()) {
             const bool camera=item.first.kind==BlockKind::CameraExtrinsic || item.first.kind==BlockKind::CameraTimeOffset;
-            const bool healthy=(camera?newest.visual:newest.lidar)==SensorHealth::Valid;
+            const bool healthy=camera?newest.visual==SensorHealth::Valid:lidarHealthy;
             allow[item.first]=healthy && calibration && calibration(item.first,window_.graph_);
         }
         for (const auto& item:allow) window_.graph_.blocks.at(item.first).constant=!item.second;

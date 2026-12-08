@@ -1,5 +1,6 @@
 %YAML:1.0
 ---
+slam_mode: "lio" # Four camera tracks and live LiDAR. Set "lio" for the LiDAR-only baseline.
 # Hilti SLAM Challenge 2023 ROBOT, site2_robot_1/2/3 sensor platform.
 # Measured calibration: official calibration_robot archive entries in reference/.
 # Source: https://huggingface.co/datasets/Hilti-Research/hilti-slam-challenge-2023/blob/main/calibration/calibration.zip
@@ -116,6 +117,15 @@ camera_parameters:
     sigma_alpha_final_ba: 0.01
 
 imu_parameters:
+  zupt:
+    enabled: true
+    require_visual_confirmation: false
+    duration_s: 1.0
+    maximum_accel_std: 0.5
+    maximum_gyro_std: 0.05
+    maximum_mean_angular_speed: 0.05
+    maximum_gravity_error: 0.7
+    velocity_sigma_mps: 0.03
   use: true
   # Intentional coordinate choice B = S, not a claimed robot base_link extrinsic.
   T_BS: [ 1.0, 0.0, 0.0, 0.0,
@@ -140,6 +150,8 @@ imu_parameters:
   a0: [ 0.0, 0.0, 0.0 ]
   # Gravity magnitude default, not the target-frame gravity vector in the report.
   g: 9.81
+  estimate_gravity_direction: true
+  sigma_gravity_direction_rad: 0.1
   # The official model is calibrated; no additional scale correction is inferred.
   s_a: [ 1.0, 1.0, 1.0 ]
   # 200 Hz source nominal period is 5 ms. Gaps over this bound are terminal.
@@ -190,6 +202,7 @@ frontend_parameters:
   orb_matching_threshold: 64
 
 estimator_parameters:
+  vins_landmark_migration: true
   # Retain 10 image-frame states. A new image group temporarily occupies slot 11;
   # optimize, then marginalize the oldest or second-newest frame back to 10.
   # IMU samples provide inter-frame factors, never a separate frame quota.
@@ -200,7 +213,7 @@ estimator_parameters:
   # Enable to limit cumulative Ceres Solve time; frontend/gate/build/marginalization are excluded.
   enforce_realtime: true
   realtime_min_iterations: 2
-  realtime_max_iterations: 8
+  realtime_max_iterations: 12
   realtime_time_limit: 0.04 # 40 ms of nonlinear solve time across the initial pass and outlier refits.
   realtime_num_threads: 4
   # Kept valid if global processing is explicitly enabled later.
@@ -211,6 +224,7 @@ estimator_parameters:
   visual_nis_threshold: 9.210340371976184
   skip_pre_nis_when_tracking_healthy: true # Keep the full post-solve gate before marginalization.
   lightweight_non_keyframes: true # Refine the two newest poses and velocities before removing the penultimate frame.
+  lvio_force_margin_old: false # In LVIO, retire the oldest state whenever the window overflows.
   # When enabled, fall back to a full solve if the newest IMU edge has post-solve NIS above 60.
   lightweight_new_imu_nis_gate: false
   max_consecutive_lightweight_frames: 10 # Run a full solve after this many consecutive lightweight solves. 0 disables them.
@@ -218,11 +232,12 @@ estimator_parameters:
   max_imu_interval_seconds: 10.0
   incremental_imu: true
   preserve_oldest_visual_information: true
+  preserve_lidar_information: false # Gravity/IMU cross information remains in Schur; Hilti's outgoing fixed-map LiDAR history is not retained.
   # Small state separator: compare with false (SPARSE_SCHUR) on the same input.
   backend_dense_schur: true
   cache_visual_pairs: true
   # cpu, cuda (legacy), hybrid (CPU trial cost), schur (experimental), or audit.
-  backend_visual_batch: "cpu" # Lowest backend latency in the GTX 1050 Ti replay comparison.
+  backend_visual_batch: "schur" # Lowest backend latency in the GTX 1050 Ti replay comparison.
   max_visual_imu_rotation_error: 0.2
   max_visual_imu_position_error: 0.5
   max_visual_imu_position_error_rate: 2.0
@@ -231,12 +246,10 @@ output_parameters:
   # Master switch for feature/match/reprojection debug views; disabled for normal runs.
   display_matches: true
   display_overhead: true
+  display_lidar: true # Local voxel map and point-to-plane matches in lio/lvio.
 
-# Reference only: intentionally NOT an active `lidar:` block. The current VIO
-# reader ignores this block, and the offline application reads LiDAR without fusion.
-# No fabricated elevation/azimuth resolution is supplied for a nonuniform sensor.
-# This measured transform is ready for a future point-cloud fusion adapter.
-lidar_reference:
+# Measured calibration used by slam_mode lio/lvio.
+lidar:
   rostopic: "/rslidar_points"
   frame_id: "rslidar"
   # LIDAR -> IMU; inverse of official lidar0.T_here_imu0.
@@ -246,3 +259,33 @@ lidar_reference:
           0.0, 0.0, 0.0, 1.0 ]
   point_timestamp: "float64_absolute_seconds"
   header_timestamp: "last_point"
+  td_lidar_s: 0.0
+  voxel_size_m: 0.6
+  voxel_max_level: 2 # 0.6 / 0.3 / 0.15 m flat hash levels.
+  voxel_initial_capacity: 4096 # Initial allocation only; grows with the map.
+  map_radius_m: 100.0 # 3D radius around the map-update body position; no time expiry.
+  voxel_allowed_error_m: 0.025
+  plane_min_points: 6
+  plane_max_eigenvalue_m2: 0.0025 # Maximum raw normal-direction variance.
+  plane_max_eigenvalue_ratio: 0.25 # lambda_min / lambda_max; retain additional shape/curvature gates.
+  bootstrap_static_duration_s: 0.5 # Continuous stationary full clouds; resets on motion or a gap.
+  lidar_range_sigma_m: 0.015
+  lidar_angle_sigma_rad: 0.001
+  map_uncertainty_floor_m: 0.015 # Common uncertainty is never divided by support count.
+  map_motion_error_limit_m: 0.03
+  # Plane-centre distance cap = min(max, min + ratio * raw LiDAR range).
+  plane_search_radius_min_m: 0.3
+  plane_search_range_ratio: 0.024
+  plane_search_radius_max_m: 1.5
+  point_plane_sigma_m: 0.06
+  nis_threshold: 6.634896601
+  max_plane_points: 160
+  enforce_full_rank_for_mapping: false # Diagnostic keyframe support only; Stable Map commits always require rank 6.
+  online_calibration:
+    do_extrinsics: false
+    estimate_translation: false
+    estimate_td_lidar: false
+    sigma_rotation_rad: 0.05
+    sigma_translation_m: 0.05
+    sigma_td_lidar_s: 0.005
+    max_td_deviation_s: 0.015

@@ -25,10 +25,12 @@
 
 namespace cgmli { struct ImuParameters; namespace backend {
 
+inline constexpr double minimumVisualRangeMeters = 0.05;
+
 // BlockKind and an immutable numeric ID form a logical address. Epoch pose/velocity
 // blocks use StateId; landmarks use track IDs; each global calibration kind uses ID 0.
 enum class BlockKind { Pose, SpeedBias, CameraExtrinsic, CameraTimeOffset,
-    LidarExtrinsic, LidarTimeOffset, Landmark, Auxiliary };
+    LidarExtrinsic, LidarTimeOffset, Landmark, Auxiliary, GravityDirection };
 struct BlockKey {
     BlockKind kind = BlockKind::Auxiliary;
     uint64_t id = 0;
@@ -37,6 +39,7 @@ struct BlockKey {
     bool operator!=(const BlockKey& b) const { return !(*this == b); }
     static BlockKey pose(StateId id) { return {BlockKind::Pose,id.value()}; }
     static BlockKey speedBias(StateId id) { return {BlockKind::SpeedBias,id.value()}; }
+    static BlockKey gravityDirection() { return {BlockKind::GravityDirection,0}; }
     bool isState() const { return kind == BlockKind::Pose || kind == BlockKind::SpeedBias; }
     bool isCalibration() const { return kind >= BlockKind::CameraExtrinsic && kind <= BlockKind::LidarTimeOffset; }
 };
@@ -65,6 +68,7 @@ struct ParameterBlock {
         std::optional<StateId> owner = std::nullopt);
     static ParameterBlock euclidean(BlockKey key, const Eigen::VectorXd& value,
         std::optional<StateId> owner = std::nullopt);
+    static ParameterBlock gravityDirection(const Eigen::Vector3d& direction);
 };
 
 // Invalid measurements are excluded; Degraded may still constrain state estimation.
@@ -138,6 +142,7 @@ struct StateEstimate {
     Time timestamp;
     kinematics::Transformation T_WB;
     SpeedAndBias speedBias = SpeedAndBias::Zero(); // [v_W, bg, ba]
+    Eigen::Vector3d gravityDirection = Eigen::Vector3d::UnitZ(); // Snapshot of the one global direction; not an epoch-owned variable.
     SensorHealth visual = SensorHealth::Invalid, lidar = SensorHealth::Invalid;
     bool keyframe = false;
 };
@@ -175,12 +180,15 @@ struct BackendOptions {
     // is false; strict autoReanchorLandmarks takes priority over that legacy reset.
     bool resetOldestLandmarks = true;
     bool preserveOldestVisualInformation = true;
+    bool preserveLidarInformation = true; // False discards outgoing LiDAR costs after their window solve.
     bool preserveSchurTrackIds = true; // New depth requires NEW views after Schur consumption.
+    bool vinsLandmarkMigration = false; // Eliminate old rho, then migrate its value and rebuild surviving views.
     double maxImuIntervalSeconds = 10.0;
     bool incrementalImu = true;
     bool landmarkFirstMarginalization = true;
     bool parallelNormalEquations = true;
     double minInverseDepth = 1e-8;
+    double maxInverseDepth = 1.0 / minimumVisualRangeMeters; // Enforced during initialization and optimization.
     double minReanchorParallax = 1e-3; // radians
     double maxReanchorAngularError = 0.03; // radians
     double visualNisThreshold = 9.210340371976184; // Squared whitened 2D residual; pipeline exposes configuration.
@@ -194,6 +202,7 @@ struct BackendOptions {
     VisualBatchMode visualBatchMode = VisualBatchMode::Reference;
     BackendLinearSolver linearSolver = BackendLinearSolver::SparseNormalCholesky;
     double maxSolverTimeSeconds = 0.04; // Ceres calls only, shared across refits; excludes gate/build/marginalization.
+    // Legacy PSD diagnostic/conditional solves only; marginal priors use equilibrated QR/SVD.
     // Rank cutoff = max(absolute threshold, relative threshold * largest nonnegative
     // eigenvalue). Weak/null directions are discarded rather than artificially constrained.
     double relativeEigenThreshold = 1e-9;
@@ -231,6 +240,7 @@ struct SolveReport {
     double initialCost = 0.0, finalCost = 0.0;
     int iterations = 0;
     size_t preRejected = 0, postRejected = 0;
+    std::vector<FactorId> lidarPreRejected, lidarPostRejected;
     bool preNisSkipped=false;
     double preNisMs=0, postNisMs=0;
     double gatingMs=0,problemBuildMs=0,ceresMs=0;
@@ -296,6 +306,7 @@ struct MarginalizationReport {
     StateId removed;
     MarginalizationPolicy policy = MarginalizationPolicy::MARGIN_OLD;
     size_t consumedFactors = 0;
+    size_t discardedLidarFactors = 0;
     int eliminatedDimension = 0, retainedDimension = 0, priorRank = 0;
     std::vector<BlockKey> retiredBlocks;
     std::vector<LandmarkId> retiredLandmarks, reanchoredLandmarks;
@@ -358,6 +369,8 @@ struct BackendSnapshot {
     std::map<BlockKey,Eigen::VectorXd> calibration;
     std::vector<LandmarkEstimate> landmarks;
     bool imuOnly = true;
+    Eigen::Vector3d gravityDirection = Eigen::Vector3d::UnitZ();
+    bool estimatesGravityDirection = false;
 };
 
 /// End-to-end transaction result. On failure snapshot still points to the last accepted
@@ -397,6 +410,7 @@ struct SolveBudget {
     std::optional<int> maxIterations,minIterations,numThreads;
     bool collectCameraLandmarkCounts=false;
     bool cameraRotationOnly=false; ///< Keep the physical rig translation fixed during this solve.
+    bool lidarRotationOnly=false; ///< Keep the LiDAR lever arm fixed during rotation bootstrap.
     bool skipPreNis=false; ///< The post-solve gate still runs before accepting or marginalizing.
     bool latestTwoPoseVelocityOnly=false; ///< Refine the two newest poses and velocities before evicting the penultimate state.
     bool gateLightweightNewImuNis=false; ///< Apply the newest-edge NIS limit in a two-frame solve.

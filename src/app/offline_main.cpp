@@ -2,8 +2,9 @@
 #include <offline/HiltiDatasetReader.hpp>
 #include <common/ViParametersReader.hpp>
 #include <pipeline/ThreadedSlam.hpp>
-#include <opencv2/highgui.hpp>
-#include <opencv2/imgcodecs.hpp>
+#ifdef CGMLI_ENABLE_SLAMVIZ
+#include <visualization/SlamVizVisualizationOutput.hpp>
+#endif
 #include <glog/logging.h>
 #include <atomic>
 #include <chrono>
@@ -11,12 +12,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
-#include <set>
 #include <sstream>
-#include <cctype>
 #include <thread>
 #include <mutex>
 #include <memory>
@@ -112,33 +112,6 @@ private:
     bool writeFailureReported_=false;
 };
 
-void showDebugViews(const std::map<std::string,cv::Mat>& updates,std::map<std::string,cv::Mat>& latest,std::set<std::string>& windows) {
-    for(const auto& view:updates) if(!view.second.empty()) {
-        latest[view.first]=view.second;
-        if(windows.insert(view.first).second) { cv::namedWindow(view.first,cv::WINDOW_NORMAL); cv::resizeWindow(view.first,960,600); }
-        cv::imshow(view.first,view.second);
-    }
-}
-void saveDebugViews(const fs::path& output,const std::map<std::string,cv::Mat>& views,size_t& serial) {
-    if(views.empty()) return;
-    try {
-        fs::path folder;
-        do { std::ostringstream name; name<<"snapshot_"<<std::setfill('0')<<std::setw(6)<<++serial; folder=output/"debug"/name.str(); }
-        while(fs::exists(folder));
-        fs::create_directories(folder);
-        for(const auto& view:views) if(!view.second.empty()) {
-            std::string name=view.first;
-            for(char& c:name) if(!std::isalnum(static_cast<unsigned char>(c)) && c!='-' && c!='_') c='_';
-            std::vector<uchar> bytes; if(!cv::imencode(".png",view.second,bytes)) throw std::runtime_error("Debug PNG encoding failed");
-            // Native filesystem paths preserve Chinese output directories on Windows.
-            std::ofstream file(folder/(name+".png"),std::ios::binary);
-            file.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
-            if(!file) throw std::runtime_error("Debug PNG write failed");
-        }
-        LOG(INFO) << "[Debug] Saved displayed views to " << folder.u8string();
-    } catch(const std::exception& error) { LOG(WARNING) << "[Debug] Snapshot failed: " << error.what(); }
-}
-
 int inspect(const fs::path& path) {
     LOG(INFO) << "[Inspect] Reading and validating sensor records; dataset=" << path.u8string();
     HiltiBinReader reader(path); size_t images=0,imus=0,scans=0,points=0;
@@ -153,30 +126,46 @@ int inspect(const fs::path& path) {
     return 0;
 }
 
-int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& output) {
+int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& output,
+    cgmli::ViParameters& parameters, std::shared_ptr<cgmli::ViVisualizer::Output> visualization,
+    const std::atomic<bool>* stop) {
     const auto started=std::chrono::steady_clock::now();
-    LOG(INFO) << "[App] Hilti VIO; config=" << config.u8string() << " dataset=" << dataset.u8string()
+    LOG(INFO) << "[App] Hilti; config=" << config.u8string() << " dataset=" << dataset.u8string()
         << " output=" << output.u8string() << " verbosity=" << FLAGS_v;
-    // 1. Read the estimator configuration and construct the dataset producer.
-    cgmli::ViParameters parameters{}; cgmli::ViParametersReader parameterReader(config.u8string());
-    if(!parameterReader.getParameters(parameters)) throw std::runtime_error("Cannot read estimator configuration");
-    std::atomic<size_t> publications{0},visualUpdates{0},lidarScans{0};
+    // 1. Construct the dataset producer.
+    std::atomic<size_t> publications{0},trackingUpdates{0},lidarUpdates{0},lidarScans{0};
     if(!std::isfinite(parameters.camera.timestamp_tolerance) || parameters.camera.timestamp_tolerance<0
         || parameters.camera.timestamp_tolerance>0.05) throw std::runtime_error("Hilti timestamp_tolerance must be between 0 and 0.05 seconds");
     HiltiReaderOptions readerOptions;
-    readerOptions.decodeLidarPoints=false; // No LiDAR factors/point consumer in this VIO application.
+    readerOptions.decodeLidarPoints=cgmli::usesLidar(parameters.mode);
     readerOptions.bundleToleranceNs=static_cast<int64_t>(std::llround(parameters.camera.timestamp_tolerance*1e9));
+    if(cgmli::usesVision(parameters.mode)) {
+        // Camera IDs follow calibration order; legacy Hilti topics remain the
+        // fallback for configurations without source-topic metadata.
+        cv::FileStorage file(config.u8string(),cv::FileStorage::READ);
+        if(!file.isOpened()) throw std::runtime_error("Cannot reopen camera topic configuration");
+        const auto cameras=file["cameras"];
+        const size_t count=parameters.nCameraSystem.numCameras();
+        if(count<1 || count>readerOptions.topics.cameras.size() || cameras.size()!=count)
+            throw std::runtime_error("Offline camera configuration must contain one to four cameras");
+        readerOptions.topics.cameraCount=count;
+        for(size_t c=0;c<count;++c) {
+            const auto topic=cameras[int(c)]["rostopic"];
+            if(!topic.empty()) readerOptions.topics.cameras[c]=std::string(topic);
+        }
+    }
     HiltiDatasetReader datasetReader(dataset,parameters,readerOptions);
     fs::create_directories(output);
 
     // 2. Set up the estimator and its output callback before starting any input.
-    cgmli::ThreadedSlam estimator(parameters,""); estimator.setBlocking(true);
+    cgmli::ThreadedSlam estimator(parameters,"",visualization); estimator.setBlocking(true);
     estimator.setFinalTrajectoryCsvFile((output/"trajectory.csv").u8string());
     estimator.setMapCsvFile((output/"map.csv").u8string());
     estimator.setOptimisedGraphCallback([&](const cgmli::State& state,const cgmli::TrackingState& tracking,
         std::shared_ptr<const cgmli::AlignedMap<cgmli::StateId,cgmli::State>>,std::shared_ptr<const cgmli::MapPointVector>) {
         if(!state.T_WS.T().allFinite()) throw std::runtime_error("Non-finite published pose");
-        ++publications; if(tracking.trackingQuality!=cgmli::TrackingQuality::Lost) ++visualUpdates;
+        ++publications; if(tracking.trackingQuality!=cgmli::TrackingQuality::Lost) ++trackingUpdates;
+        if(tracking.isLidarKeyframe) ++lidarUpdates;
     });
 
     // 3. Connect reader callbacks, as in the OKVIS synchronous application.
@@ -186,19 +175,14 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
     datasetReader.setImagesCallback([&](const cgmli::Time& t,const std::map<size_t,cv::Mat>& images,const std::map<size_t,cgmli::Time>& originalTimes) {
         return estimator.addImagesWithTimestamps(t,images,originalTimes);
     });
-    datasetReader.setLidarCallback([&](const LidarScan&) {
-        // Scans are decoded and counted. Native point-cloud fusion is deferred;
-        // do not route a scan through the unavailable single-vector LiDAR API.
-        ++lidarScans; return true;
+    datasetReader.setLidarCallback([&](LidarScan&& scan) {
+        ++lidarScans;
+        return !readerOptions.decodeLidarPoints || estimator.addLidarScan(scan.timestampNs,std::move(scan.points));
     });
-    LOG(INFO) << "[App] Four left cameras + IMU VIO; LiDAR scan metadata is counted; unused point payload decoding disabled";
-    if(parameters.output.display_matches || parameters.output.display_overhead)
-        LOG(INFO) << "[Debug] Views enabled; matches="<<parameters.output.display_matches
-            <<" trajectory="<<parameters.output.display_overhead<<"; SPACE=pause/resume, S=save PNGs, ESC=stop";
-    std::map<std::string,cv::Mat> latestViews; std::set<std::string> windows;
-    bool paused=false,cancelled=false; size_t snapshotSerial=0;
+    LOG(INFO) << "[App] Hilti replay; slam_mode="<<cgmli::slamModeName(parameters.mode);
+    bool cancelled=false;
 
-    // 4. Stream on the reader worker; estimation and GUI stay on this thread.
+    // 4. Stream on the reader worker. The caller owns any desktop window.
     const auto replayStarted=std::chrono::steady_clock::now();
     LOG(INFO)<<"[Timing][Startup] total_ms="<<std::chrono::duration<double,std::milli>(replayStarted-started).count();
     try {
@@ -206,29 +190,24 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
         auto lastProgress=std::chrono::steady_clock::now();
         const int drainLimit=2*(parameters.estimator.backend_max_retries+1)+4;
         while(datasetReader.isStreaming() || estimator.hasPendingWork()) {
+            if(stop && stop->load()) { cancelled=true; break; }
             datasetReader.rethrowIfFailed();
-            const bool processed=!paused && estimator.processFrame();
+            const bool processed=estimator.processFrame();
             if(estimator.hasFatalError()) throw std::runtime_error(estimator.lastError());
-            std::map<std::string,cv::Mat> images; estimator.display(images);
-            showDebugViews(images,latestViews,windows);
-            const int key=latestViews.empty()?-1:(cv::waitKey(5)&0xff);
-            if(key==27 || key=='q' || key=='Q') { cancelled=true; LOG(INFO) << "[App] Replay cancelled by user"; break; }
-            if(key==' ') { paused=!paused; LOG(INFO) << "[Debug] " << (paused?"Paused":"Resumed"); }
-            if(key=='s' || key=='S') saveDebugViews(output,latestViews,snapshotSerial);
             const int next=int(datasetReader.completion()*100.0);
             const auto now=std::chrono::steady_clock::now();
             if(progress<0 || (next>progress && (next==100 || now-lastProgress>=std::chrono::seconds(5)))
                 || now-lastProgress>=std::chrono::seconds(10)) {
                 progress=next; lastProgress=now;
                 LOG(INFO) << "[App] Progress=" << progress << "% accepted_updates=" << publications.load()
-                    << " visual_updates=" << visualUpdates.load() << " lidar_scans=" << lidarScans.load()
+                    << " tracking_updates=" << trackingUpdates.load() << " lidar_scans=" << lidarScans.load()
                     << " elapsed_s=" << std::chrono::duration<double>(now-started).count();
                 LOG(INFO)<<"[Timing][Replay] accepted_updates="<<publications.load()
                     <<" replay_elapsed_s="<<std::chrono::duration<double>(now-replayStarted).count();
             }
             // EOF does not mean the last optimization has committed. Retry/join
             // within the backend's configured bound instead of abandoning it.
-            if(!paused && !datasetReader.isStreaming() && estimator.hasPendingWork() && !processed) {
+            if(!datasetReader.isStreaming() && estimator.hasPendingWork() && !processed) {
                 if(++idleAtEof>drainLimit) throw std::runtime_error("Final frame did not commit: "+estimator.lastError());
             } else idleAtEof=0;
             if(!processed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -241,34 +220,78 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
     datasetReader.rethrowIfFailed();
 
     // 5. Export only after input/optimization/publication workers have stopped.
-    if(parameters.estimator.do_final_ba) estimator.doFinalBa();
+    if(!cancelled && parameters.mode==cgmli::SlamMode::Vio && parameters.estimator.do_final_ba) estimator.doFinalBa();
     estimator.writeFinalTrajectoryCsv();
     if(!estimator.saveMap()) throw std::runtime_error("Map export failed");
+    if(cgmli::usesLidar(parameters.mode) && !estimator.saveLidarMap((output/"lidar_local_map.csv").u8string()))
+        throw std::runtime_error("LiDAR local map export failed");
     const auto& stats=datasetReader.statistics();
     LOG(INFO) << "[App] Replay finished; images=" << stats.imageObservations << " IMU=" << stats.imuSamples
         << " lidar_scans=" << lidarScans.load() << " uncovered_epochs=" << stats.uncoveredImagePackets
         << " unmatched_images=" << stats.grouping.unmatchedImages
-        << " accepted_updates=" << publications.load() << " visual_updates=" << visualUpdates.load()
+        << " accepted_updates=" << publications.load() << " tracking_updates=" << trackingUpdates.load()
+        << " lidar_updates="<<lidarUpdates.load()
         << " elapsed_s=" << std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
-    if(!cancelled) {
-        std::map<std::string,cv::Mat> images; estimator.display(images); showDebugViews(images,latestViews,windows);
-    }
-    if(!windows.empty() && !cancelled) {
-        LOG(INFO) << "[Debug] Replay complete; S=save final views, ESC/ENTER=close";
-        for(;;) {
-            const int key=cv::waitKey(30)&0xff;
-            if(key==27 || key==13 || key=='q' || key=='Q') break;
-            if(key=='s' || key=='S') saveDebugViews(output,latestViews,snapshotSerial);
-            bool visible=false;
-            for(const auto& window:windows) try { visible=visible || cv::getWindowProperty(window,cv::WND_PROP_VISIBLE)>=1; } catch(const cv::Exception&) {}
-            if(!visible) break;
-        }
-    }
-    if(!windows.empty()) cv::destroyAllWindows();
-    if(publications.load()==0) throw std::runtime_error("No accepted states; check stationary initialization and calibration");
-    if(visualUpdates.load()==0) throw std::runtime_error("No successful visual tracking; only inertial/bootstrap updates were accepted");
+    if(!cancelled && publications.load()==0) throw std::runtime_error("No accepted states; inspect [Init][IMU] rejection reasons in the log");
+    if(!cancelled && trackingUpdates.load()==0) throw std::runtime_error("No successful sensor tracking; only inertial/bootstrap updates were accepted");
     LOG(INFO) << "[App] Completed successfully; output=" << output.u8string();
     return 0;
+}
+
+template <class Replay>
+int runReplay(const fs::path& config,bool headless,bool forceViewer,Replay replayInput) {
+    cgmli::ViParameters parameters{};
+    cgmli::ViParametersReader reader(config.u8string());
+    if(!reader.getParameters(parameters)) throw std::runtime_error("Cannot read estimator configuration");
+    auto& display=parameters.output;
+    if(headless) display.display_matches=display.display_overhead=display.display_lidar=false;
+    if(forceViewer) {
+        display.display_matches=cgmli::usesVision(parameters.mode);
+        display.display_overhead=true;
+        display.display_lidar=cgmli::usesLidar(parameters.mode);
+    }
+    const bool showViewer=display.display_overhead || (cgmli::usesVision(parameters.mode) && display.display_matches)
+        || (cgmli::usesLidar(parameters.mode) && display.display_lidar);
+    if(!showViewer) return replayInput(parameters,std::shared_ptr<cgmli::ViVisualizer::Output>{},
+        static_cast<const std::atomic<bool>*>(nullptr));
+#ifndef CGMLI_ENABLE_SLAMVIZ
+    throw std::runtime_error("Desktop display needs a SlamViz-enabled build. Use --headless to replay without a window.");
+#else
+    auto viewer=std::make_shared<cgmli::SlamVizVisualizationOutput>(parameters);
+    std::atomic<bool> stop{false};
+    std::exception_ptr replayError;
+    int exitCode=0;
+    std::thread replay([&] {
+        try {
+            exitCode=replayInput(parameters,viewer,&stop);
+            if(exitCode) viewer->close();
+            else if(!stop.load()) LOG(INFO)<<"[SlamViz] Replay complete. Close the viewer to exit.";
+        } catch(...) {
+            replayError=std::current_exception();
+            viewer->close();
+        }
+    });
+    slamviz::Result result;
+    try {
+        result=viewer->run();
+    } catch(...) {
+        stop=true;
+        viewer->close();
+        replay.join();
+        throw;
+    }
+    stop=true;
+    viewer->close();
+    replay.join();
+    if(replayError) std::rethrow_exception(replayError);
+    if(exitCode) return exitCode;
+    if(result!=slamviz::Result::ok)
+        throw std::runtime_error("Cannot run SlamViz desktop viewer: "+viewer->diagnostics().error);
+    for(const auto& stream:viewer->diagnostics().streams)
+        LOG(INFO)<<"[SlamViz] "<<stream.name<<" applied="<<stream.applied<<" displayed="<<stream.displayed
+            <<" invalid="<<stream.invalid<<" timestamp_errors="<<stream.timestamp_errors;
+    return exitCode;
+#endif
 }
 
 int application(int argc,char** argv) {
@@ -285,16 +308,34 @@ int application(int argc,char** argv) {
             FLAGS_v=level;
         }
         if(argc==3 && std::string(argv[1])=="--inspect") return inspect(fs::u8path(argv[2]));
-        if(argc>1 && std::string(argv[1])=="--csv") return runCsvOffline(argc-1,argv+1);
-        if(argc>=4 && fs::u8path(argv[2]).extension()==".csv") return runCsvOffline(argc,argv);
-        if((argc!=3 && argc!=4) || std::string(argv[1]).rfind("--",0)==0) {
-            std::cerr<<"Usage: CGMLI-SLAM estimator.yaml dataset_directory [output_directory]\n"
+        int first=1;
+        bool csv=false,headless=false,forceViewer=false;
+        for(; first<argc; ++first) {
+            const std::string arg(argv[first]);
+            if(arg=="--headless") headless=true;
+            else if(arg=="--slamviz") forceViewer=true;
+            else if(arg=="--csv") csv=true;
+            else break;
+        }
+        if(headless && forceViewer) throw std::invalid_argument("Choose either --headless or --slamviz.");
+        const int count=argc-first;
+        if(count>=2 && fs::u8path(argv[first+1]).extension()==".csv") csv=true;
+        if(first>=argc || std::string(argv[first]).rfind("--",0)==0
+            || (csv ? count<3 || count>6 : count!=2 && count!=3)) {
+            std::cerr<<"Usage: CGMLI-SLAM [--headless|--slamviz] estimator.yaml dataset_directory [output_directory]\n"
+                <<"       CGMLI-SLAM [--headless|--slamviz] --csv config.yaml images.csv imu.csv|- [trajectory.csv] [map.csv] [orb_vocabulary.yml]\n"
                 <<"       CGMLI-SLAM --inspect dataset_directory\n";
             return 2;
         }
-        const auto dataset=fs::u8path(argv[2]);
-        const auto output=argc==4?fs::u8path(argv[3]):(fs::is_directory(dataset)?dataset:dataset.parent_path())/"results";
-        return runHilti(fs::u8path(argv[1]),dataset,output);
+        const auto config=fs::u8path(argv[first]);
+        if(csv) return runReplay(config,headless,forceViewer,[&](auto& parameters,auto sink,const auto* stop) {
+            return runCsvOffline(count,argv+first,parameters,std::move(sink),stop);
+        });
+        const auto dataset=fs::u8path(argv[first+1]);
+        const auto output=count==3?fs::u8path(argv[first+2]):(fs::is_directory(dataset)?dataset:dataset.parent_path())/"results";
+        return runReplay(config,headless,forceViewer,[&](auto& parameters,auto sink,const auto* stop) {
+            return runHilti(config,dataset,output,parameters,std::move(sink),stop);
+        });
     } catch(const std::exception& error) { LOG(ERROR) << "[App] Failed: " << error.what(); return 1; }
 }
 }

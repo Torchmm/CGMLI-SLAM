@@ -1,6 +1,7 @@
 #include "GlobalSlamGraph.hpp"
 #include "BackendFactors.hpp"
 #include "FrameStore.hpp"
+#include "GravityDirection.hpp"
 #include <factor/BodyImuFactor.hpp>
 #include <visual/MultiFrame.hpp>
 #include <visual/features/OrbMatcher.hpp>
@@ -31,24 +32,27 @@ Eigen::Vector3d transformPoint(const kinematics::Transformation& pose,const Eige
 }
 class GravityPoseManifold final : public ::ceres::Manifold {
 public:
+    explicit GravityPoseManifold(Eigen::Vector3d axis):axis_(std::move(axis)) {}
     int AmbientSize() const override { return 7; }
     int TangentSize() const override { return 4; }
     bool Plus(const double* x,const double* d,double* y) const override {
         const auto pose=transform(x);
-        const kinematics::Transformation result(pose.r()+Eigen::Map<const Eigen::Vector3d>(d),expSO3(Eigen::Vector3d(0,0,d[3]))*pose.q());
+        const kinematics::Transformation result(pose.r()+Eigen::Map<const Eigen::Vector3d>(d),expSO3(axis_*d[3])*pose.q());
         Eigen::Map<PoseVector> out(y); out=coordinates(result); return out.allFinite();
     }
     bool PlusJacobian(const double* x,double* data) const override {
         Eigen::Map<Eigen::Matrix<double,7,4,Eigen::RowMajor>> j(data); j.setZero(); j.topLeftCorner<3,3>().setIdentity();
-        Eigen::Matrix<double,4,3,Eigen::RowMajor> q; LeftSO3Manifold().PlusJacobian(x+3,q.data()); j.col(3).tail<4>()=q.col(2); return true;
+        Eigen::Matrix<double,4,3,Eigen::RowMajor> q; LeftSO3Manifold().PlusJacobian(x+3,q.data()); j.col(3).tail<4>()=q*axis_; return true;
     }
     bool Minus(const double* y,const double* x,double* d) const override {
-        const auto a=transform(x),b=transform(y); Eigen::Map<Eigen::Vector3d> p(d); p=b.r()-a.r(); d[3]=logSO3(b.q()*a.q().conjugate()).z(); return true;
+        const auto a=transform(x),b=transform(y); Eigen::Map<Eigen::Vector3d> p(d); p=b.r()-a.r(); d[3]=axis_.dot(logSO3(b.q()*a.q().conjugate())); return true;
     }
     bool MinusJacobian(const double* x,double* data) const override {
         Eigen::Map<Eigen::Matrix<double,4,7,Eigen::RowMajor>> j(data); j.setZero(); j.topLeftCorner<3,3>().setIdentity();
-        Eigen::Matrix<double,3,4,Eigen::RowMajor> q; LeftSO3Manifold().MinusJacobian(x+3,q.data()); j.row(3).tail<4>()=q.row(2); return true;
+        Eigen::Matrix<double,3,4,Eigen::RowMajor> q; LeftSO3Manifold().MinusJacobian(x+3,q.data()); j.row(3).tail<4>()=axis_.transpose()*q; return true;
     }
+private:
+    Eigen::Vector3d axis_;
 };
 struct RelativeCost {
     kinematics::Transformation measured;
@@ -229,7 +233,7 @@ bool GlobalSlamGraph::optimizePoseGraph(std::string& error) {
     std::map<StateId,PoseVector> poses; ::ceres::Problem problem;
     for(auto id:keyframes_) {
         poses.emplace(id,coordinates(nodes_.at(id).global)); auto* value=poses.at(id).data();
-        problem.AddParameterBlock(value,7,parameters_.imu.use?static_cast<::ceres::Manifold*>(new GravityPoseManifold):new LeftSE3Manifold);
+        problem.AddParameterBlock(value,7,parameters_.imu.use?static_cast<::ceres::Manifold*>(new GravityPoseManifold(gravityDirection_)):new LeftSE3Manifold);
     }
     if(poses.empty()) return true;
     problem.SetParameterBlockConstant(poses.begin()->second.data());
@@ -251,6 +255,7 @@ bool GlobalSlamGraph::ingest(const StepReport& step,std::shared_ptr<const MultiF
     const std::vector<kinematics::Transformation>& extrinsics,bool visualConsensus,std::string& error) {
     if(!step.accepted || !step.snapshot || !frame) { error="Global archive requires an accepted frame"; return false; }
     lastLoopClosed_=false; const StateId current(frame->id()); std::set<StateId> active;
+    gravityDirection_=step.snapshot->gravityDirection;
     const auto update=[&](const StateEstimate& state) {
         auto it=nodes_.find(state.id);
         if(it==nodes_.end()) {
@@ -332,6 +337,7 @@ std::vector<StateEstimate> GlobalSlamGraph::estimates() const {
     std::vector<StateEstimate> result; result.reserve(nodes_.size());
     for(const auto& item:nodes_) {
         auto state=item.second.local; const auto correction=globalPose(item.first)*state.T_WB.inverse();
+        state.gravityDirection=gravityDirection_;
         state.T_WB=globalPose(item.first); state.speedBias.head<3>()=correction.C()*state.speedBias.head<3>();
         const auto sb=bundleSpeedBias_.find(item.first); if(sb!=bundleSpeedBias_.end()) state.speedBias=sb->second;
         result.push_back(state);
@@ -340,6 +346,7 @@ std::vector<StateEstimate> GlobalSlamGraph::estimates() const {
 }
 StateEstimate GlobalSlamGraph::estimate(StateId id) const {
     auto state=nodes_.at(id).local; const auto correction=globalPose(id)*state.T_WB.inverse();
+    state.gravityDirection=gravityDirection_;
     state.T_WB=globalPose(id); state.speedBias.head<3>()=correction.C()*state.speedBias.head<3>();
     const auto sb=bundleSpeedBias_.find(id); if(sb!=bundleSpeedBias_.end()) state.speedBias=sb->second; return state;
 }
@@ -380,6 +387,12 @@ bool GlobalSlamGraph::bundleAdjust(int iterations,int threads,double sigmaTransl
     ::ceres::Problem::Options ownership; ownership.cost_function_ownership=::ceres::DO_NOT_TAKE_OWNERSHIP;
     auto rig=rigExtrinsic_; std::vector<std::shared_ptr<::ceres::CostFunction>> costs;
     ::ceres::Problem problem(ownership); problem.AddParameterBlock(rig.data(),7,new LeftSE3Manifold);
+    Eigen::Vector3d gravity=gravityDirection_;
+    if(parameters_.imu.estimate_gravity_direction) {
+        problem.AddParameterBlock(gravity.data(),3,new GravityDirectionManifold);
+        auto prior=std::make_shared<GravityDirectionPrior>(Eigen::Vector3d::UnitZ(),parameters_.imu.sigma_gravity_direction_rad);
+        costs.push_back(prior);problem.AddResidualBlock(prior.get(),nullptr,gravity.data());
+    }
     if(sigmaTranslation<=0 || sigmaRotation<=0) problem.SetParameterBlockConstant(rig.data());
     else {
         const auto ref=ParameterBlock::pose({BlockKind::CameraExtrinsic,0},transform(rig.data()));
@@ -420,7 +433,9 @@ bool GlobalSlamGraph::bundleAdjust(int iterations,int threads,double sigmaTransl
             b.T_WB=transform(poses.at(b.id).data()); b.speedBias=speedBias.at(b.id);
             try {
                 const auto cost=factor::makeBodyImuFactor(it->second.imu,parameters_.imu,a,b); costs.push_back(cost);
-                problem.AddResidualBlock(cost.get(),nullptr,poses.at(a.id).data(),speedBias.at(a.id).data(),poses.at(b.id).data(),speedBias.at(b.id).data());
+                std::vector<double*> blocks{poses.at(a.id).data(),speedBias.at(a.id).data(),poses.at(b.id).data(),speedBias.at(b.id).data()};
+                if(parameters_.imu.estimate_gravity_direction) blocks.push_back(gravity.data());
+                problem.AddResidualBlock(cost.get(),nullptr,blocks);
             } catch(const std::exception& exception) { error=exception.what(); return false; }
         }
         const auto id=nodes_.begin()->first;
@@ -442,6 +457,7 @@ bool GlobalSlamGraph::bundleAdjust(int iterations,int threads,double sigmaTransl
     for(auto& pose:poses) options.linear_solver_ordering->AddElementToGroup(pose.second.data(),1);
     if(parameters_.imu.use) for(auto& sb:speedBias) options.linear_solver_ordering->AddElementToGroup(sb.second.data(),1);
     options.linear_solver_ordering->AddElementToGroup(rig.data(),1);
+    if(parameters_.imu.estimate_gravity_direction) options.linear_solver_ordering->AddElementToGroup(gravity.data(),1);
     ::ceres::Solver::Summary summary; ::ceres::Solve(options,&problem,&summary);
     if(!summary.IsSolutionUsable() || !std::isfinite(summary.final_cost) || summary.final_cost>summary.initial_cost+1e-8*std::max(1.0,summary.initial_cost)) {
         error="Historical BA rejected: "+summary.BriefReport(); return false;
@@ -451,6 +467,7 @@ bool GlobalSlamGraph::bundleAdjust(int iterations,int threads,double sigmaTransl
     for(const auto& sb:speedBias) if(!sb.second.allFinite()) { error="Non-finite BA speed/bias"; return false; }
     for(const auto& pose:poses) nodes_.at(pose.first).global=transform(pose.second.data());
     bundleAdjusted_=true; if(parameters_.imu.use) bundleSpeedBias_=std::move(speedBias);
+    gravityDirection_=gravity;
     for(const auto& point:points) points_.at(point.first).position=transformPoint(globalPose(points_.at(point.first).anchor).inverse(),point.second);
     rigExtrinsic_=std::move(rig); return true;
 }

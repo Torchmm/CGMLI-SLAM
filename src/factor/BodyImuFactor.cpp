@@ -1,5 +1,6 @@
 #include "BodyImuFactor.hpp"
 #include "ImuError.hpp"
+#include <backend/GravityDirection.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -36,22 +37,33 @@ Eigen::Vector3d gyroAt(const ImuMeasurementDeque& samples,const Time& t) {
     const double alpha=(t-before->timeStamp).toSec()/span;
     return (1-alpha)*before->measurement.gyroscopes+alpha*next->measurement.gyroscopes;
 }
+double startupImuHistorySeconds(const ImuParameters& p) {
+    return ceres::ImuStationarityOptions().minimumDuration+p.max_sample_gap;
+}
 bool initializeImu(const ImuMeasurementDeque& samples,const ImuParameters& p,const Time& time,
-    kinematics::Transformation& pose,SpeedAndBias& sb,std::string& error) {
-    ImuMeasurementDeque interval;
-    const Time beginning=time.toSec()<0.5?Time(0,0):time-Duration(0.5);
-    for(const auto& m:samples) if(m.timeStamp>=beginning && m.timeStamp<=time) interval.push_back(m);
-    if(interval.size()<10 || (interval.back().timeStamp-interval.front().timeStamp).toSec()<0.4) {
-        error="Waiting for at least 0.4 seconds of startup IMU"; return false;
-    }
-    std::string reason;
-    if(!validImuInterval(interval,interval.front().timeStamp,interval.back().timeStamp,reason,p.max_sample_gap)) { error=reason; return false; }
+    kinematics::Transformation& pose,SpeedAndBias& sb,std::string& error,ceres::ImuStationarityStatistics* startupStatistics) {
+    if(startupStatistics) *startupStatistics={};
     cgmli::ceres::ImuStationarityOptions stationary;
     stationary.gravity=p.g; stationary.maximumSampleGap=p.max_sample_gap;
     stationary.accelBias=p.a0; stationary.gyroBiasPrior=p.g0;
+    ImuMeasurementDeque interval;
+    const Time beginning=time.toSec()<stationary.minimumDuration?Time(0,0):time-Duration(stationary.minimumDuration);
+    const ImuMeasurement* bracket=nullptr;
+    for(const auto& m:samples) {
+        if(m.timeStamp<beginning)bracket=&m;
+        else if(m.timeStamp<=time)interval.push_back(m);
+    }
+    // Frame epochs rarely coincide exactly with an IMU sample. Include the
+    // preceding bracket so a nominal two-second interval cannot stay at 1.995 s.
+    if(bracket && !interval.empty() && interval.front().timeStamp>beginning)interval.push_front(*bracket);
     cgmli::ceres::ImuStationarityStatistics statistics;
     kinematics::Transformation initialized;
-    if(!cgmli::ceres::ImuError::initPose(interval,initialized,stationary,&statistics) || !initialized.T().allFinite()) {
+    bool accepted=cgmli::ceres::ImuError::initPose(interval,initialized,stationary,&statistics);
+    if(accepted && (time-interval.back().timeStamp).toSec()>stationary.maximumSampleGap) {
+        accepted=false;statistics.reason="startup IMU does not reach candidate time";
+    }
+    if(startupStatistics) *startupStatistics=statistics;
+    if(!accepted || !initialized.T().allFinite()) {
         error="Stationary IMU initialization withheld: "+statistics.reason; return false;
     }
     SpeedAndBias value=SpeedAndBias::Zero(); value.segment<3>(3)=statistics.meanGyro; value.tail<3>()=p.a0;
@@ -59,12 +71,20 @@ bool initializeImu(const ImuMeasurementDeque& samples,const ImuParameters& p,con
 }
 bool propagateImu(const ImuMeasurementDeque& samples,const ImuParameters& p,
     kinematics::Transformation& pose,SpeedAndBias& sb,const Time& start,const Time& end,
-    Eigen::Matrix<double,15,15>* covariance,Eigen::Matrix<double,15,15>* jacobian) {
+    Eigen::Matrix<double,15,15>* covariance,Eigen::Matrix<double,15,15>* jacobian,
+    const Eigen::Vector3d& gravityDirection) {
+    if(!backend::validGravityDirection(gravityDirection)) return false;
     std::string error; if(!validImuInterval(samples,start,end,error,p.max_sample_gap)) return false;
     auto nextPose=pose; auto nextSb=sb;
     Eigen::Matrix<double,15,15> cov=Eigen::Matrix<double,15,15>::Zero(),jac=cov;
     if(cgmli::ceres::ImuError::propagation(samples,p,nextPose,nextSb,start,end,covariance?&cov:nullptr,jacobian?&jac:nullptr)<=0
         || !nextPose.T().allFinite() || !nextSb.allFinite() || !cov.allFinite() || !jac.allFinite()) return false;
+    const double dt=(end-start).toSec();
+    const Eigen::Vector3d correction=p.g*(gravityDirection-Eigen::Vector3d::UnitZ());
+    if(correction.squaredNorm()>0) {
+        nextPose.set(nextPose.r()-0.5*dt*dt*correction,nextPose.q());
+        nextSb.head<3>()-=dt*correction;
+    }
     pose=nextPose; sb=nextSb; if(covariance) *covariance=cov; if(jacobian) *jacobian=jac; return true;
 }
 namespace {
@@ -117,8 +137,9 @@ public:
         fixedLinearization_=true; redo_=false;
     }
 };
-class BodyImuCost final : public ::ceres::SizedCostFunction<15,7,9,7,9> {
+class BodyImuCost final : public ::ceres::CostFunction {
 public:
+    bool estimatesGravity() const {return estimateGravity_;}
     void exportData(backend::detail::FrozenImuData& out) const {
         cost_->exportData(out);
         const auto q=T_BS_.q().coeffs(); const auto p=T_BS_.r();
@@ -143,7 +164,10 @@ public:
     BodyImuCost(const ImuMeasurementDeque& m,const ImuParameters& p,
         const backend::StateEstimate& first,const backend::StateEstimate& second,
         const BodyImuCost* previous=nullptr,bool* appended=nullptr)
-        : T_BS_(p.T_BS),gyro_{gyroAt(m,first.timestamp),gyroAt(m,second.timestamp)} {
+        : T_BS_(p.T_BS),gyro_{gyroAt(m,first.timestamp),gyroAt(m,second.timestamp)},
+          estimateGravity_(p.estimate_gravity_direction),gravityMagnitude_(p.g) {
+        set_num_residuals(15);
+        *mutable_parameter_block_sizes()=estimateGravity_?std::vector<int32_t>{7,9,7,9,3}:std::vector<int32_t>{7,9,7,9};
         if(appended) *appended=false;
         Vector16 x; x.head<3>()=first.T_WB.r(); x.segment<4>(3)=first.T_WB.q().coeffs(); x.tail<9>()=first.speedBias;
         const auto sensor=sensorCoordinates(x,T_BS_,gyro_[0]);
@@ -175,8 +199,15 @@ public:
         const double* inputs[]{sensor[0].data(),sensor[0].data()+7,sensor[1].data(),sensor[1].data()+7};
         J7 poseJac[2]; J9 sbJac[2];
         double* sensorJac[]{poseJac[0].data(),sbJac[0].data(),poseJac[1].data(),sbJac[1].data()};
-        if(!cost_->Evaluate(inputs,residuals,jacobians?sensorJac:nullptr)
-            || !Eigen::Map<const Eigen::Matrix<double,15,1>>(residuals).allFinite()) return false;
+        if(estimateGravity_) {
+            const Eigen::Vector3d gravity=gravityMagnitude_*Eigen::Map<const Eigen::Vector3d>(parameters[4]);
+            if(!cost_->EvaluateWithGravityVector(inputs,residuals,jacobians?sensorJac:nullptr,nullptr,gravity,
+                jacobians?jacobians[4]:nullptr)) return false;
+            if(jacobians && jacobians[4]) {
+                Eigen::Map<Eigen::Matrix<double,15,3,Eigen::RowMajor>> J(jacobians[4]);J*=gravityMagnitude_;
+            }
+        } else if(!cost_->Evaluate(inputs,residuals,jacobians?sensorJac:nullptr)) return false;
+        if(!Eigen::Map<const Eigen::Matrix<double,15,1>>(residuals).allFinite()) return false;
         if(jacobians) for(int i=0;i<2;++i) {
             if(!jacobians[2*i] && !jacobians[2*i+1]) continue;
             // Differentiate only the inexpensive coordinate map; preintegration and
@@ -199,8 +230,12 @@ private:
     kinematics::Transformation T_BS_;
     std::array<Eigen::Vector3d,2> gyro_;
     std::shared_ptr<const FrozenImu> cost_,prefix_;
+    bool estimateGravity_;
+    double gravityMagnitude_;
 };
-class SuppressedImuCost final : public ::ceres::SizedCostFunction<15,7,9,7,9> {
+class SuppressedImuCost final : public ::ceres::CostFunction {
+public:
+    explicit SuppressedImuCost(bool gravity=false) {set_num_residuals(15);*mutable_parameter_block_sizes()=gravity?std::vector<int32_t>{7,9,7,9,3}:std::vector<int32_t>{7,9,7,9};}
     bool Evaluate(double const* const*,double*,double**) const override { return false; }
 };
 }
@@ -209,25 +244,33 @@ bool diagnoseBodyImu(const ::ceres::CostFunction& cost,double const* const* x,Bo
 }
 bool exportFrozenImu(const ::ceres::CostFunction& cost,backend::detail::FrozenImuData& out) {
     const auto* native=dynamic_cast<const BodyImuCost*>(&cost);
-    if(!native) return false;
+    if(!native || native->estimatesGravity()) return false; // The four-block GPU format cannot represent S2; use the complete host factor.
     native->exportData(out);
     return true;
 }
 bool checkBodyImuJacobians(const ::ceres::CostFunction& cost,double const* const* x,BodyImuJacobianCheck& out) {
     out=BodyImuJacobianCheck();
-    if(!dynamic_cast<const BodyImuCost*>(&cost)) return false;
+    const auto* native=dynamic_cast<const BodyImuCost*>(&cost);if(!native) return false;
+    const bool gravity=native->estimatesGravity();
     J7 poseJac[2]; J9 sbJac[2];
-    double* jac[]{poseJac[0].data(),sbJac[0].data(),poseJac[1].data(),sbJac[1].data()};
+    Eigen::Matrix<double,15,3,Eigen::RowMajor> gravityJac;
+    double* jac[]{poseJac[0].data(),sbJac[0].data(),poseJac[1].data(),sbJac[1].data(),gravityJac.data()};
     Eigen::Matrix<double,15,1> residual;
     if(!cost.Evaluate(x,residual.data(),jac)) return false;
     const backend::LeftSE3Manifold manifold;
-    for(int block=0;block<4;++block) {
-        const bool isPose=block%2==0; const int tangent=isPose?6:9,ambient=isPose?7:9;
+    const backend::GravityDirectionManifold gravityManifold;
+    for(int block=0;block<(gravity?5:4);++block) {
+        const bool isGravity=block==4,isPose=block<4 && block%2==0;
+        const int tangent=isGravity?2:isPose?6:9,ambient=isGravity?3:isPose?7:9;
         Eigen::MatrixXd analytic(15,tangent);
         if(isPose) {
             Eigen::Matrix<double,7,6,Eigen::RowMajor> lift;
             if(!manifold.PlusJacobian(x[block],lift.data())) return false;
             analytic=poseJac[block/2]*lift;
+        } else if(isGravity) {
+            Eigen::Matrix<double,3,2,Eigen::RowMajor> lift;
+            if(!gravityManifold.PlusJacobian(x[block],lift.data())) return false;
+            analytic=gravityJac*lift;
         } else analytic=sbJac[block/2];
         if(!analytic.allFinite()) return false;
         for(int column=0;column<tangent;++column) {
@@ -237,8 +280,12 @@ bool checkBodyImuJacobians(const ::ceres::CostFunction& cost,double const* const
                 Eigen::Matrix<double,6,1> delta=Eigen::Matrix<double,6,1>::Zero(); delta[column]=h;
                 if(!manifold.Plus(x[block],delta.data(),plus.data())) return false;
                 delta[column]=-h; if(!manifold.Plus(x[block],delta.data(),minus.data())) return false;
+            } else if(isGravity) {
+                Eigen::Vector2d delta=Eigen::Vector2d::Zero();delta[column]=h;
+                if(!gravityManifold.Plus(x[block],delta.data(),plus.data())) return false;
+                delta[column]=-h;if(!gravityManifold.Plus(x[block],delta.data(),minus.data())) return false;
             } else { plus[column]+=h; minus[column]-=h; }
-            const double* parameters[]{x[0],x[1],x[2],x[3]};
+            const double* parameters[]{x[0],x[1],x[2],x[3],gravity?x[4]:nullptr};
             Eigen::Matrix<double,15,1> rp,rm;
             parameters[block]=plus.data(); if(!cost.Evaluate(parameters,rp.data(),nullptr)) return false;
             parameters[block]=minus.data(); if(!cost.Evaluate(parameters,rm.data(),nullptr)) return false;
@@ -282,8 +329,9 @@ backend::FactorRecord makeBodyImuRecord(const ImuMeasurementDeque& samples,const
     record.epochs={first.id,second.id};
     record.keys={backend::BlockKey::pose(first.id),backend::BlockKey::speedBias(first.id),
         backend::BlockKey::pose(second.id),backend::BlockKey::speedBias(second.id)};
+    if(p.estimate_gravity_direction) record.keys.push_back(backend::BlockKey::gravityDirection());
     record.solveEnabled=(second.timestamp-first.timestamp).toSec()<=maximumDuration;
-    record.cost=record.solveEnabled?makeBodyImuFactor(replay->samples,p,first,second):std::make_shared<SuppressedImuCost>();
+    record.cost=record.solveEnabled?makeBodyImuFactor(replay->samples,p,first,second):std::make_shared<SuppressedImuCost>(p.estimate_gravity_direction);
     if(!record.solveEnabled) { replay->integrationMode="suppressed_duration"; record.reason="IMU interval exceeds maximum duration"; }
     record.imuReplay=std::move(replay); return record;
 }
@@ -295,7 +343,7 @@ void configureBodyImuDuration(backend::FactorRecord& record,double maximumDurati
         throw std::invalid_argument("IMU interval metadata does not match its endpoint epochs");
     const bool enabled=(record.imuReplay->end-record.imuReplay->start).toSec()<=maximumDuration;
     if(!enabled) {
-        record.solveEnabled=false; record.cost=std::make_shared<SuppressedImuCost>();
+        record.solveEnabled=false; record.cost=std::make_shared<SuppressedImuCost>(record.imuReplay->parameters->estimate_gravity_direction);
         record.reason="IMU interval exceeds maximum duration";
     } else if(!record.solveEnabled) {
         if(!record.imuReplay->completeSamples) throw std::invalid_argument("cannot reactivate a pruned IMU interval");
@@ -310,17 +358,19 @@ bool mergeBodyImuRecords(const backend::FactorRecord& left,const backend::Factor
         error="invalid IMU merge storage/duration policy"; return false;
     }
     if(!left.imuReplay || !right.imuReplay || !left.imuReplay->parameters || !right.imuReplay->parameters
-        || left.loss || right.loss || left.keys.size()!=4 || right.keys.size()!=4
+        || left.loss || right.loss || left.keys.size()<4 || right.keys.size()<4
         || left.keys[2]!=right.keys[0] || left.keys[3]!=right.keys[1]
         || left.keys[0]!=backend::BlockKey::pose(first.id) || right.keys[2]!=backend::BlockKey::pose(last.id)
         || std::isfinite(left.nisThreshold) || std::isfinite(right.nisThreshold)) {
         error="IMU merge requires adjacent native ungated/unrobustified edges"; return false;
     }
     const StateId middle(left.keys[2].id);
-    const std::vector<backend::BlockKey> expectedLeft{backend::BlockKey::pose(first.id),backend::BlockKey::speedBias(first.id),
+    std::vector<backend::BlockKey> expectedLeft{backend::BlockKey::pose(first.id),backend::BlockKey::speedBias(first.id),
         backend::BlockKey::pose(middle),backend::BlockKey::speedBias(middle)};
-    const std::vector<backend::BlockKey> expectedRight{backend::BlockKey::pose(middle),backend::BlockKey::speedBias(middle),
+    std::vector<backend::BlockKey> expectedRight{backend::BlockKey::pose(middle),backend::BlockKey::speedBias(middle),
         backend::BlockKey::pose(last.id),backend::BlockKey::speedBias(last.id)};
+    if(left.imuReplay->parameters->estimate_gravity_direction) expectedLeft.push_back(backend::BlockKey::gravityDirection());
+    if(right.imuReplay->parameters->estimate_gravity_direction) expectedRight.push_back(backend::BlockKey::gravityDirection());
     if(left.kind!=backend::FactorKind::Imu || right.kind!=backend::FactorKind::Imu
         || left.keys!=expectedLeft || right.keys!=expectedRight || !(first.id<middle && middle<last.id)
         || left.imuReplay->start!=first.timestamp || right.imuReplay->end!=last.timestamp
@@ -330,7 +380,7 @@ bool mergeBodyImuRecords(const backend::FactorRecord& left,const backend::Factor
     const auto& a=*left.imuReplay->parameters; const auto& b=*right.imuReplay->parameters;
     // These are the parameters used by BodyImuCost/FrozenImu. A calibration or
     // noise change must never silently reinterpret one half of the interval.
-    if((a.T_BS.T()-b.T_BS.T()).norm()>1e-12 || a.g!=b.g || a.a_max!=b.a_max || a.g_max!=b.g_max
+    if((a.T_BS.T()-b.T_BS.T()).norm()>1e-12 || a.g!=b.g || a.estimate_gravity_direction!=b.estimate_gravity_direction || a.a_max!=b.a_max || a.g_max!=b.g_max
         || a.sigma_g_c!=b.sigma_g_c || a.sigma_a_c!=b.sigma_a_c
         || a.sigma_gw_c!=b.sigma_gw_c || a.sigma_aw_c!=b.sigma_aw_c || a.max_sample_gap!=b.max_sample_gap) {
         error="IMU merge calibration/noise mismatch"; return false;
@@ -368,7 +418,8 @@ bool mergeBodyImuRecords(const backend::FactorRecord& left,const backend::Factor
             replay->samples=std::move(merged); out=backend::FactorRecord(); out.kind=backend::FactorKind::Imu;
             out.epochs={first.id,last.id}; out.keys={backend::BlockKey::pose(first.id),backend::BlockKey::speedBias(first.id),
                 backend::BlockKey::pose(last.id),backend::BlockKey::speedBias(last.id)};
-            out.imuReplay=replay; out.solveEnabled=false; out.cost=std::make_shared<SuppressedImuCost>();
+            if(a.estimate_gravity_direction) out.keys.push_back(backend::BlockKey::gravityDirection());
+            out.imuReplay=replay; out.solveEnabled=false; out.cost=std::make_shared<SuppressedImuCost>(a.estimate_gravity_direction);
             out.reason="IMU interval exceeds maximum duration";
         } else {
             if(!validImuInterval(merged,first.timestamp,last.timestamp,error,a.max_sample_gap)) return false;
@@ -380,6 +431,7 @@ bool mergeBodyImuRecords(const backend::FactorRecord& left,const backend::Factor
             out.keys={backend::BlockKey::pose(first.id),backend::BlockKey::speedBias(first.id),
                 backend::BlockKey::pose(last.id),backend::BlockKey::speedBias(last.id)};
             out.cost=std::make_shared<BodyImuCost>(replay->samples,a,first,last,old,&appended);
+            if(a.estimate_gravity_direction) out.keys.push_back(backend::BlockKey::gravityDirection());
             replay->integrationMode=appended?"incremental":"full"; out.imuReplay=std::move(replay);
         }
     }

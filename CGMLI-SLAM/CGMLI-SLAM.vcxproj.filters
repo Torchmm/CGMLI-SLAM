@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="源文件">
@@ -43,6 +43,11 @@
     <Filter Include="源文件\pipeline">
       <UniqueIdentifier>{27408857-00b7-41af-a5af-c6ad15f61026}</UniqueIdentifier>
     </Filter>
+    <Filter Include="源文件\lidar">
+      <UniqueIdentifier>{a180033d-5ad3-480b-8c97-900eee9e6122}</UniqueIdentifier>
+    </Filter>
+    <ClInclude Include="..\src\lidar\HashMapCapacity.hpp" />
+    <ClInclude Include="..\src\pipeline\RuntimeStationarity.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\utils\Duration.cpp">
@@ -95,6 +100,15 @@
     </ClCompile>
     <ClCompile Include="..\src\frontend\Frontend.cpp">
       <Filter>源文件\frontend</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\lidar\LidarFrontend.cpp">
+      <Filter>源文件\lidar</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\lidar\LocalMap.cpp">
+      <Filter>源文件\lidar</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\lidar\PointCloud.cpp">
+      <Filter>源文件\lidar</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -176,12 +190,6 @@
     <ClInclude Include="..\src\frontend\stereo_triangulation.hpp">
       <Filter>源文件\frontend</Filter>
     </ClInclude>
-    <ClInclude Include="..\src\visual\features\OrbCuda.hpp">
-      <Filter>头文件\visual\features</Filter>
-    </ClInclude>
-    <ClInclude Include="..\src\visual\features\OrbMatchCuda.hpp">
-      <Filter>头文件\visual\features</Filter>
-    </ClInclude>
     <ClInclude Include="..\src\visual\features\OrbFeatureExtractor.hpp">
       <Filter>头文件</Filter>
     </ClInclude>
@@ -221,6 +229,30 @@
     <ClInclude Include="..\src\frontend\Frontend.hpp">
       <Filter>源文件\frontend</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\visual\features\OrbMatchCuda.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\visual\features\OrbCuda.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\GpuRetainedFactors.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\GpuRetainedPacking.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\GpuRetainedFactorMath.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\lidar\PointCloud.hpp">
+      <Filter>源文件\lidar</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\lidar\LidarFrontend.hpp">
+      <Filter>源文件\lidar</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\lidar\LocalMap.hpp">
+      <Filter>源文件\lidar</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Filter Include="源文件\backend">
@@ -247,6 +279,9 @@
       <Filter>源文件\backend</Filter>
     </ClCompile>
     <ClInclude Include="..\src\backend\BackendTypes.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\GravityDirection.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
     <ClCompile Include="..\src\backend\FixedLagBackend.cpp">
@@ -335,15 +370,6 @@
     <ClInclude Include="..\src\backend\VisualBatchAudit.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
-    <ClInclude Include="..\src\backend\GpuRetainedFactors.hpp">
-      <Filter>backend</Filter>
-    </ClInclude>
-    <ClInclude Include="..\src\backend\GpuRetainedPacking.hpp">
-      <Filter>backend</Filter>
-    </ClInclude>
-    <ClInclude Include="..\src\backend\GpuRetainedFactorMath.hpp">
-      <Filter>backend</Filter>
-    </ClInclude>
     <ClInclude Include="..\src\backend\VisualCudaBatch.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
@@ -424,6 +450,12 @@
     <ClInclude Include="..\src\visualization\ViVisualizer.hpp">
       <Filter>源文件\visualization</Filter>
     </ClInclude>
+    <ClCompile Include="..\src\visualization\SlamVizVisualizationOutput.cpp" Condition="'$(SlamVizRoot)'!='' and '$(Platform)'=='x64'">
+      <Filter>源文件\visualization</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\visualization\SlamVizVisualizationOutput.hpp">
+      <Filter>源文件\visualization</Filter>
+    </ClInclude>
     <ClCompile Include="..\src\utils\Timer.cpp">
       <Filter>源文件\utils</Filter>
     </ClCompile>
@@ -435,54 +467,116 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <Filter Include="源文件\visualization"><UniqueIdentifier>{DD2D37A1-9B46-4B6E-8E8A-BD937D14CB80}</UniqueIdentifier></Filter>
+    <Filter Include="源文件\visualization">
+      <UniqueIdentifier>{DD2D37A1-9B46-4B6E-8E8A-BD937D14CB80}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
-    <Filter Include="源文件\factor"><UniqueIdentifier>{EDA153E3-E2A3-4C1F-8331-1E433385FD73}</UniqueIdentifier></Filter>
-    <ClCompile Include="..\src\factor\ImuError.cpp"><Filter>源文件\factor</Filter></ClCompile>
-    <ClInclude Include="..\src\factor\ImuError.hpp"><Filter>源文件\factor</Filter></ClInclude>
+    <Filter Include="源文件\factor">
+      <UniqueIdentifier>{EDA153E3-E2A3-4C1F-8331-1E433385FD73}</UniqueIdentifier>
+    </Filter>
+    <ClCompile Include="..\src\factor\ImuError.cpp">
+      <Filter>源文件\factor</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\factor\ImuError.hpp">
+      <Filter>源文件\factor</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\src\factor\ErrorInterface.cpp"><Filter>源文件\factor</Filter></ClCompile>
-    <ClInclude Include="..\src\factor\ErrorInterface.hpp"><Filter>源文件\factor</Filter></ClInclude>
-    <ClCompile Include="..\src\factor\PoseLocalParameterization.cpp"><Filter>源文件\factor</Filter></ClCompile>
-    <ClInclude Include="..\src\factor\PoseLocalParameterization.hpp"><Filter>源文件\factor</Filter></ClInclude>
-    <ClCompile Include="..\src\factor\BodyImuFactor.cpp"><Filter>源文件\factor</Filter></ClCompile>
-    <ClInclude Include="..\src\factor\BodyImuFactor.hpp"><Filter>源文件\factor</Filter></ClInclude>
-    <ClInclude Include="..\src\factor\ode.hpp"><Filter>源文件\factor</Filter></ClInclude>
-    <ClInclude Include="..\src\factor\PseudoInverse.hpp"><Filter>源文件\factor</Filter></ClInclude>
-    <ClCompile Include="..\src\backend\GlobalSlamGraph.cpp"><Filter>源文件\backend</Filter></ClCompile>
-    <ClInclude Include="..\src\backend\GlobalSlamGraph.hpp"><Filter>源文件\backend</Filter></ClInclude>
-    <ClCompile Include="..\src\pipeline\StateOutput.cpp"><Filter>源文件\pipeline</Filter></ClCompile>
-    <ClInclude Include="..\src\pipeline\StateOutput.hpp"><Filter>源文件\pipeline</Filter></ClInclude>
-    <None Include="..\src\pipeline\tests\NativeSlamRegression.cpp"><Filter>源文件\pipeline</Filter></None>
+    <ClCompile Include="..\src\factor\ErrorInterface.cpp">
+      <Filter>源文件\factor</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\factor\ErrorInterface.hpp">
+      <Filter>源文件\factor</Filter>
+    </ClInclude>
+    <ClCompile Include="..\src\factor\PoseLocalParameterization.cpp">
+      <Filter>源文件\factor</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\factor\PoseLocalParameterization.hpp">
+      <Filter>源文件\factor</Filter>
+    </ClInclude>
+    <ClCompile Include="..\src\factor\BodyImuFactor.cpp">
+      <Filter>源文件\factor</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\factor\BodyImuFactor.hpp">
+      <Filter>源文件\factor</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\factor\ode.hpp">
+      <Filter>源文件\factor</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\factor\PseudoInverse.hpp">
+      <Filter>源文件\factor</Filter>
+    </ClInclude>
+    <ClCompile Include="..\src\backend\GlobalSlamGraph.cpp">
+      <Filter>源文件\backend</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\backend\GlobalSlamGraph.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
+    <ClCompile Include="..\src\pipeline\StateOutput.cpp">
+      <Filter>源文件\pipeline</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\pipeline\StateOutput.hpp">
+      <Filter>源文件\pipeline</Filter>
+    </ClInclude>
+    <None Include="..\src\pipeline\tests\NativeSlamRegression.cpp">
+      <Filter>源文件\pipeline</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
-    <Filter Include="源文件\offline"><UniqueIdentifier>{2d6e0be5-9bdc-4828-aea8-2090dbdfbf5f}</UniqueIdentifier></Filter>
-    <Filter Include="源文件\app"><UniqueIdentifier>{0d19d79b-fad7-4ae0-9120-5b611eed88ca}</UniqueIdentifier></Filter>
-    <ClCompile Include="..\src\offline\HiltiBinReader.cpp"><Filter>源文件\offline</Filter></ClCompile>
-    <ClInclude Include="..\src\offline\HiltiBinReader.hpp"><Filter>源文件\offline</Filter></ClInclude>
-    <ClCompile Include="..\src\offline\HiltiDatasetReader.cpp"><Filter>源文件\offline</Filter></ClCompile>
-    <ClInclude Include="..\src\offline\HiltiDatasetReader.hpp"><Filter>源文件\offline</Filter></ClInclude>
-    <ClCompile Include="..\src\app\offline_main.cpp"><Filter>源文件\app</Filter></ClCompile>
-    <None Include="..\src\offline\tests\HiltiOfflineRegression.cpp"><Filter>源文件\offline</Filter></None>
-    <None Include="..\src\offline\README.md"><Filter>源文件\offline</Filter></None>
-    <None Include="..\src\offline\tools\check_offline_static.ps1"><Filter>源文件\offline</Filter></None>
+    <Filter Include="源文件\offline">
+      <UniqueIdentifier>{2d6e0be5-9bdc-4828-aea8-2090dbdfbf5f}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="源文件\app">
+      <UniqueIdentifier>{0d19d79b-fad7-4ae0-9120-5b611eed88ca}</UniqueIdentifier>
+    </Filter>
+    <ClCompile Include="..\src\offline\HiltiBinReader.cpp">
+      <Filter>源文件\offline</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\offline\HiltiBinReader.hpp">
+      <Filter>源文件\offline</Filter>
+    </ClInclude>
+    <ClCompile Include="..\src\offline\HiltiDatasetReader.cpp">
+      <Filter>源文件\offline</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\offline\HiltiDatasetReader.hpp">
+      <Filter>源文件\offline</Filter>
+    </ClInclude>
+    <ClCompile Include="..\src\app\offline_main.cpp">
+      <Filter>源文件\app</Filter>
+    </ClCompile>
+    <None Include="..\src\offline\tests\HiltiOfflineRegression.cpp">
+      <Filter>源文件\offline</Filter>
+    </None>
+    <None Include="..\src\offline\README.md">
+      <Filter>源文件\offline</Filter>
+    </None>
+    <None Include="..\src\offline\tools\check_offline_static.ps1">
+      <Filter>源文件\offline</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
-    <Filter Include="Configuration"><UniqueIdentifier>{32f20d55-a0b7-4dd1-ad81-c68b6bd3e0d1}</UniqueIdentifier></Filter>
-    <None Include="..\config\hilti_robot_estimator.yaml"><Filter>Configuration</Filter></None>
-    <None Include="..\config\README.md"><Filter>Configuration</Filter></None>
-    <None Include="..\config\tools\check_hilti_config.py"><Filter>Configuration</Filter></None>
-    <None Include="..\config\reference\hilti2023_robot\SOURCE.json"><Filter>Configuration</Filter></None>
-    <None Include="..\config\reference\hilti2023_robot\calibration.txt"><Filter>Configuration</Filter></None>
-    <None Include="..\config\reference\hilti2023_robot\calibration.yaml"><Filter>Configuration</Filter></None>
-    <None Include="..\config\reference\hilti2023_robot\calibration_cams.yaml"><Filter>Configuration</Filter></None>
-    <None Include="..\config\reference\hilti2023_robot\calibration_imu.yaml"><Filter>Configuration</Filter></None>
-    <None Include="..\config\reference\hilti2023_robot\calibration_lidar.yaml"><Filter>Configuration</Filter></None>
+    <Filter Include="Configuration">
+      <UniqueIdentifier>{32f20d55-a0b7-4dd1-ad81-c68b6bd3e0d1}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\src\app\CsvOffline.cpp"><Filter>源文件\app</Filter></ClCompile>
-    <ClInclude Include="..\src\app\CsvOffline.hpp"><Filter>源文件\app</Filter></ClInclude>
+    <ClCompile Include="..\src\app\CsvOffline.cpp">
+      <Filter>源文件\app</Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\app\CsvOffline.hpp">
+      <Filter>源文件\app</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\lidar\Deskew.cpp" />
+    <ClCompile Include="..\src\lidar\PointPlaneFactor.cpp" />
+    <ClCompile Include="..\src\lidar\HierarchicalHashMap.cpp" />
+    <ClInclude Include="..\src\lidar\DeskewMath.hpp" />
+    <ClInclude Include="..\src\lidar\HashVoxelMath.hpp" />
+    <ClInclude Include="..\src\lidar\HashVoxelStorage.hpp" />
+    <ClInclude Include="..\src\lidar\HierarchicalHashMap.hpp" />
+    <ClInclude Include="..\src\lidar\CudaHashMap.hpp" />
+    <CudaCompile Include="..\src\lidar\CudaHashMap.cu" />
   </ItemGroup>
 </Project>

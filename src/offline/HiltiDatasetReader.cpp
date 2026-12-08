@@ -15,19 +15,34 @@ Time projectTime(int64_t ns) {
         throw std::runtime_error("Sensor timestamp exceeds project Time range");
     Time result; result.fromNSec(uint64_t(ns)); return result;
 }
+HiltiTopics activeTopics(HiltiTopics topics,const ViParameters& parameters) {
+    topics.readCameras=usesVision(parameters.mode);
+    topics.requireLidar=usesLidar(parameters.mode);
+    if(topics.readCameras) topics.cameraCount=parameters.nCameraSystem.numCameras();
+    return topics;
+}
 }
 HiltiDatasetReader::HiltiDatasetReader(const std::filesystem::path& path,const ViParameters& parameters,
-    const HiltiReaderOptions& options):binary_(path,options.topics),parameters_(parameters),options_(options) {
-    if(!parameters_.imu.use || parameters_.nCameraSystem.numCameras()!=4)
-        throw std::runtime_error("Hilti reader requires enabled IMU and four calibrated cameras in front/left/rear/right LEFT order");
-    for(size_t c=0;c<4;++c) if(!parameters_.nCameraSystem.cameraType(c).isUsed)
-        throw std::runtime_error("All four Hilti left cameras must be enabled in the estimator config");
+    const HiltiReaderOptions& options):binary_(path,activeTopics(options.topics,parameters)),parameters_(parameters),options_(options) {
+    options_.topics=activeTopics(options.topics,parameters);
+    if(parameters_.mode==SlamMode::Lio) {
+        if(!parameters_.lidar || !parameters_.imu.use || !options_.decodeLidarPoints)
+            throw std::runtime_error("LIO replay requires enabled LiDAR decoding, calibration and IMU");
+        end_=binary_.lidar().size();
+        LOG(INFO)<<"[Dataset] LIO scan-clock input; scans="<<end_<<" IMU="<<binary_.imu().size();
+        return;
+    }
+    const auto cameraCount=binary_.cameraCount();
+    if(!parameters_.imu.use || !cameraCount)
+        throw std::runtime_error("Offline visual replay requires enabled IMU and calibrated cameras");
+    for(size_t c=0;c<cameraCount;++c) if(!parameters_.nCameraSystem.cameraType(c).isUsed)
+        throw std::runtime_error("All configured replay cameras must be enabled in the estimator config");
     if(!std::isfinite(parameters_.camera.image_delay) || !std::isfinite(parameters_.imu.max_sample_gap)
         || parameters_.imu.max_sample_gap<=0) throw std::runtime_error("Invalid camera timing or IMU gap limit");
     if(options_.startupPrerollNs<20000000 || options_.startupPrerollNs>5000000000LL)
         throw std::runtime_error("IMU preroll must be between 20 ms and 5 seconds");
     packets_=makeImagePackets(binary_,options_.bundleToleranceNs,&stats_.grouping);
-    if(packets_.empty()) throw std::runtime_error("No complete four-camera bundle within configured timestamp_tolerance");
+    if(packets_.empty()) throw std::runtime_error("No complete camera bundle within configured timestamp_tolerance");
     const auto& records=binary_.records(); const auto& imu=binary_.imu();
     while(first_<packets_.size() && corrected(packets_[first_])<projectTime(records[imu.front()].sensorNs)+Duration(0.02)) ++first_;
     end_=packets_.size();
@@ -41,7 +56,7 @@ HiltiDatasetReader::HiltiDatasetReader(const std::filesystem::path& path,const V
         << " usable_epochs=" << end_-first_ << " uncovered_epochs=" << stats_.uncoveredImagePackets
         << " first_image_t_ns=" << packets_[first_].timestampNs << " last_image_t_ns=" << packets_[end_-1].timestampNs
         << " bundle_tolerance_ns=" << options_.bundleToleranceNs << " IMU_preroll_ns=" << options_.startupPrerollNs;
-    for(size_t c=0;c<4;++c) LOG(INFO) << "[Dataset] camera=" << c << " topic=" << options_.topics.cameras[c]
+    for(size_t c=0;c<cameraCount;++c) LOG(INFO) << "[Dataset] camera=" << c << " topic=" << options_.topics.cameras[c]
         << " records=" << binary_.cameras()[c].size();
     LOG(INFO) << "[Dataset] imu_topic=" << options_.topics.imu << " samples=" << imu.size()
         << " lidar_topic=" << options_.topics.lidar << " scans=" << binary_.lidar().size();
@@ -72,7 +87,7 @@ void HiltiDatasetReader::setLidarCallback(LidarCallback callback) {
 }
 void HiltiDatasetReader::startStreaming() {
     if(started_) throw std::logic_error("A dataset reader can stream only once");
-    if(!imuCallback_ || !imagesCallback_ || !lidarCallback_)
+    if(!imuCallback_ || (usesVision(parameters_.mode) && !imagesCallback_) || !lidarCallback_)
         throw std::logic_error("Connect image, IMU and LiDAR consumers before streaming");
     LOG(INFO) << "[Dataset] Starting sensor stream";
     started_=true; streaming_=true;
@@ -95,15 +110,55 @@ void HiltiDatasetReader::processing() {
     try {
         const auto& records=binary_.records(); const auto& imu=binary_.imu(); const auto& lidar=binary_.lidar();
         size_t lidarCursor=0; int64_t lastImu=-1; double lidarReadMs=0;
+        const int64_t lidarOffsetNs=options_.decodeLidarPoints && parameters_.lidar
+            ? std::llround(parameters_.lidar->td_lidar_s*1e9) : 0;
         const auto milliseconds=[](const auto& beginning) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-beginning).count(); };
         const auto emitLidar=[&]() {
             const auto beginning=std::chrono::steady_clock::now();
-            const auto scan=binary_.readLidar(lidar[lidarCursor++],options_.decodeLidarPoints);
+            auto scan=binary_.readLidar(lidar[lidarCursor++],options_.decodeLidarPoints);
             lidarReadMs+=milliseconds(beginning);
             if(stop_) return;
-            if(!lidarCallback_(scan) && !stop_) throw std::runtime_error("LiDAR consumer rejected scan");
-            ++stats_.lidarScans; stats_.lidarPoints+=scan.points.size(); stats_.invalidLidarPoints+=scan.invalidPoints;
+            const auto points=scan.points.size(),invalidPoints=scan.invalidPoints;
+            if(!lidarCallback_(std::move(scan)) && !stop_) throw std::runtime_error("LiDAR consumer rejected scan");
+            ++stats_.lidarScans; stats_.lidarPoints+=points; stats_.invalidLidarPoints+=invalidPoints;
         };
+        const auto emitImu=[&](double& readMs,double& submitMs) {
+            const auto imuStarted=std::chrono::steady_clock::now();
+            const auto sample=binary_.readImu(imu[imuCursor_++]);
+            readMs+=milliseconds(imuStarted);
+            if(lastImu>=0 && double(sample.timestampNs-lastImu)*1e-9>parameters_.imu.max_sample_gap+1e-9)
+                throw std::runtime_error("Physical IMU gap exceeds configured max_sample_gap");
+            const Eigen::Vector3d acceleration(sample.acceleration[0],sample.acceleration[1],sample.acceleration[2]);
+            const Eigen::Vector3d gyro(sample.gyro[0],sample.gyro[1],sample.gyro[2]);
+            const auto started=std::chrono::steady_clock::now();
+            if(!imuCallback_(projectTime(sample.timestampNs),acceleration,gyro)) {
+                if(stop_) return;
+                throw std::runtime_error("Estimator rejected IMU input");
+            }
+            submitMs+=milliseconds(started);
+            lastImu=sample.timestampNs; ++stats_.imuSamples;
+        };
+        if(parameters_.mode==SlamMode::Lio) {
+            const auto firstImu=records[imu.front()].sensorNs;
+            const auto lastSample=records[imu.back()].sensorNs;
+            const auto firstScan=records[lidar.front()].sensorNs+lidarOffsetNs;
+            const auto start=firstScan-options_.startupPrerollNs;
+            while(imuCursor_+1<imu.size() && records[imu[imuCursor_+1]].sensorNs<start) ++imuCursor_;
+            for(; lidarCursor<lidar.size() && !stop_;) {
+                const auto scan=records[lidar[lidarCursor]].sensorNs+lidarOffsetNs;
+                if(scan-20000000<firstImu || scan+20000000>lastSample) { ++lidarCursor; ++delivered_; continue; }
+                // Send the epoch first so the control thread can drain the IMU
+                // queue even when the reader has a large prehistory to deliver.
+                emitLidar();
+                double readMs=0,submitMs=0;
+                while(!stop_ && lastImu<scan+20000000 && imuCursor_<imu.size()) emitImu(readMs,submitMs);
+                ++delivered_;
+            }
+            LOG(INFO)<<"[Dataset] LIO input ended; lidar_scans="<<stats_.lidarScans
+                <<" imu="<<stats_.imuSamples<<" lidar_points="<<stats_.lidarPoints;
+            streaming_=false;
+            return;
+        }
         struct DecodedImages {
             std::map<size_t,cv::Mat> images;
             std::map<size_t,Time> originalTimes;
@@ -134,10 +189,18 @@ void HiltiDatasetReader::processing() {
             const double imageWaitMs=milliseconds(packetStarted);
             if(stop_) break;
             if(p+1<end_) nextImages=std::async(std::launch::async,readImages,p+1);
-            const double imageReadMs=decoded.readMs; const auto submitStarted=std::chrono::steady_clock::now();
+            const double imageReadMs=decoded.readMs;
+            if(parameters_.mode==SlamMode::Lvio) {
+                const auto reference=int64_t(corrected(packet).toNSec())-lidarOffsetNs;
+                // A scan can cover this epoch even when its last point is later.
+                // Offline replay has that scan available before submitting the image.
+                while(!stop_ && lidarCursor<lidar.size() && (lidarCursor==0 || records[lidar[lidarCursor-1]].sensorNs<reference)
+                    && records[lidar[lidarCursor]].sensorNs<=reference+150000000) emitLidar();
+            }
+            const auto submitStarted=std::chrono::steady_clock::now();
             // Submit the image before its future IMU support. With bounded input
             // queues the control thread must be able to consume this interval.
-            if(decoded.images.size()!=4 || decoded.originalTimes.size()!=4) throw std::runtime_error("Incomplete four-camera bundle");
+            if(decoded.images.size()!=binary_.cameraCount() || decoded.originalTimes.size()!=binary_.cameraCount()) throw std::runtime_error("Incomplete configured-camera bundle");
             if(!imagesCallback_(projectTime(packet.timestampNs),decoded.images,decoded.originalTimes)) {
                 if(stop_) break;
                 throw std::runtime_error("Estimator rejected image input");
@@ -147,22 +210,9 @@ void HiltiDatasetReader::processing() {
             while(!stop_ && (lastImu<0 || projectTime(lastImu)<required)) {
                 if(imuCursor_>=imu.size()) throw std::runtime_error("Unexpected IMU exhaustion");
                 const auto next=records[imu[imuCursor_]].sensorNs;
-                while(!stop_ && lidarCursor<lidar.size() && records[lidar[lidarCursor]].sensorNs<=next) emitLidar();
+                while(!stop_ && lidarCursor<lidar.size() && records[lidar[lidarCursor]].sensorNs<=next-lidarOffsetNs) emitLidar();
                 if(stop_) break;
-                const auto imuStarted=std::chrono::steady_clock::now();
-                const auto sample=binary_.readImu(imu[imuCursor_++]);
-                imuReadMs+=milliseconds(imuStarted);
-                if(lastImu>=0 && double(sample.timestampNs-lastImu)*1e-9>parameters_.imu.max_sample_gap+1e-9)
-                    throw std::runtime_error("Physical IMU gap exceeds configured max_sample_gap");
-                const Eigen::Vector3d acceleration(sample.acceleration[0],sample.acceleration[1],sample.acceleration[2]);
-                const Eigen::Vector3d gyro(sample.gyro[0],sample.gyro[1],sample.gyro[2]);
-                const auto callbackStarted=std::chrono::steady_clock::now();
-                if(!imuCallback_(projectTime(sample.timestampNs),acceleration,gyro)) {
-                    if(stop_) break;
-                    throw std::runtime_error("Estimator rejected IMU input");
-                }
-                imuSubmitMs+=milliseconds(callbackStarted);
-                lastImu=sample.timestampNs; ++stats_.imuSamples;
+                emitImu(imuReadMs,imuSubmitMs);
             }
             if(!stop_) {
                 ++stats_.imagePackets; stats_.imageObservations+=packet.records.size(); ++delivered_;

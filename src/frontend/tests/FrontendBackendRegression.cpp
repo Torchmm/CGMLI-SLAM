@@ -6,6 +6,8 @@
 #include <cameras/PinholeCamera.hpp>
 #include <cameras/EucmCamera.hpp>
 #include <backend/FrameStore.hpp>
+#include <backend/BackendFactors.hpp>
+#include <factor/BodyImuFactor.hpp>
 #include <backend/WindowVisualFactor.hpp>
 #include <iostream>
 #include <stdexcept>
@@ -13,6 +15,7 @@
 
 using namespace cgmli;
 namespace {
+
 void require(bool pass,const char* message) { if(!pass) throw std::runtime_error(message); }
 struct Scene {
     cameras::NCameraSystem rig;
@@ -219,6 +222,26 @@ void promotionSurvivesImpendingEviction() {
         "deferral retains identity and current tracking without transient range optimization");
     require(estimator.window().graph().blocks.count({backend::BlockKind::Landmark,3})==0,
         "deferred range never enters Ceres");
+}
+void vinsFrontendKeyframePromotion() {
+    Scene scene(true);backend::BackendOptions backendOptions;backendOptions.vinsLandmarkMigration=true;
+    ViSlamBackend estimator(backendOptions);scene.initialize(estimator);std::string error;
+    frontend_association::Options options;options.requireKeyframeAnchor=true;options.seedMaxUntrackedSeconds=0;
+    options.replenishSeedGaps=false;
+    for(uint64_t id=1;id<=3;++id) {
+        if(id==2)for(int i=0;i<8;++i)scene.points.emplace_back(-.8+.2*i,.3,4.2+.1*i);
+        const auto frame=scene.frame(id);require(estimator.addStates(*frame,scene.state(id),{},error),"VINS keyframe frontend frame");
+        auto plan=frontend_association::propose(estimator,options);
+        const bool keyframe=id!=2;
+        frontend_association::triangulate(estimator,plan,options,scene.state(id).T_WB,true,keyframe);
+        require(estimator.applyFrontendBatch(StateId(id),plan.batch,std::nullopt,backend::SensorHealth::Valid,keyframe,error),
+            "keyframe decision must precede depth initialization within the frontend transaction");
+        size_t mature=0;
+        for(const auto& item:estimator.window().landmarks().landmarks())if(item.second.initialized) {
+            ++mature;require(estimator.isKeyframe(StateId(item.second.anchor.frameId)),"every promoted depth uses a keyframe anchor");
+        }
+        if(!mature)throw std::runtime_error("keyframe-only policy must exercise real stereo depths, frame="+std::to_string(id));
+    }
 }
 void nonKeyframeRetainsSeedsWithoutRho() {
     Scene scene; ViSlamBackend estimator; scene.initialize(estimator); std::string error;
@@ -584,9 +607,174 @@ void stationaryKeyframesPreserveMatureAnchors() {
     const auto decision=frontend_association::decideKeyframe(other,*plan.current,moving.state(3).T_WB,keyframes,true);
     require(decision.keyframe && decision.reason=="accumulated_motion","accumulated motion must not be suppressed as stationarity");
 }
+void okvisAbsoluteRecoveryReplacesImuGate(bool goodPrediction=false) {
+    Scene s(true);
+    for(int i=0;i<50;++i) s.points.emplace_back(-1.2+.35*(i%8),-.9+.3*(i/8),3.2+.19*(i%11));
+    ViSlamBackend estimator; s.initialize(estimator); std::string error;
+    features::OrbExtractorOptions extraction; extraction.pyramidLevels=1;
+    Frontend frontend(2,extraction);
+    frontend_association::Options matching; matching.seedMaxUntrackedSeconds=0;
+    matching.matcher.allowSingleCandidate=true; frontend.setAssociationOptions(matching);
+    auto profile=s.frame(99);
+    for(size_t c=0;c<2;++c) {
+        profile->setImage(c,cv::Mat(480,640,CV_8UC1,cv::Scalar(90)));
+        const std::vector<cv::KeyPoint> one{cv::KeyPoint(320,240,31)};
+        frontend.detectAndDescribe(c,profile,s.state(1).T_WB*s.T_BS*(*s.rig.T_SC(c)),&one);
+    }
+    ViParameters params{}; params.nCameraSystem=s.rig;params.frontend.seed_max_untracked_seconds=0;
+    params.imu.use=true;params.imu.T_BS=s.T_BS;params.imu.g=9.81;params.imu.a_max=100;params.imu.g_max=100;
+    params.imu.sigma_g_c=.001;params.imu.sigma_a_c=.02;params.imu.sigma_gw_c=.00001;params.imu.sigma_aw_c=.0001;
+    params.imu.sigma_bg=.01;params.imu.sigma_ba=.1;params.imu.s_a.setOnes();params.imu.g0.setZero();params.imu.a0.setZero();
+    params.estimator.do_loop_closures=false;
+    params.estimator.max_visual_imu_rotation_error=1e-5;
+    params.estimator.max_visual_imu_position_error=1e-5;
+    params.estimator.max_visual_imu_position_error_rate=0;
+    ImuMeasurementDeque imu;
+    for(int i=100;i<=400;++i) {
+        ImuSensorReadings reading;reading.gyroscopes.setZero();
+        reading.accelerometers=s.T_BS.C().transpose()*Eigen::Vector3d(0,0,9.81);
+        imu.emplace_back(Time(uint32_t(i/100),uint32_t(i%100)*10000000),reading);
+    }
+    for(uint64_t id=1;id<=4;++id) {
+        auto frame=s.frame(id);auto prediction=s.state(id);
+        for(size_t c=0;c<2;++c) frame->setDescriptorProfile(c,profile->descriptorProfile(c));
+        if(id==3 && !goodPrediction) prediction.T_WB.set(Eigen::Vector3d(.01,0,0),
+            Eigen::Quaterniond(Eigen::AngleAxisd(.04,Eigen::Vector3d::UnitY())));
+        if(id==4) for(size_t c=0;c<2;++c) {
+            auto d=frame->descriptors(c).clone();cv::RNG rng(17331+int(c));rng.fill(d,cv::RNG::UNIFORM,0,256);
+            frame->resetDescriptors(c,d);frame->setDescriptorProfile(c,profile->descriptorProfile(c));
+        }
+        require(estimator.addStates(*frame,prediction,imu,error),"append OKVIS recovery fixture");
+        if(id>1) require(estimator.addFactor(factor::makeBodyImuRecord(imu,params.imu,
+            *estimator.window().estimate(StateId(id-1)),prediction)).accepted(),"append physical IMU recovery factor");
+        const auto historical=estimator.pose(StateId(1)).T();
+        bool keyframe=false;
+        require(frontend.dataAssociationAndInitialization(estimator,params,frame,false,&keyframe),"OKVIS recovery commits ingestion");
+        const auto& report=frontend.lastAssociationReport();
+        if(id==3) {
+            require(report.trackingAccepted && report.metricPose,"absolute recovery accepts reliable visual map despite old IMU gate");
+            require((goodPrediction?(report.predictionRefined && report.ransacIterations==0):report.trackingPath=="absolute_ransac") && report.recoveryStage==0,
+                "OKVIS recovery must use absolute RANSAC without Wide/Appearance/relative fallback");
+            require(estimator.pose(StateId(id)).q().angularDistance(s.state(id).T_WB.q())<.01,
+                "absolute recovery removes the incorrect predicted rotation");
+            frontend.resetTrackingState(true);
+            require(frontend.isInitialized(),"a dropped backend frame must not re-enable the startup position fixation");
+        }
+        if(id==4) require(!report.trackingAccepted && report.trackingPath!="relative_ransac",
+            "unrelated descriptors cannot certify recovery or trigger normal relative RANSAC");
+        require((historical-estimator.pose(StateId(1)).T()).norm()<1e-14 && !estimator.snapshot(),
+            "frontend local refinement leaves history fixed and never publishes");
+    }
+}
+void okvisProjectionSearchIncludesImageBorder() {
+    Scene scene(true);scene.points.clear();
+    const auto T_WC=scene.state(1).T_WB*scene.T_BS*(*scene.rig.T_SC(0));
+    for(int i=0;i<20;++i) {
+        const double z=4+.03*i;
+        const Eigen::Vector3d pc((5+.1*(i%4)-320)*z/220.,(60+18*i-240)*z/220.,z);
+        scene.points.push_back(T_WC.C()*pc+T_WC.r());
+    }
+    ViSlamBackend estimator;scene.initialize(estimator);std::string error;
+    auto first=scene.frame(1);require(estimator.addStates(*first,scene.state(1),{},error),"append border map frame");
+    for(size_t k=0;k<first->numKeypoints(0);++k) {
+        const auto point=scene.points.at(size_t(first->keypoints(0)[k].class_id));
+        const double range=(T_WC.inverse().C()*point+T_WC.inverse().r()).norm();
+        require(estimator.addLandmark(LandmarkId(k+1),{1,0,k},1/range,error),"insert known finite border landmark");
+    }
+    auto current=scene.frame(2);auto wrong=scene.state(2);
+    wrong.T_WB.set(Eigen::Vector3d(.27,0,0),Eigen::Quaterniond::Identity());
+    require(estimator.addStates(*current,wrong,{},error),"append prediction just beyond image border");
+    frontend_association::Options options;options.okvisTracking=true;options.imuPrediction=true;
+    options.phase=frontend_association::Options::Phase::MatureMap;options.matcher.allowSingleCandidate=true;
+    const auto proposal=frontend_association::propose(estimator,options);
+    size_t recovered=0;
+    for(const auto& observation:proposal.batch.observations) if(observation.key.cameraIndex==0) {
+        const auto T_CW=(wrong.T_WB*estimator.extrinsics(StateId(2),0)).inverse();
+        Eigen::Vector2d pixel;const auto world=proposal.finitePoints.at(observation.landmark);
+        if(current->geometry(0)->project(T_CW.C()*world+T_CW.r(),&pixel)==cameras::ProjectionStatus::OutsideImage) ++recovered;
+    }
+    require(recovered>=10,"finite map points projected outside the image must match nearby valid border features");
+    require(estimator.window().landmarks().inFrame(StateId(2)).empty(),"border search remains a private proposal");
+}
+void nonImuBootstrapConsumesRelativePose() {
+    Scene scene;
+    ViSlamBackend estimator;scene.initialize(estimator);std::string error;
+    features::OrbExtractorOptions extraction;extraction.pyramidLevels=1;
+    Frontend frontend(2,extraction);
+    frontend_association::Options matching;matching.seedMaxUntrackedSeconds=0;
+    matching.matcher.allowSingleCandidate=true;matching.searchRadiusPixels=100;
+    matching.matcher.rotationThresholdRadians=.49;matching.matcher.epipolarThresholdRadians=.1;
+    frontend.setAssociationOptions(matching);
+    auto profile=scene.frame(99);
+    for(size_t camera=0;camera<2;++camera) {
+        profile->setImage(camera,cv::Mat(480,640,CV_8UC1,cv::Scalar(90)));
+        const std::vector<cv::KeyPoint> one{cv::KeyPoint(320,240,31)};
+        frontend.detectAndDescribe(camera,profile,scene.state(1).T_WB*scene.T_BS*(*scene.rig.T_SC(camera)),&one);
+    }
+    const auto prepare=[&](uint64_t id) {
+        auto frame=scene.frame(id);
+        for(size_t camera=0;camera<2;++camera) {
+            // Distinct camera descriptor families prevent same-epoch stereo;
+            // all available geometry must come from temporal correspondences.
+            auto descriptors=frame->descriptors(camera).clone();
+            if(camera)for(int row=0;row<descriptors.rows;++row)
+                for(int col=0;col<descriptors.cols;++col)descriptors.at<unsigned char>(row,col)^=0xff;
+            frame->resetDescriptors(camera,descriptors);
+            frame->setDescriptorProfile(camera,profile->descriptorProfile(camera));
+        }
+        return frame;
+    };
+    auto old=prepare(1);auto first=scene.state(1);first.keyframe=true;
+    require(estimator.addStates(*old,first,{},error),"relative bootstrap reference");
+    auto current=prepare(2);auto prediction=scene.state(2);prediction.T_WB=first.T_WB;
+    require(estimator.addStates(*current,prediction,{},error),"relative bootstrap predicted frame");
+    ViParameters params{};params.nCameraSystem=scene.rig;params.imu.use=false;
+    params.estimator.do_loop_closures=false;params.frontend.seed_max_untracked_seconds=0;
+    bool keyframe=false;
+    require(frontend.dataAssociationAndInitialization(estimator,params,current,false,&keyframe),
+        "non-IMU bootstrap association commits");
+    const auto& report=frontend.lastAssociationReport();
+    require(report.trackingPath=="initialization_relative","fixture must reach relative bootstrap without mature geometry");
+    const auto estimated=estimator.pose(StateId(2));
+    require(estimated.q().angularDistance(prediction.T_WB.q())>.001,
+        "successful relative rotation must replace the unchanged prediction in non-IMU bootstrap");
+    require(estimated.q().angularDistance(scene.state(2).T_WB.q())<.01,
+        "relative bootstrap orientation must agree with the synthetic image motion");
+}
+void okvisNewestStateRefinementIsPrivate() {
+    Scene scene(true);ViSlamBackend estimator;scene.initialize(estimator);std::string error;
+    for(uint64_t id=1;id<=2;++id) {
+        auto frame=scene.frame(id);require(estimator.addStates(*frame,scene.state(id),{},error),"append newest-refinement fixture");
+        const auto pose=estimator.window().graph().blocks.at(backend::BlockKey::pose(StateId(id)));
+        require(estimator.addFactor(backend::makeParameterPrior(pose,Eigen::Matrix<double,6,6>::Identity()*10)).accepted(),"constrain test pose");
+    }
+    const auto latest=backend::BlockKey::speedBias(StateId(2));
+    auto target=estimator.window().graph().blocks.at(latest);target.value[0]=.2;target.value[3]=.03;target.value[6]=-.1;
+    require(estimator.addFactor(backend::makeParameterPrior(target,Eigen::Matrix<double,9,9>::Identity()*10)).accepted(),"constrain test velocity and biases");
+    const auto before=estimator.window().graph();
+    const auto result=estimator.refineFrontendState(StateId(2),8,1,true);
+    require(result.accepted,"newest-only local refinement succeeds");
+    require((estimator.window().graph().blocks.at(latest).value-target.value).norm()<1e-5,"local refinement updates velocity and both biases");
+    for(const auto& item:before.blocks) {
+        const auto& actual=estimator.window().graph().blocks.at(item.first);
+        require(actual.constant==item.second.constant,"temporary local freeze does not leak into joint graph");
+        if(item.first!=latest && item.first!=backend::BlockKey::pose(StateId(2)))
+            require((actual.value-item.second.value).norm()==0,"historical/global coordinates stay unchanged");
+    }
+    require(estimator.window().graph().prior==before.prior && !estimator.snapshot(),"local refinement neither replaces prior nor publishes");
+    require(!estimator.refineFrontendState(StateId(1),2,1,true).accepted,"cannot refine a historical state");
+    require(estimator.optimize().accepted,"publish the normally optimized graph");
+    require(!estimator.refineFrontendState(StateId(2),2,1,true).accepted,"cannot reseed an already published state");
+}
+
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"tracking","nonImuBootstrapConsumesRelativePose",[]() { nonImuBootstrapConsumesRelativePose(); }});
+    cases.push_back({"tracking","okvisGoodPredictionSkipsRansac",[]() { okvisAbsoluteRecoveryReplacesImuGate(true); }});
+    cases.push_back({"tracking","okvisAbsoluteRecoveryReplacesImuGate",[]() { okvisAbsoluteRecoveryReplacesImuGate(); }});
+    cases.push_back({"tracking","okvisProjectionSearchIncludesImageBorder",[]() { okvisProjectionSearchIncludesImageBorder(); }});
+    cases.push_back({"tracking","okvisNewestStateRefinementIsPrivate",[]() { okvisNewestStateRefinementIsPrivate(); }});
     cases.push_back({"tracking","seedReplenishmentPreservesExistingCoverage",[]() { seedReplenishmentPreservesExistingCoverage(); }});
     cases.push_back({"matching","exportedRingRigKeepsStereoGate",[]() { exportedRingRigKeepsStereoGate(); }});
     cases.push_back({"initialization","imageTimingSurvivesFrozenCopies",[]() { imageTimingSurvivesFrozenCopies(); }});
@@ -594,6 +782,7 @@ void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase
     cases.push_back({"backend","proposalOwnershipAndRange",[]() { proposalOwnershipAndRange(); }});
     cases.push_back({"backend","healthyPromotionBudgetPreservesSeeds",[]() { healthyPromotionBudgetPreservesSeeds(); }});
     cases.push_back({"backend","promotionSurvivesImpendingEviction",[]() { promotionSurvivesImpendingEviction(); }});
+    cases.push_back({"backend","vinsFrontendKeyframePromotion",[]() { vinsFrontendKeyframePromotion(); }});
     cases.push_back({"backend","nonKeyframeRetainsSeedsWithoutRho",[]() { nonKeyframeRetainsSeedsWithoutRho(); }});
     cases.push_back({"backend","seedAdmissionIsBoundedAndExpiresAtomically",[]() { seedAdmissionIsBoundedAndExpiresAtomically(); }});
     cases.push_back({"backend","seedReferenceUpdateCannotRewriteOptimizedGeometry",[]() { seedReferenceUpdateCannotRewriteOptimizedGeometry(); }});
@@ -611,6 +800,8 @@ int main() {
         healthyPromotionBudgetPreservesSeeds(); promotionSurvivesImpendingEviction();
         nonKeyframeRetainsSeedsWithoutRho(); seedAdmissionIsBoundedAndExpiresAtomically(); seedReferenceUpdateCannotRewriteOptimizedGeometry();
         sameCameraTimingUsesExposureMidpoints();
+        okvisAbsoluteRecoveryReplacesImuGate(); okvisProjectionSearchIncludesImageBorder(); okvisNewestStateRefinementIsPrivate();
+        okvisAbsoluteRecoveryReplacesImuGate(true);
         std::cout<<"frontend/backend regression passed\n"; return 0;
     } catch(const std::exception& error) { std::cerr<<error.what()<<'\n'; return 1; }
 }

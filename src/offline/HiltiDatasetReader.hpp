@@ -10,7 +10,7 @@ namespace cgmli { namespace offline {
 struct HiltiReaderOptions {
     bool decodeLidarPoints=true; // False only for consumers that explicitly need scan metadata/counts.
     HiltiTopics topics;
-    int64_t bundleToleranceNs=25000000; // Maximum span of the four exposure midpoints.
+    int64_t bundleToleranceNs=25000000; // Maximum span of configured camera header times.
     int64_t startupPrerollNs=600000000;
 };
 struct HiltiReaderStatistics {
@@ -25,9 +25,9 @@ struct HiltiReaderStatistics {
 class HiltiDatasetReader {
 public:
     using ImuCallback=std::function<bool(const Time&,const Eigen::Vector3d&,const Eigen::Vector3d&)>;
-    // Mean source time, four owned images, and their unmodified source timestamps.
+    // Mean source time, configured camera images, and unmodified source timestamps.
     using ImagesCallback=std::function<bool(const Time&,const std::map<size_t,cv::Mat>&,const std::map<size_t,Time>&)>;
-    using LidarCallback=std::function<bool(const LidarScan&)>;
+    using LidarCallback=std::function<bool(LidarScan&&)>;
     HiltiDatasetReader(const std::filesystem::path&,const ViParameters&,const HiltiReaderOptions& = {});
     ~HiltiDatasetReader();
     HiltiDatasetReader(const HiltiDatasetReader&)=delete;

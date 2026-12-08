@@ -131,9 +131,9 @@ void converterCsvFastPath(const std::filesystem::path& directory) {
     HiltiBinReader fallback(directory);
     require(!fallback.statistics().reusedCsv && fallback.records().size()==7,"malformed CSV must fall back to checked binary scan");
 }
-cgmli::ViParameters readerParameters() {
+cgmli::ViParameters readerParameters(size_t cameraCount=4) {
     cgmli::ViParameters result{}; result.imu.use=true; result.imu.max_sample_gap=1.0;
-    for(size_t c=0;c<4;++c) result.nCameraSystem.addCamera(std::make_shared<cgmli::kinematics::Transformation>(),
+    for(size_t c=0;c<cameraCount;++c) result.nCameraSystem.addCamera(std::make_shared<cgmli::kinematics::Transformation>(),
         std::make_shared<cgmli::cameras::PinholeCamera<cgmli::cameras::NoDistortion>>(2,1,1,1,1,0.5,cgmli::cameras::NoDistortion()),
         cgmli::cameras::NCameraSystem::NoDistortion,false);
     return result;
@@ -142,6 +142,34 @@ void waitForReader(HiltiDatasetReader& reader) {
     const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     while(reader.isStreaming() && std::chrono::steady_clock::now()<end) std::this_thread::yield();
     const bool finished=!reader.isStreaming(); reader.stopStreaming(); require(finished,"Reader did not finish");
+}
+void stereoStreaming(const std::filesystem::path& directory) {
+    auto parameters=readerParameters(2);HiltiDatasetReader reader(directory,parameters);
+    size_t packets=0,observations=0;
+    reader.setImagesCallback([&](const cgmli::Time& time,const std::map<size_t,cv::Mat>& frames,const std::map<size_t,cgmli::Time>& times) {
+        require(frames.size()==2 && times.size()==2,"Stereo reader must deliver exactly the calibrated cameras");
+        require(time.toNSec()==uint64_t(epoch+500000),"Stereo node time must average only the two active cameras");
+        require(times.at(0).toNSec()==uint64_t(epoch) && times.at(1).toNSec()==uint64_t(epoch+1000000),"Stereo source times changed");
+        ++packets;observations+=frames.size();return true;
+    });
+    reader.setImuCallback([](const cgmli::Time&,const Eigen::Vector3d&,const Eigen::Vector3d&){return true;});
+    reader.setLidarCallback([](const LidarScan&){return true;});
+    reader.startStreaming();waitForReader(reader);reader.rethrowIfFailed();
+    require(packets==1 && observations==2 && reader.statistics().grouping.unmatchedImages==0,"Stereo grouping lost or fabricated observations");
+}
+void stereoGrouping(const std::filesystem::path& path) {
+    HiltiTopics topics;topics.cameraCount=2;
+    write(path,fixture(false,false,{{epoch,epoch+1,-1,-1},
+        {epoch+100000000,-1,-1,-1},{epoch+200000000,epoch+200000003,-1,-1}}));
+    HiltiBinReader reader(path,topics);ImageGroupingStatistics stats;
+    const auto packets=makeImagePackets(reader,5000000,&stats);
+    require(reader.cameras()[2].empty() && reader.cameras()[3].empty(),"Unused cameras must remain absent");
+    require(packets.size()==2 && packets[0].timestampNs==epoch+1 && packets[1].timestampNs==epoch+200000002,
+        "Stereo integer means or recovery after a missing camera frame failed");
+    require(stats.unmatchedImages==1,"Stereo unmatched count must use the active camera count");
+    topics.cameraCount=0;rejects([&]{HiltiBinReader invalid(path,topics);});
+    topics.cameraCount=5;rejects([&]{HiltiBinReader invalid(path,topics);});
+    topics.cameraCount=2;topics.cameras[1]=topics.cameras[0];rejects([&]{HiltiBinReader invalid(path,topics);});
 }
 void streamingCallbacks(const std::filesystem::path& directory) {
     auto parameters=readerParameters(); HiltiDatasetReader reader(directory,parameters);
@@ -223,7 +251,9 @@ int main() {
     try {
         std::filesystem::create_directories(root); const auto path=root/"data.bin";
         converterCsvFastPath(root/"csv_fast_path");
+        stereoGrouping(root/"stereo_grouping.bin");
         write(path,fixture());
+        stereoStreaming(path);
         {
             HiltiBinReader reader(path);
             require(reader.records().size()==7,"Wrong selected record count");

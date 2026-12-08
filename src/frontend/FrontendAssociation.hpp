@@ -13,6 +13,11 @@ namespace cgmli { namespace frontend_association {
 
 /// Single-writer association settings, independent of camera distortion enums.
 struct Options {
+    enum class Phase { All, MatureMap, SeedMap, MotionStereo };
+    Phase phase=Phase::All;
+    bool okvisTracking=false,imuPrediction=true;
+    enum class SearchMode { Guided, Wide, Appearance };
+    SearchMode searchMode=SearchMode::Guided;
     size_t maxSourceFrames=4, maxNewLandmarks=200;
     size_t matchingThreads=1;
     bool useCudaMatcher=false;
@@ -25,7 +30,7 @@ struct Options {
     float searchRadiusPixels=30.0f;
     double pixelSigma=1.0, pyramidScale=1.2; // Octave-zero pixel noise; not ORB patch diameter.
     double minimumParallax=0.015, maximumAngularError=0.01; // Radians.
-    double minimumDepth=0.05, maximumDepth=10000.0;
+    double minimumDepth=backend::minimumVisualRangeMeters, maximumDepth=10000.0;
     features::OrbMatcherOptions matcher;
     bool collectDebugMatches=false; // Preserve actual candidate pairs only when visualization is enabled.
     bool stagedMatching=true; ///< Map first, recent/stereo seeds, target-local expansion, then full pose fallback.
@@ -37,6 +42,7 @@ struct Options {
 /// A private, discardable proposal. Working frames own cloned measurements; their
 /// associations are NOT backend state. Only batch is submitted after consensus.
 struct Plan {
+    kinematics::Transformation associationPose;
     backend::VisualUpdateBatch batch;
     std::shared_ptr<MultiFrame> current;
     std::map<StateId,std::shared_ptr<MultiFrame>> sources;
@@ -82,7 +88,8 @@ bool sameMeasurements(const MultiFrame& input,const MultiFrame& frozen);
 /// No mutations, no optimization, no triangulation from a unit-baseline pose.
 // descriptorSource is the transient current frame after sameMeasurements()
 // verified that its descriptor row order matches the frozen backend copy.
-Plan propose(const Estimator& estimator,const Options& options,const MultiFrame* descriptorSource=nullptr);
+Plan propose(const Estimator& estimator,const Options& options,const MultiFrame* descriptorSource=nullptr,
+    const kinematics::Transformation* currentPose=nullptr);
 /// Reject only proposed current observations; prune orphaned newly created tracks.
 /// Existing backend observations are never deleted or relabelled by this operation.
 void reject(Plan& plan,const std::set<KeypointIdentifier>& keys);

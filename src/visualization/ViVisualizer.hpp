@@ -6,6 +6,8 @@
 #include <common/Parameters.hpp>
 #include <visual/MultiFrame.hpp>
 #include <common/FrameTypedefs.hpp>
+#include <utils/Time.h>
+#include <array>
 #include <optional>
 #include <map>
 #include <string>
@@ -17,7 +19,7 @@
 namespace cgmli {
 
 /**
- * @brief This class is responsible to visualize the matching results
+ * @brief Shared visualization data and OpenCV rendering for the VIO pipeline.
  */
 class ViVisualizer {
  public:
@@ -45,6 +47,30 @@ class ViVisualizer {
   static cv::Mat cameraMosaic(const std::vector<cv::Mat>& images,const std::string& title);
   static std::map<std::string,cv::Mat> drawFeatureDebug(const FeatureDebugData& data);
 
+  struct LidarDebugData {
+    enum class MatchStatus { AdmissionRejected, NotEvaluated, FinalRejected, FinalPassed };
+    enum class SolveUse { NotSubmitted, RejectedBeforeSolve, RejectedDuringSolve, Retained };
+    struct Match {
+      Eigen::Vector3d source, center, normal;
+      std::optional<Eigen::Vector3d> optimizedSource;
+      std::array<int,3> voxel{};
+      size_t support=0;
+      double admissionNis=0;
+      std::optional<double> finalNis;
+      MatchStatus status=MatchStatus::NotEvaluated;
+      SolveUse solveUse=SolveUse::NotSubmitted;
+    };
+    std::shared_ptr<const std::vector<Eigen::Vector3f>> map;
+    size_t mapVoxelCount=0;
+    uint64_t anchor=0;
+    std::optional<Time> anchorTime;
+    Eigen::Vector3d origin=Eigen::Vector3d::Zero();
+    std::vector<Eigen::Vector3f> scan;
+    std::vector<Match> matches;
+    size_t rank=0;
+    double nisThreshold=0;
+  };
+
   /// @brief This struct contains the relevant data for visualizing
   struct VisualizationData {
     /// \brief Describe tracking quality (qualitatively).
@@ -55,17 +81,27 @@ class ViVisualizer {
     };
 
     /// \brief Pointer to VisualizationData.
-    typedef std::shared_ptr<VisualizationData> Ptr;
+    using ConstPtr = std::shared_ptr<const VisualizationData>;
 
     cgmli::ObservationVector observations;    ///< Vector containing all the keypoint observations.
-    std::shared_ptr<cgmli::MultiFrame> currentFrames; ///< Current multiframe.
+    std::shared_ptr<const cgmli::MultiFrame> currentFrames; ///< Optional desktop debug snapshot.
     cgmli::kinematics::Transformation T_WS;  ///< Pose of the current frame
+    std::optional<Time> timestamp; ///< Accepted state time. Empty for frontend-only diagnostics.
+    Eigen::Vector3d velocityWorld = Eigen::Vector3d::Zero();
+    Eigen::Vector3d gyroBias = Eigen::Vector3d::Zero();
+    Eigen::Vector3d accelBias = Eigen::Vector3d::Zero();
+    Eigen::Vector3d angularVelocitySensor = Eigen::Vector3d::Zero();
+    std::shared_ptr<const MapPointVector> activeMap; ///< Accepted metric landmarks in the pose's world frame.
     AlignedVector<kinematics::Transformation> T_SCi;  ///< Camera extrinsics (may change).
     bool isKeyframe = false; ///< Is it a keyframe?
     bool recognisedPlace = false; ///< is it a place recognition frame?
     TrackingQuality trackingQuality = TrackingQuality::Good; ///< The tracking quality.
     std::shared_ptr<const FeatureDebugData> featureDebug;
-    struct TrajectoryPoint { uint64_t id=0; Eigen::Vector3d position=Eigen::Vector3d::Zero(); bool keyframe=false; };
+    std::shared_ptr<const LidarDebugData> lidarDebug; ///< Local world frame, before any global correction.
+    struct TrajectoryPoint {
+      uint64_t id=0; Eigen::Vector3d position=Eigen::Vector3d::Zero(); bool keyframe=false;
+      uint64_t timestampNs=0;
+    };
     uint64_t acceptedFrame=0;
     std::vector<size_t> activeLandmarksByCamera;
     size_t windowMature3d=0;
@@ -73,9 +109,22 @@ class ViVisualizer {
     struct TrackLifecycle { uint32_t initializations=0,resets=0,demotions=0; uint64_t lastReset=0; };
     std::map<uint64_t,TrackLifecycle> trackLifecycles;
   };
+  /// The visualization worker calls each output with the same immutable snapshot.
+  class Output {
+   public:
+    virtual ~Output() = default;
+    virtual void present(const VisualizationData& data) = 0;
+    virtual bool wantsLidar() const { return false; }
+    virtual bool wantsLidarPointClouds() const { return false; }
+    virtual bool wantsFeatureDebug() const { return true; }
+    virtual bool wantsTrajectory() const { return false; }
+  };
   /// Render immutable accepted values on the visualization worker, never in Ceres.
   static cv::Mat drawTrajectory(const VisualizationData& data);
+  static cv::Mat drawLidarMap(const VisualizationData& data);
+  static cv::Mat drawLidarMatches(const VisualizationData& data);
   cv::Mat drawTrackTrails(const VisualizationData& data);
+  std::vector<cv::Mat> drawFeatureTrackImages(const VisualizationData& data);
 
   CGMLI_DEFINE_EXCEPTION(Exception, std::runtime_error)
 
@@ -101,7 +150,7 @@ class ViVisualizer {
    * @param image_number Index of the frame to display.
    * @return OpenCV matrix with the resulting image.
    */
-  cv::Mat drawMatches(VisualizationData::Ptr& data, size_t image_number);
+  cv::Mat drawMatches(const VisualizationData& data, size_t image_number);
   
  private:
   /**
@@ -110,7 +159,7 @@ class ViVisualizer {
    * @param cameraIndex Index of the frame to display.
    * @return OpenCV matrix with the resulting image.
    */
-  cv::Mat drawKeypoints(VisualizationData::Ptr& data, size_t cameraIndex);
+  cv::Mat drawKeypoints(const VisualizationData& data, size_t cameraIndex);
 
   /// Parameters and settings.
   cgmli::ViParameters parameters_;

@@ -24,6 +24,7 @@
 using namespace cgmli;
 using namespace cgmli::backend;
 namespace {
+
 void require(bool condition,const char* message) { if(!condition) throw std::runtime_error(message); }
 struct Fixture {
     cameras::NCameraSystem rig;
@@ -1440,9 +1441,236 @@ void frontendConsensusTransaction() {
     require(!backend.applyFrontendBatch(StateId(2),{},std::nullopt,SensorHealth::Valid,true,error),"published epoch cannot receive another frontend batch");
     require(backend.snapshot()==result.snapshot && backend.window().valid(error),"rejected reseed leaves published snapshot and window intact");
 }
+void vinsKeyframeAnchorsAndSecondNew() {
+    Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    for(int scenario=0;scenario<4;++scenario) {
+        SlidingWindowManager window(options);std::string error;
+        for(auto block:makeRigCalibration(f.rig,kinematics::Transformation()).parameterBlocks())
+            require(window.addParameter(block,error),"keyframe migration calibration");
+        for(uint64_t id=1;id<=3;++id) {
+            auto state=f.prediction(id);state.keyframe=id!=2 || scenario==2;
+            require(window.append(state,*f.frame(id),error),"keyframe migration frames");
+        }
+        if(scenario==0) {
+            require(window.addLandmark(LandmarkId(1),{2,0,0},std::nullopt,error),"non-keyframe seed is allowed");
+            require(!window.initializeLandmark(LandmarkId(1),f.rho(2,0),error),"mature depth must reject a non-keyframe anchor");
+            require(!window.landmarks().find(LandmarkId(1))->initialized && window.valid(error),"rejected promotion remains an intact seed");
+            require(window.setKeyframe(StateId(2),true)
+                && window.setHealth(StateId(2),SensorHealth::Invalid,SensorHealth::Invalid)
+                && !window.epochs().at(StateId(2)).keyframe,"seed-only invalid frames remain demotable");
+            continue;
+        }
+        const uint64_t anchor=scenario==2?2:1;
+        require(window.addLandmark(LandmarkId(1),{anchor,0,0},f.rho(anchor,0),error),"keyframe depth");
+        for(uint64_t id=1;id<=3;++id)if(id!=anchor)
+            require(window.addObservation(LandmarkId(1),{id,0,0},error),"temporal observations");
+        require(window.addObservation(LandmarkId(1),{3,1,0},error),"stereo surviving support");
+        const auto result=window.marginalize(scenario==1?MarginalizationPolicy::MARGIN_OLD:MarginalizationPolicy::MARGIN_SECOND_NEW);
+        require(result.success,"keyframe policy marginalization");
+        const auto point=window.landmarks().find(LandmarkId(1));
+        if(scenario==1)require(point && point->initialized && point->anchor.frameId==3,
+            "OLD migration skips earlier non-keyframe observations");
+        else if(scenario==2)require(result.resetLandmarks.empty() && !point,
+            "even a forced SECOND_NEW must not migrate an outgoing mature depth");
+        else {
+            require(point && point->initialized && point->anchor.frameId==1 && result.resetLandmarks.empty()
+                && !window.landmarks().find({2,0,0}),"normal SECOND_NEW removes its view and preserves the keyframe depth");
+            require(!window.setKeyframe(StateId(1),false),"a mature reference keyframe cannot be explicitly demoted");
+            require(window.setHealth(StateId(1),SensorHealth::Invalid,SensorHealth::Invalid)
+                && window.epochs().at(StateId(1)).keyframe,"health invalidation must preserve mature keyframe reference identity");
+        }
+        require(window.valid(error),"keyframe policy leaves coherent graph");
+    }
+}
+void vinsDepthMigrationKeepsMatureTrack() {
+    Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    FixedLagBackend backend(options);initialize(backend,f);std::string error;
+    for(uint64_t i=1;i<=3;++i) {append(backend,f,i);poseConstraints(backend,StateId(i));}
+    require(backend.addLandmark(LandmarkId(1),{1,0,0},f.rho(1,0),error)
+        &&backend.addObservation(LandmarkId(1),{2,0,0},error)
+        &&backend.addObservation(LandmarkId(1),{3,1,0},error),"migration fixture");
+    const auto oldFactor=backend.window().landmarks().find({3,1,0})->factorId;
+    const auto result=backend.step(MarginalizationPolicy::MARGIN_OLD);
+    if(!result.accepted)throw std::runtime_error("migration solve: "+result.message);
+    const auto point=backend.window().landmark(LandmarkId(1));
+    require(point&&point->metadata.initialized&&point->pointWorld,
+        "VINS migration keeps a supported mature depth instead of demoting it to a seed");
+    require(point->metadata.anchor==KeypointIdentifier(2,0,0)
+        &&(point->pointWorld.value()-f.points[0]).norm()<2e-5,"migrated geometry uses the first surviving measured ray");
+    const auto& graph=backend.window().graph();
+    require(!graph.blocks.count(BlockKey::pose(StateId(1)))&&!graph.blocks.count(BlockKey::speedBias(StateId(1)))
+        ,"migration must not retain old anchor states");
+    require(graph.prior&&std::none_of(graph.prior->keys().begin(),graph.prior->keys().end(),
+        [](BlockKey key){return key.kind==BlockKind::Landmark;}),"old depth is eliminated rather than transported into the new prior");
+    const auto view=backend.window().landmarks().find({3,1,0});
+    require(view&&view->use==ObservationUse::LiveFactor&&view->factorId!=oldFactor&&!graph.factors.count(oldFactor)
+        &&!backend.window().landmarks().consumed(view->key),"surviving observations are explicitly rebuilt with fresh cost IDs");
+    require(result.marginalization->retiredLandmarks.empty()&&result.retiredVisualPoints.empty()
+        &&result.marginalization->resetLandmarks.size()==1,"migrated tracks must not receive retirement receipts");
+    require(backend.window().valid(error),"migrated graph/store are coherent");
+}
+void vinsMigrationKeepsSurvivingAnchor() {
+    Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    FixedLagBackend backend(options);initialize(backend,f);std::string error;
+    for(uint64_t i=1;i<=3;++i) {append(backend,f,i);poseConstraints(backend,StateId(i));}
+    require(backend.addLandmark(LandmarkId(1),{2,0,0},f.rho(2,0),error)
+        &&backend.addObservation(LandmarkId(1),{1,1,0},error)
+        &&backend.addObservation(LandmarkId(1),{3,1,0},error),"observer eviction fixture");
+    const auto factor=backend.window().landmarks().find({3,1,0})->factorId;
+    const auto result=backend.step(MarginalizationPolicy::MARGIN_OLD);
+    require(result.accepted,"observer eviction migration solve");
+    const auto point=backend.window().landmark(LandmarkId(1));
+    require(point&&point->metadata.initialized&&point->metadata.anchor.frameId==2
+        &&backend.window().landmarks().find({3,1,0})->factorId==factor,
+        "removing an observer must not eliminate a surviving-anchor depth");
+    require(!backend.window().landmarks().find({1,1,0})
+        &&backend.window().valid(error),"observer image is removed without keeping an old pose");
+}
+void vinsMigrationRepeatedAndUnsupported() {
+    Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    FixedLagBackend backend(options);initialize(backend,f);std::string error;
+    for(uint64_t i=1;i<=3;++i) {append(backend,f,i);poseConstraints(backend,StateId(i));}
+    require(backend.addLandmark(LandmarkId(1),{1,0,0},f.rho(1,0),error)
+        &&backend.addObservation(LandmarkId(1),{2,1,0},error)
+        &&backend.addObservation(LandmarkId(1),{3,1,0},error),"repeated migration fixture");
+    for(uint64_t i=3;i<=7;++i) {
+        if(i>3) {append(backend,f,i);poseConstraints(backend,StateId(i));require(backend.addObservation(LandmarkId(1),{i,1,0},error),"fresh migration support");}
+        const auto result=backend.step(MarginalizationPolicy::MARGIN_OLD);
+        require(result.accepted&&backend.window().landmarks().find(LandmarkId(1))
+            &&backend.window().landmarks().find(LandmarkId(1))->initialized
+            &&backend.window().size()==2
+            &&backend.window().valid(error),"repeated migration must keep bounded states and a mature track");
+    }
+    append(backend,f,8);poseConstraints(backend,StateId(8));
+    const auto retired=backend.step(MarginalizationPolicy::MARGIN_OLD);
+    require(retired.accepted&&!backend.window().landmarks().find(LandmarkId(1))
+        &&!backend.window().graph().blocks.count({BlockKind::Landmark,1})
+        &&retired.marginalization->retiredLandmarks.size()==1&&backend.window().valid(error),
+        "fewer than two surviving views retires the old depth cleanly");
+}
+void vinsMigrationSphericalTimingGeometry() {
+    Fixture f;f.points[0]=Eigen::Vector3d(1,0,-.2);
+    BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    SlidingWindowManager window(options);std::string error;
+    for(auto block:makeRigCalibration(f.rig,kinematics::Transformation()).parameterBlocks())
+        require(window.addParameter(block,error),"spherical migration calibration");
+    for(uint64_t i=1;i<=3;++i)require(window.append(f.prediction(i),*f.frame(i),error),"spherical frame");
+    const auto oldRay=(f.points[0]-(f.prediction(1).T_WB*(*f.rig.T_SC(1))).r()).normalized();
+    ObservationOptions timing;timing.referenceTimeOffset=.02;timing.bearingVelocity=.02*oldRay.cross(Eigen::Vector3d::UnitX());
+    require(window.addLandmark(LandmarkId(1),{1,1,0},f.rho(1,1),error,timing),"spherical timed anchor");
+    for(uint64_t i=2;i<=3;++i) {
+        ObservationOptions next;next.referenceTimeOffset=.03;
+        const auto ray=(f.points[0]-(f.prediction(i).T_WB*(*f.rig.T_SC(1))).r()).normalized();
+        next.bearingVelocity=.01*ray.cross(Eigen::Vector3d::UnitY());
+        require(window.addObservation(LandmarkId(1),{i,1,0},error,next),"spherical timed observer");
+    }
+    const auto before=window.landmark(LandmarkId(1));require(before&&before->pointWorld,"spherical accepted geometry");
+    const auto view=*window.landmarks().find({2,1,0});
+    const auto camera=f.prediction(2).T_WB*(*f.rig.T_SC(1));
+    const Eigen::Vector3d delta=camera.C().transpose()*(before->pointWorld.value()-camera.r());
+    const auto ray=timeBearing(view.bearing,view.bearingVelocity,view.referenceTimeOffset);
+    const double expectedRho=1.0/delta.dot(ray);
+    require(delta.z()<0&&expectedRho>0,"wide-angle test must require negative camera Z but positive ray range");
+    const auto result=window.marginalize(MarginalizationPolicy::MARGIN_OLD);
+    if(!result.success)throw std::runtime_error("spherical migration: "+result.message);
+    const auto after=window.landmark(LandmarkId(1));
+    require(after&&after->metadata.initialized&&after->inverseDepth
+        &&std::abs(after->inverseDepth.value()-expectedRho)<1e-10,
+        "migration uses the time-corrected unit ray range, including negative-Z cameras");
+    require(window.valid(error),"spherical timed migration topology");
+}
+void vinsMigrationDefersUnsupportedPromotion() {
+    Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    SlidingWindowManager window(options);std::string error;
+    for(uint64_t i=1;i<=3;++i)require(window.append(f.prediction(i),error),"promotion migration frames");
+    require(window.promotionWouldBeMarginalized({2,0,0},{{1,1,0},{2,0,0}}),
+        "a new depth cannot rely only on an observer that is about to leave the window");
+    require(!window.promotionWouldBeMarginalized({2,0,0},{{1,1,0},{2,0,0},{3,1,0}}),
+        "two surviving views must remain eligible for a fresh depth");
+}
+void vinsMigrationRespectsExplicitDepthConstraints() {
+    for(bool constant:{false,true}) {
+        Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+        SlidingWindowManager window(options);std::string error;
+        for(auto block:makeRigCalibration(f.rig,kinematics::Transformation()).parameterBlocks())
+            require(window.addParameter(block,error),"constrained migration calibration");
+        for(uint64_t i=1;i<=3;++i)require(window.append(f.prediction(i),*f.frame(i),error),"constrained migration frame");
+        require(window.addLandmark(LandmarkId(1),{1,0,0},f.rho(1,0),error)
+            &&window.addObservation(LandmarkId(1),{2,0,0},error)
+            &&window.addObservation(LandmarkId(1),{3,1,0},error),"constrained migration point");
+        const Eigen::VectorXd lower=Eigen::VectorXd::Constant(1,constant?options.minInverseDepth:.8*f.rho(1,0));
+        const Eigen::VectorXd upper=Eigen::VectorXd::Constant(1,constant?options.maxInverseDepth:1.2*f.rho(1,0));
+        require(window.configureParameter({BlockKind::Landmark,1},constant,lower,upper,error),"explicit depth configuration");
+        const auto result=window.marginalize(MarginalizationPolicy::MARGIN_OLD);
+        require(result.success,"constrained depth elimination");
+        require(!window.landmarks().find(LandmarkId(1))&&!window.graph().blocks.count({BlockKind::Landmark,1}),
+            "an explicitly fixed or bounded depth must retire rather than silently become a free migrated range");
+        require(window.valid(error),"constrained migration retirement topology");
+    }
+}
+void vinsMigrationRejectsSingularAnchorCandidate() {
+    auto camera=std::make_shared<cameras::EucmCamera>(640,480,120,120,320,240,.75,1.0);
+    const Eigen::Vector3d world(10,.1,0);
+    const auto pixel=[&](const Eigen::Vector3d& point) {
+        Eigen::Vector2d p;require(camera->project(point,&p)==cameras::ProjectionStatus::Successful,"collision test projection");
+        return Eigen::Vector2d(float(p.x()),float(p.y()));
+    };
+    const auto ray=[&](const Eigen::Vector2d& p) {
+        Eigen::Vector3d d;require(camera->backProject(p,&d),"collision test bearing");return d.normalized().eval();
+    };
+    const auto oldPixel=pixel(world),newPixel=pixel(Eigen::Vector3d::UnitX());
+    const Eigen::Vector3d accepted=ray(oldPixel)*world.norm(),direction=ray(newPixel);
+    const Eigen::Vector3d collision=direction*direction.dot(accepted);
+    const auto otherPixel=pixel(accepted-collision);
+    cameras::NCameraSystem rig;
+    rig.addCamera(std::make_shared<kinematics::Transformation>(),camera,cameras::NCameraSystem::NoDistortion,false);
+    rig.addCamera(std::make_shared<kinematics::Transformation>(collision,Eigen::Quaterniond::Identity()),camera,
+        cameras::NCameraSystem::NoDistortion,false);
+    BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    SlidingWindowManager window(options);std::string error;
+    for(auto block:makeRigCalibration(rig,kinematics::Transformation()).parameterBlocks())
+        require(window.addParameter(block,error),"collision test calibration");
+    for(uint64_t i=1;i<=3;++i) {
+        StateEstimate state;state.id=StateId(i);state.timestamp=Time(uint32_t(i),0);state.visual=SensorHealth::Valid;state.keyframe=true;
+        MultiFrame frame(rig,state.timestamp,i);
+        for(size_t c=0;c<2;++c) {
+            const Eigen::Vector2d p=c==1?otherPixel:i==2?newPixel:oldPixel;
+            frame.resetKeypoints(c,{cv::KeyPoint(float(p.x()),float(p.y()),31)});
+            frame.resetDescriptors(c,cv::Mat::zeros(1,32,CV_8UC1));
+        }
+        require(window.append(state,frame,error),"collision test frame");
+    }
+    require(window.addLandmark(LandmarkId(1),{1,0,0},1/world.norm(),error)
+        &&window.addObservation(LandmarkId(1),{2,0,0},error)
+        &&window.addObservation(LandmarkId(1),{3,1,0},error),"collision test track");
+    const auto evaluates=[&]() {
+        for(const auto& item:window.graph().factors)if(item.second.kind==FactorKind::Visual) {
+            std::vector<const double*> x;for(auto key:item.second.keys)x.push_back(window.graph().blocks.at(key).value.data());
+            Eigen::Vector2d r;if(!item.second.cost->Evaluate(x.data(),r.data(),nullptr)||!r.allFinite())return false;
+        }
+        return true;
+    };
+    require(evaluates(),"all old-chart factors must evaluate before the migration test");
+    const auto result=window.marginalize(MarginalizationPolicy::MARGIN_OLD);
+    require(result.success,"singular candidate migration transaction");
+    require(evaluates(),"a migrated anchor must not publish a point at another observer's camera center");
+    const auto point=window.landmark(LandmarkId(1));
+    require(point&&point->metadata.initialized&&point->metadata.anchor==KeypointIdentifier(3,1,0),
+        "try another valid surviving anchor before retiring a usable track");
+    require(window.valid(error),"alternate migration anchor topology");
+}
+
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"marginalization","vinsKeyframeAnchorsAndSecondNew",[]() { vinsKeyframeAnchorsAndSecondNew(); }});
+    cases.push_back({"marginalization","vinsDepthMigrationKeepsMatureTrack",[]() { vinsDepthMigrationKeepsMatureTrack(); }});
+    cases.push_back({"marginalization","vinsMigrationKeepsSurvivingAnchor",[]() { vinsMigrationKeepsSurvivingAnchor(); }});
+    cases.push_back({"marginalization","vinsMigrationRepeatedAndUnsupported",[]() { vinsMigrationRepeatedAndUnsupported(); }});
+    cases.push_back({"marginalization","vinsMigrationSphericalTimingGeometry",[]() { vinsMigrationSphericalTimingGeometry(); }});
+    cases.push_back({"marginalization","vinsMigrationDefersUnsupportedPromotion",[]() { vinsMigrationDefersUnsupportedPromotion(); }});
+    cases.push_back({"marginalization","vinsMigrationRespectsExplicitDepthConstraints",[]() { vinsMigrationRespectsExplicitDepthConstraints(); }});
+    cases.push_back({"marginalization","vinsMigrationRejectsSingularAnchorCandidate",[]() { vinsMigrationRejectsSingularAnchorCandidate(); }});
     cases.push_back({"jacobian","factorGeometryAndJacobians",[]() { factorGeometryAndJacobians(); }});
     cases.push_back({"jacobian","analyticSphereDerivativeAgreement",[]() { analyticSphereDerivativeAgreement(); }});
     cases.push_back({"backend","cachedVisualGateMatchesReference",[]() { cachedVisualGateMatchesReference(); }});
@@ -1485,6 +1713,7 @@ int main() {
         onlineSchurMatchesJointCpuSolve();
         constraintGradientBalanceIsRobustAndReadOnly();
         rigRotationSolvePreservesTranslationAndPriorCoordinates();
+        vinsKeyframeAnchorsAndSecondNew(); vinsDepthMigrationKeepsMatureTrack(); vinsMigrationKeepsSurvivingAnchor(); vinsMigrationRepeatedAndUnsupported(); vinsMigrationSphericalTimingGeometry(); vinsMigrationDefersUnsupportedPromotion(); vinsMigrationRespectsExplicitDepthConstraints(); vinsMigrationRejectsSingularAnchorCandidate();
         std::cout<<"managed backend regression passed\n"; return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

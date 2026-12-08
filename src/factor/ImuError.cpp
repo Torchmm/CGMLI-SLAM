@@ -768,6 +768,9 @@ bool ImuError::initPose(const ImuMeasurementDeque &imuMeasurements,
   if(options.minimumSamples<2 || !positive(options.minimumDuration) || !positive(options.maximumSampleGap)
       || !positive(options.maximumAccelStd) || !positive(options.maximumGyroStd)
       || !positive(options.maximumMeanAngularSpeed) || !positive(options.gravity)
+      || !positive(options.subwindowDuration) || !positive(options.subwindowStep)
+      || options.subwindowDuration>options.minimumDuration || options.subwindowStep>options.subwindowDuration
+      || !positive(options.maximumSubwindowAccelMeanDifference) || !positive(options.maximumSubwindowGyroMeanDifference)
       || !positive(options.maximumGravityError) || !options.accelBias.allFinite() || !options.gyroBiasPrior.allFinite())
     return fail("invalid stationarity thresholds");
   if(imuMeasurements.size()<options.minimumSamples) return fail("insufficient stationary IMU samples");
@@ -804,6 +807,49 @@ bool ImuError::initPose(const ImuMeasurementDeque &imuMeasurements,
   // Covariance alone cannot reject a constant turn or constant specific force.
   if(s.meanAngularSpeed>options.maximumMeanAngularSpeed) return fail("mean angular speed exceeds stationary limit");
   if(s.gravityError>options.maximumGravityError) return fail("mean acceleration inconsistent with gravity");
+  // A whole-window mean/covariance can hide a short burst or two slowly moving
+  // segments whose means cancel. Cover both ends with overlapping local windows
+  // and compare every pair of means, including nonadjacent windows (slow drift).
+  std::vector<Eigen::Vector3d> accelMeans,gyroMeans;
+  const double finalStart=s.duration-options.subwindowDuration;
+  for(double start=0;;start=std::min(start+options.subwindowStep,finalStart)) {
+    Eigen::Vector3d accelMean=Eigen::Vector3d::Zero(),gyroMean=Eigen::Vector3d::Zero();
+    Eigen::Matrix3d accelM2=Eigen::Matrix3d::Zero(),gyroM2=Eigen::Matrix3d::Zero();
+    size_t count=0;double first=0,last=0;
+    for(const auto& m:imuMeasurements) {
+      const double t=(m.timeStamp-imuMeasurements.front().timeStamp).toSec();
+      if(t+1e-9<start || t>start+options.subwindowDuration+1e-9) continue;
+      if(!count)first=t;last=t;++count;
+      const Eigen::Vector3d da=m.measurement.accelerometers-accelMean,dg=m.measurement.gyroscopes-gyroMean;
+      accelMean+=da/double(count);gyroMean+=dg/double(count);
+      accelM2.noalias()+=da*(m.measurement.accelerometers-accelMean).transpose();
+      gyroM2.noalias()+=dg*(m.measurement.gyroscopes-gyroMean).transpose();
+    }
+    if(count<2 || first-start>options.maximumSampleGap+1e-9
+        || start+options.subwindowDuration-last>options.maximumSampleGap+1e-9)
+      return fail("insufficient IMU coverage in stationary subwindow");
+    ++s.subwindows;
+    const double accelStd=std::sqrt(std::max(0.0,accelM2.trace()/double(count-1)));
+    const double gyroStd=std::sqrt(std::max(0.0,gyroM2.trace()/double(count-1)));
+    s.maxSubwindowAccelStd=std::max(s.maxSubwindowAccelStd,accelStd);
+    s.maxSubwindowGyroStd=std::max(s.maxSubwindowGyroStd,gyroStd);
+    if(accelStd>options.maximumAccelStd) return fail("accelerometer covariance exceeds stationary subwindow limit");
+    if(gyroStd>options.maximumGyroStd) return fail("gyroscope covariance exceeds stationary subwindow limit");
+    if((gyroMean-options.gyroBiasPrior).norm()>options.maximumMeanAngularSpeed)
+      return fail("mean angular speed exceeds stationary subwindow limit");
+    if(std::abs((accelMean-options.accelBias).norm()-options.gravity)>options.maximumGravityError)
+      return fail("mean acceleration inconsistent with gravity in subwindow");
+    for(size_t i=0;i<accelMeans.size();++i) {
+      s.maxSubwindowAccelMeanDifference=std::max(s.maxSubwindowAccelMeanDifference,(accelMean-accelMeans[i]).norm());
+      s.maxSubwindowGyroMeanDifference=std::max(s.maxSubwindowGyroMeanDifference,(gyroMean-gyroMeans[i]).norm());
+    }
+    if(s.maxSubwindowAccelMeanDifference>options.maximumSubwindowAccelMeanDifference)
+      return fail("accelerometer means inconsistent between stationary subwindows");
+    if(s.maxSubwindowGyroMeanDifference>options.maximumSubwindowGyroMeanDifference)
+      return fail("gyroscope means inconsistent between stationary subwindows");
+    accelMeans.push_back(accelMean);gyroMeans.push_back(gyroMean);
+    if(start>=finalStart-1e-9)break;
+  }
   // FromTwoVectors handles both parallel and antiparallel gravity directions.
   const Eigen::Quaterniond rotation=Eigen::Quaterniond::FromTwoVectors(acc_S, Eigen::Vector3d::UnitZ());
   if(!rotation.coeffs().allFinite()) return fail("gravity alignment failed");
@@ -824,6 +870,14 @@ bool ImuError::EvaluateWithMinimalJacobians(double const* const * parameters,
                                             double* residuals,
                                             double** jacobians,
                                             double** jacobiansMinimal) const {
+  return EvaluateWithGravityVector(parameters,residuals,jacobians,jacobiansMinimal,
+                                  Eigen::Vector3d(0,0,imuParameters_.g),nullptr);
+}
+
+bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double* residuals,
+                                        double** jacobians,double** jacobiansMinimal,
+                                        const Eigen::Vector3d& gravityVector,double* gravityJacobian) const {
+  if(!gravityVector.allFinite()) return false;
   bool success = true;
 
   Eigen::Map<Eigen::Matrix<double, 15, 1> > weighted_error(residuals);
@@ -888,7 +942,7 @@ bool ImuError::EvaluateWithMinimalJacobians(double const* const * parameters,
   {
     std::lock_guard<std::mutex> lock(preintegrationMutex_);
     // the above is a bit stupid, but shared read-locks only come in C++14
-    const Eigen::Vector3d g_W = imuParameters_.g * Eigen::Vector3d(0, 0, 6371009).normalized();
+    const Eigen::Vector3d g_W = gravityVector;
 
     // assign Jacobian w.r.t. x0
     Eigen::Matrix<double,15,15> F0 =
@@ -938,6 +992,15 @@ bool ImuError::EvaluateWithMinimalJacobians(double const* const * parameters,
 
     // error weighting
     weighted_error = squareRootInformation_ * error;
+
+    if(gravityJacobian) {
+      Eigen::Matrix<double,15,3> physical=Eigen::Matrix<double,15,3>::Zero();
+      physical.topRows<3>()=-0.5*Delta_t*Delta_t*C_S0_W;
+      physical.middleRows<3>(6)=-Delta_t*C_S0_W;
+      Eigen::Map<Eigen::Matrix<double,15,3,Eigen::RowMajor>> J(gravityJacobian);
+      J=squareRootInformation_*physical;
+      if(!success) J.setZero();
+    }
 
     // get the Jacobians
     if (jacobians != nullptr) {

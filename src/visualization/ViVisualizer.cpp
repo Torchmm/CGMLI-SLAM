@@ -216,10 +216,167 @@ cv::Mat ViVisualizer::drawTrajectory(const VisualizationData& data) {
     "gray=accepted history; yellow=active window (rings=keyframes); green=current; gravity-aligned local frame, no GT alignment");
 }
 
-cv::Mat ViVisualizer::drawTrackTrails(const VisualizationData& data) {
+cv::Mat ViVisualizer::drawLidarMap(const VisualizationData& data) {
+  if(!data.lidarDebug) return {};
+  const auto& lidar=*data.lidarDebug;
+  std::vector<cv::Mat> panels;
+  for(bool oblique:{false,true}) {
+    cv::Mat image(380,600,CV_8UC3,cv::Scalar(17,20,23));
+    const auto project=[&](const Eigen::Vector3d& world) {
+      const Eigen::Vector3d p=world-lidar.origin;
+      if(!oblique) return cv::Point2d(p.x(),p.y());
+      return cv::Point2d(0.82*p.x()-0.57*p.y(),0.30*p.x()+0.43*p.y()+0.85*p.z());
+    };
+    cv::Point2d lo(-1,-1),hi(1,1);
+    const auto expand=[&](const Eigen::Vector3f& p) {
+      if(!p.allFinite()) return;
+      const auto q=project(p.cast<double>());
+      lo.x=std::min(lo.x,q.x); hi.x=std::max(hi.x,q.x);
+      lo.y=std::min(lo.y,q.y); hi.y=std::max(hi.y,q.y);
+    };
+    if(lidar.map) for(const auto& p:*lidar.map) expand(p);
+    if(!lidar.map || lidar.map->empty()) for(const auto& p:lidar.scan) expand(p);
+    const auto mid=(lo+hi)*0.5;
+    const double scale=std::min(556.0/(hi.x-lo.x),310.0/(hi.y-lo.y));
+    const auto pixel=[&](const Eigen::Vector3d& p) {
+      const auto q=project(p);
+      return cv::Point(cvRound(300+(q.x-mid.x)*scale),cvRound(204-(q.y-mid.y)*scale));
+    };
+    const auto dot=[&](const Eigen::Vector3f& p,const cv::Vec3b& color) {
+      if(!p.allFinite()) return;
+      const auto at=pixel(p.cast<double>());
+      if(at.x>=0 && at.x<image.cols && at.y>=42 && at.y<image.rows) image.at<cv::Vec3b>(at)=color;
+    };
+    if(lidar.map) for(const auto& p:*lidar.map) if(p.allFinite()) {
+      const double h=std::clamp((p.z()-lidar.origin.z()+1.6)/4.4,0.0,1.0);
+      dot(p,cv::Vec3b(uchar(200-140*h),uchar(102+60*h),uchar(73+155*h)));
+    }
+    for(const auto& p:lidar.scan) dot(p,cv::Vec3b(255,245,100));
+    cv::circle(image,pixel(lidar.origin),5,debugWhite,1,cv::LINE_AA);
+    debugText(image,oblique?"Oblique view":"Top view | world X / Y",10,21);
+    std::ostringstream scaleText;
+    scaleText<<std::fixed<<std::setprecision(1)<<80/scale<<" m";
+    cv::line(image,{16,361},{96,361},debugWhite,1,cv::LINE_AA);
+    debugText(image,scaleText.str(),103,366,0.38);
+    panels.push_back(std::move(image));
+  }
+  std::ostringstream title;
+  title<<"LiDAR local map | state="<<data.acceptedFrame<<" scan anchor=";
+  if(lidar.anchorTime) title<<lidar.anchor; else title<<"none";
+  title<<" | voxel centers "<<(lidar.map?lidar.map->size():0)<<'/'<<lidar.mapVoxelCount;
+  return debugBoard(panels,title.str(),
+      "Voxel height: blue low, orange high | cyan: deskewed scan at association pose | white ring: local origin");
+}
+
+cv::Mat ViVisualizer::drawLidarMatches(const VisualizationData& data) {
+  if(!data.lidarDebug) return {};
+  const auto& lidar=*data.lidarDebug;
+  using Status=LidarDebugData::MatchStatus;
+  const cv::Scalar up(45,155,255),down(245,165,70),neutral(190,190,190);
+  cv::Mat geometry(400,600,CV_8UC3,cv::Scalar(17,20,23));
+  cv::Mat corrections=geometry.clone();
+  double range=2,low=-1,high=1;
+  const auto rangeOf=[&](const Eigen::Vector3d& p) { return (p-lidar.origin).head<2>().norm(); };
+  for(const auto& m:lidar.matches) if(m.source.allFinite() && m.center.allFinite()) {
+    range=std::max({range,rangeOf(m.source),rangeOf(m.center)});
+    low=std::min({low,m.source.z()-lidar.origin.z(),m.center.z()-lidar.origin.z()});
+    high=std::max({high,m.source.z()-lidar.origin.z(),m.center.z()-lidar.origin.z()});
+  }
+  low-=0.15; high+=0.15;
+  const auto heightPixel=[&](double z) { return cvRound(340-266*(z-lidar.origin.z()-low)/(high-low)); };
+  const auto sourcePixel=[&](const Eigen::Vector3d& p) {
+    return cv::Point(cvRound(53+519*rangeOf(p)/range),heightPixel(p.z()));
+  };
+  constexpr double displayCm=15;
+  const auto correctionPixel=[&](double cm,double z) {
+    return cv::Point(cvRound(310+259*std::clamp(cm,-displayCm,displayCm)/displayCm),heightPixel(z));
+  };
+  for(int k=0;k<=4;++k) {
+    const int y=74+cvRound(266.0*k/4);
+    std::ostringstream label; label<<std::fixed<<std::setprecision(1)<<high-(high-low)*k/4;
+    for(auto* panel:{&geometry,&corrections}) {
+      cv::line(*panel,{50,y},{575,y},cv::Scalar(52,57,61));
+      debugText(*panel,label.str(),7,y+4,0.36);
+    }
+  }
+  cv::line(corrections,{310,74},{310,340},cv::Scalar(105,114,122),1);
+  for(int k=0;k<=4;++k) {
+    std::ostringstream left,right;
+    left<<std::fixed<<std::setprecision(1)<<range*k/4;
+    right<<std::fixed<<std::setprecision(1)<<(-displayCm+displayCm*k/2);
+    debugText(geometry,left.str(),45+cvRound(519.0*k/4),359,0.37);
+    debugText(corrections,right.str(),42+cvRound(518.0*k/4),359,0.37);
+  }
+  size_t admissionRejected=0,finalRejected=0,finalPassed=0,unchecked=0,upperUp=0,upperTotal=0;
+  std::vector<double> upper;
+  const LidarDebugData::Match* strongest=nullptr;
+  double largestUp=0;
+  for(const auto& m:lidar.matches) {
+    const bool rejected=m.status==Status::AdmissionRejected || m.status==Status::FinalRejected;
+    admissionRejected+=m.status==Status::AdmissionRejected;
+    finalRejected+=m.status==Status::FinalRejected;
+    finalPassed+=m.status==Status::FinalPassed;
+    unchecked+=m.status==Status::NotEvaluated;
+    if(!m.source.allFinite() || !m.center.allFinite() || !m.normal.allFinite()) continue;
+    const double error=m.normal.dot(m.source-m.center);
+    const bool horizontal=std::abs(m.normal.z())>0.85;
+    const double cm=horizontal?-100*error/m.normal.z():0;
+    const cv::Scalar color=rejected?debugRed:(m.status==Status::NotEvaluated || !horizontal)?neutral:cm>=0?up:down;
+    const auto point=sourcePixel(m.source);
+    const auto foot=sourcePixel(m.source-error*m.normal);
+    cv::line(geometry,point,foot,color,1,cv::LINE_AA);
+    cv::circle(geometry,foot,3,color,1,cv::LINE_AA);
+    cv::circle(geometry,point,2,color,cv::FILLED,cv::LINE_AA);
+    if(!horizontal) continue;
+    const auto at=correctionPixel(cm,m.source.z());
+    if(rejected) cv::drawMarker(corrections,at,color,cv::MARKER_TILTED_CROSS,7,1,cv::LINE_AA);
+    else cv::circle(corrections,at,3,color,cv::FILLED,cv::LINE_AA);
+    if(m.optimizedSource && m.optimizedSource->allFinite()) {
+      const double after=-100*m.normal.dot(*m.optimizedSource-m.center)/m.normal.z();
+      const auto optimized=correctionPixel(after,m.source.z());
+      cv::line(corrections,at,optimized,color,1,cv::LINE_AA);
+      cv::circle(corrections,optimized,4,color,1,cv::LINE_AA);
+    }
+    if(m.center.z()-lidar.origin.z()>0.50 && m.status==Status::FinalPassed) {
+      ++upperTotal;
+      upperUp+=cm>0;
+      upper.push_back(cm);
+      if(cm>largestUp) { largestUp=cm; strongest=&m; }
+    }
+  }
+  debugText(geometry,"Point to plane | horizontal range / relative Z [m]",10,23);
+  debugText(geometry,"Filled = source; ring = orthogonal projection",10,43,0.40);
+  debugText(corrections,"World-Z correction [cm] vs relative Z [m]",10,23);
+  debugText(corrections,"Near-horizontal planes | filled: before solve; ring: final; edges clipped",10,43,0.39);
+  if(!upper.empty()) {
+    std::sort(upper.begin(),upper.end());
+    const double median=(upper[(upper.size()-1)/2]+upper[upper.size()/2])*0.5;
+    std::ostringstream text; text<<std::fixed<<std::setprecision(2)
+        <<"Upper planes: "<<upperUp<<'/'<<upperTotal<<" up | median "<<median<<" cm before solve";
+    debugText(corrections,text.str(),10,382,0.40);
+  }
+  if(strongest) {
+    std::ostringstream text; text<<std::fixed<<std::setprecision(1)
+        <<"Largest upper pull "<<largestUp<<" cm | voxel ("<<strongest->voxel[0]<<','
+        <<strongest->voxel[1]<<','<<strongest->voxel[2]<<") | "<<strongest->support<<" support points";
+    debugText(geometry,text.str(),10,382,0.40);
+  }
+  std::ostringstream title;
+  title<<"LiDAR point-to-plane | state="<<data.acceptedFrame;
+  if(lidar.anchorTime) title<<" anchor="<<lidar.anchor<<" t_ns="<<lidar.anchorTime->toNSec()<<" rank="<<lidar.rank;
+  else title<<" | no LiDAR scan in this update";
+  std::ostringstream legend;
+  legend<<"Orange: up; blue: down; gray: other or unchecked; red: gate failed | Final pass="<<finalPassed
+      <<" final fail="<<finalRejected<<" admission fail="<<admissionRejected<<" unchecked="<<unchecked;
+  return debugBoard({geometry,corrections},title.str(),legend.str());
+}
+
+std::vector<cv::Mat> ViVisualizer::drawFeatureTrackImages(const VisualizationData& data) {
   if(!data.currentFrames || data.currentFrames->id()<lastTrailFrame_) return {};
   const auto& frame=*data.currentFrames; std::vector<cv::Mat> panels;
-  for(size_t camera=0;camera<frame.numFrames();++camera) {
+  const size_t cameras=std::min<size_t>(4,frame.numFrames());
+  panels.reserve(cameras);
+  for(size_t camera=0;camera<cameras;++camera) {
     const size_t active=camera<data.activeLandmarksByCamera.size()?data.activeLandmarksByCamera[camera]:0;
     const auto cameraLabel="camera "+std::to_string(camera)+" active_landmarks="+std::to_string(active);
     if(frame.image(camera).empty()) {
@@ -267,7 +424,13 @@ cv::Mat ViVisualizer::drawTrackTrails(const VisualizationData& data) {
   for(auto it=trackTrails_.begin();it!=trackTrails_.end();) {
     if(frame.id()>it->second.lastFrame && frame.id()-it->second.lastFrame>30) it=trackTrails_.erase(it); else ++it;
   }
-  return debugBoard(panels,"Accepted feature tracks | frame="+std::to_string(frame.id())
+  return panels;
+}
+
+cv::Mat ViVisualizer::drawTrackTrails(const VisualizationData& data) {
+  auto panels=drawFeatureTrackImages(data);
+  if(panels.empty()) return {};
+  return debugBoard(panels,"Accepted feature tracks | frame="+std::to_string(data.currentFrames->id())
     +" | window_mature_3d="+std::to_string(data.windowMature3d),
     "green=mature; blue=seed; orange=recent reset; ID i=initializations r=resets d=demotions; up to 12 rendered positions, 64 trails/camera");
 }
@@ -286,16 +449,16 @@ void ViVisualizer::init(ViParameters &parameters) {
   parameters_ = parameters;
 }
 
-cv::Mat ViVisualizer::drawMatches(VisualizationData::Ptr& data,
+cv::Mat ViVisualizer::drawMatches(const VisualizationData& data,
                                    size_t image_number) {
 
-  const kinematics::Transformation T_WS = data->T_WS;
-  const kinematics::Transformation T_SC = data->T_SCi.at(image_number);
+  const kinematics::Transformation T_WS = data.T_WS;
+  const kinematics::Transformation T_SC = data.T_SCi.at(image_number);
   //const kinematics::Transformation T_SC = *parameters_.nCameraSystem.T_SC(image_number);
   const kinematics::Transformation T_WC = T_WS*T_SC;
   const kinematics::Transformation T_CW = T_WC.inverse();
 
-  std::shared_ptr<cgmli::MultiFrame> frame = data->currentFrames;
+  const auto& frame = data.currentFrames;
 
   // allocate an image
   const int im_cols = frame->image(image_number).cols;
@@ -308,7 +471,7 @@ cv::Mat ViVisualizer::drawMatches(VisualizationData::Ptr& data,
 
   // loop-closure frame?
   cv::Mat tmp(im_rows, im_cols, CV_8UC3);
-  if(data->recognisedPlace) {
+  if(data.recognisedPlace) {
     cv::Scalar colour(255,0,0);
     tmp.setTo(colour);
     cv::addWeighted(tmp, 0.5, current, 1.0 - 0.5, 0, current);
@@ -317,7 +480,7 @@ cv::Mat ViVisualizer::drawMatches(VisualizationData::Ptr& data,
   }
 
   // keyframe?
-  if(data->isKeyframe) {
+  if(data.isKeyframe) {
     cv::Scalar colour(255,255,0);
     tmp.setTo(colour);
     cv::addWeighted(tmp, 0.3, current, 1.0 - 0.3, 0, current);
@@ -327,11 +490,11 @@ cv::Mat ViVisualizer::drawMatches(VisualizationData::Ptr& data,
 
   // Quality
   cv::Scalar trackingColour;
-  if(data->trackingQuality == VisualizationData::TrackingQuality::Lost) {
+  if(data.trackingQuality == VisualizationData::TrackingQuality::Lost) {
     trackingColour = cv::Scalar(0,0,255);
     cv::putText(current, "TRACKING LOST", cv::Point2f(5,10), cv::FONT_HERSHEY_COMPLEX, 0.3,
                 trackingColour, 1, cv::LINE_AA);
-  } else if (data->trackingQuality == VisualizationData::TrackingQuality::Marginal) {
+  } else if (data.trackingQuality == VisualizationData::TrackingQuality::Marginal) {
     trackingColour = cv::Scalar(0,255,255);
     cv::putText(current, "Tracking marginal", cv::Point2f(5,10), cv::FONT_HERSHEY_COMPLEX, 0.3,
                 trackingColour, 1, cv::LINE_AA);
@@ -341,7 +504,7 @@ cv::Mat ViVisualizer::drawMatches(VisualizationData::Ptr& data,
                 trackingColour, 1, cv::LINE_AA);
   }
 
-  for (auto it = data->observations.begin(); it != data->observations.end();
+  for (auto it = data.observations.begin(); it != data.observations.end();
       ++it) {
     if (it->cameraIdx != image_number)
       continue;
@@ -398,10 +561,10 @@ cv::Mat ViVisualizer::drawMatches(VisualizationData::Ptr& data,
 }
 
 
-cv::Mat ViVisualizer::drawKeypoints(VisualizationData::Ptr& data,
+cv::Mat ViVisualizer::drawKeypoints(const VisualizationData& data,
                                      size_t cameraIndex) {
 
-  std::shared_ptr<cgmli::MultiFrame> currentFrames = data->currentFrames;
+  const auto& currentFrames = data.currentFrames;
   cv::Mat currentImage = currentFrames->image(cameraIndex);
 
   cv::Mat outimg;

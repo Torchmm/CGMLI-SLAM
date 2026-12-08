@@ -1,6 +1,5 @@
 #include "CsvOffline.hpp"
 #include <pipeline/ThreadedSlam.hpp>
-#include <common/ViParametersReader.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <glog/logging.h>
 #include <algorithm>
@@ -9,7 +8,6 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -61,25 +59,18 @@ cv::Mat readImage(const std::filesystem::path& path) {
 }
 }
 
-int runCsvOffline(int argc,char** argv) {
-    if(argc<4 || argc>7) {
-        std::cerr<<"Usage: CGMLI-SLAM config.yaml images.csv imu.csv|- [trajectory.csv] [map.csv] [orb_vocabulary.yml]\n"
-            <<"       CGMLI-SLAM estimator.yaml hilti_directory [output_directory]\n"
-            <<"images.csv: timestamp_ns,path_camera0,path_camera1,... (paths relative to manifest)\n"
-            <<"imu.csv: timestamp_ns,wx,wy,wz,ax,ay,az (rad/s and m/s^2)\n";
-        return 2;
-    }
+int runCsvOffline(int argc,char** argv,cgmli::ViParameters& parameters,
+    std::shared_ptr<cgmli::ViVisualizer::Output> visualization,const std::atomic<bool>* stop) {
     try {
-        LOG(INFO) << "[App] CSV replay; config=" << argv[1] << " images=" << argv[2] << " imu=" << argv[3];
-        cgmli::ViParameters parameters{}; cgmli::ViParametersReader reader(argv[1]);
-        if(!reader.getParameters(parameters)) throw std::runtime_error("Configuration could not be read");
-        std::ifstream images(std::filesystem::u8path(argv[2])); if(!images) throw std::runtime_error("Cannot open image manifest");
-        std::ifstream imu; if(parameters.imu.use) { imu.open(std::filesystem::u8path(argv[3])); if(!imu) throw std::runtime_error("Cannot open IMU CSV"); }
+        LOG(INFO) << "[App] CSV replay; config=" << argv[0] << " images=" << argv[1] << " imu=" << argv[2];
+        if(cgmli::usesLidar(parameters.mode)) throw std::runtime_error("Image/IMU CSV replay requires slam_mode: vio; use Hilti BIN input for lio/lvio");
+        std::ifstream images(std::filesystem::u8path(argv[1])); if(!images) throw std::runtime_error("Cannot open image manifest");
+        std::ifstream imu; if(parameters.imu.use) { imu.open(std::filesystem::u8path(argv[2])); if(!imu) throw std::runtime_error("Cannot open IMU CSV"); }
         // Captures must outlive Slam, including exceptional unwinding and joins.
         std::atomic<size_t> publications{0},visualUpdates{0};
-        cgmli::ThreadedSlam slam(parameters,argc>6?argv[6]:""); slam.setBlocking(true);
+        cgmli::ThreadedSlam slam(parameters,argc>5?argv[5]:"",std::move(visualization)); slam.setBlocking(true);
         const int maxProcessingAttempts=2*(parameters.estimator.backend_max_retries+1)+4;
-        slam.setFinalTrajectoryCsvFile(argc>4?argv[4]:"trajectory.csv"); slam.setMapCsvFile(argc>5?argv[5]:"map.csv");
+        slam.setFinalTrajectoryCsvFile(argc>3?argv[3]:"trajectory.csv"); slam.setMapCsvFile(argc>4?argv[4]:"map.csv");
         slam.setOptimisedGraphCallback([&](const cgmli::State& state,const cgmli::TrackingState& tracking,
             std::shared_ptr<const cgmli::AlignedMap<cgmli::StateId,cgmli::State>>,std::shared_ptr<const cgmli::MapPointVector>) {
             if(!state.T_WS.T().allFinite()) throw std::runtime_error("Non-finite published pose"); ++publications;
@@ -87,8 +78,8 @@ int runCsvOffline(int argc,char** argv) {
         });
         std::vector<std::string> imageRow,imuRow; bool hasImu=parameters.imu.use && row(imu,imuRow);
         cgmli::Time previousImage,previousImu; bool firstImage=true,firstImu=true;
-        const auto base=std::filesystem::absolute(std::filesystem::u8path(argv[2])).parent_path();
-        while(row(images,imageRow)) {
+        const auto base=std::filesystem::absolute(std::filesystem::u8path(argv[1])).parent_path();
+        while((!stop || !stop->load()) && row(images,imageRow)) {
             if(imageRow.size()!=parameters.nCameraSystem.numCameras()+1) throw std::runtime_error("Image row camera count differs from calibration");
             const auto time=timestamp(imageRow.front());
             if(!firstImage && time<=previousImage) throw std::runtime_error("Image timestamps must strictly increase");
@@ -120,17 +111,17 @@ int runCsvOffline(int argc,char** argv) {
             for(int attempts=0;slam.hasPendingImages() && attempts<maxProcessingAttempts;++attempts) slam.processFrame();
             if(slam.hasFatalError()) throw std::runtime_error(slam.lastError());
             if(slam.hasPendingImages()) throw std::runtime_error("Frame input was not consumed: "+slam.lastError());
-            std::map<std::string,cv::Mat> display; slam.display(display);
         }
         // EOF drains all accepted work before stopping, final BA and exporting.
         for(int attempts=0;slam.hasPendingWork() && attempts<maxProcessingAttempts;++attempts) slam.processFrame();
         if(slam.hasFatalError()) throw std::runtime_error(slam.lastError());
         if(slam.hasPendingWork()) throw std::runtime_error("Final frame did not commit: "+slam.lastError());
         slam.stopThreading();
-        if(parameters.estimator.do_final_ba) slam.doFinalBa();
+        const bool cancelled=stop && stop->load();
+        if(!cancelled && parameters.estimator.do_final_ba) slam.doFinalBa();
         slam.writeFinalTrajectoryCsv(); if(!slam.saveMap()) throw std::runtime_error("Map CSV export failed");
-        if(publications.load()==0) throw std::runtime_error("No accepted states; inspect initialization and calibration");
-        if(visualUpdates.load()==0) throw std::runtime_error("Only inertial/bootstrap states were accepted; no successful visual SLAM tracking");
+        if(!cancelled && publications.load()==0) throw std::runtime_error("No accepted states; inspect initialization and calibration");
+        if(!cancelled && visualUpdates.load()==0) throw std::runtime_error("Only inertial/bootstrap states were accepted; no successful visual SLAM tracking");
         LOG(INFO) << "[App] CSV replay completed; accepted_updates=" << publications.load() << " visual_updates=" << visualUpdates.load(); return 0;
     } catch(const std::exception& error) { LOG(ERROR) << "[App] CSV replay failed: " << error.what(); return 1; }
 }

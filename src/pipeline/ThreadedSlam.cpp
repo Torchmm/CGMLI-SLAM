@@ -1,7 +1,12 @@
 #include <pipeline/ThreadedSlam.hpp>
 #include <backend/BackendFactors.hpp>
 #include <backend/FrameStore.hpp>
+#include <backend/GravityDirection.hpp>
+#include <backend/MarginalizationPrior.hpp>
+#include <ceres/loss_function.h>
+#include <fstream>
 #include <factor/BodyImuFactor.hpp>
+#include <factor/ImuError.hpp>
 #include <Eigen/Eigenvalues>
 #include <opencv2/imgproc.hpp>
 #include <glog/logging.h>
@@ -23,12 +28,15 @@ namespace cgmli {
             options.windowSize = static_cast<size_t>(p.estimator.window_size);
             options.maxIterations = p.estimator.realtime_max_iterations; options.numThreads = p.estimator.realtime_num_threads;
             options.maxSolverTimeSeconds = p.estimator.enforce_realtime ? p.estimator.realtime_time_limit : std::numeric_limits<double>::max();
-            options.exportVisualHistory = p.estimator.do_loop_closures || p.estimator.do_final_ba;
+            options.exportVisualHistory = p.mode==SlamMode::Vio && (p.estimator.do_loop_closures || p.estimator.do_final_ba);
             options.visualNisThreshold = p.estimator.visual_nis_threshold;
             options.parallelNormalEquations = p.estimator.parallel_marginalization_accumulation;
             options.maxImuIntervalSeconds=p.estimator.max_imu_interval_seconds;
             options.incrementalImu=p.estimator.incremental_imu;
             options.preserveOldestVisualInformation=p.estimator.preserve_oldest_visual_information;
+            // LVIO's fixed LiDAR-map commits need a separate reference-lifetime treatment.
+            options.vinsLandmarkMigration=p.mode==SlamMode::Vio&&p.estimator.vins_landmark_migration;
+            options.preserveLidarInformation=p.estimator.preserve_lidar_information;
             options.cacheVisualPairs=p.estimator.cache_visual_pairs;
             const auto& visualBatch=p.estimator.backend_visual_batch;
             if(visualBatch=="cuda") options.visualBatchMode=backend::VisualBatchMode::Cuda;
@@ -58,9 +66,11 @@ namespace cgmli {
         }
         Time before(const Time& time, double seconds) { return time.toSec() < seconds ? Time(0, 0) : time - Duration(seconds); }
     }
-    ThreadedSlam::ThreadedSlam(ViParameters& p, std::string vocabulary)
+    ThreadedSlam::ThreadedSlam(ViParameters& p, std::string vocabulary,
+        std::shared_ptr<ViVisualizer::Output> visualizationOutput)
         : parameters_(p), options_(backendOptions(parameters_)), estimator_(options_),
-        frontend_(p.nCameraSystem.numCameras()), visualizer_(parameters_), vocabularyPath_(std::move(vocabulary)) {
+        visualizationOutput_(std::move(visualizationOutput)),
+        vocabularyPath_(std::move(vocabulary)) {
         initialize();
     }
     ThreadedSlam::~ThreadedSlam() { try { stopThreading(); } catch (const std::exception& e) { LOG(ERROR) << e.what(); } }
@@ -83,12 +93,30 @@ namespace cgmli {
 
 
     void ThreadedSlam::initialize() {
-        if (!parameters_.nCameraSystem.numCameras()) throw Exception("A calibrated camera rig is required");
+        const bool visual=usesVision(parameters_.mode);
+        if (visual && !parameters_.nCameraSystem.numCameras()) throw Exception("A calibrated camera rig is required");
+        if(visual) frontend_.emplace(parameters_.nCameraSystem.numCameras());
+        if (usesLidar(parameters_.mode) && (!parameters_.lidar || !parameters_.imu.use))
+            throw Exception("lio/lvio require calibrated LiDAR and enabled IMU");
+        if (!visual) {
+            parameters_.camera.online_calibration={};
+            parameters_.output.display_matches=false;
+        }
+        if(usesLidar(parameters_.mode) && (parameters_.estimator.do_loop_closures || parameters_.estimator.do_final_ba)) {
+            LOG(WARNING)<<"[SLAM] Visual-only global graph disabled in LiDAR fusion mode";
+            parameters_.estimator.do_loop_closures=false;
+            parameters_.estimator.do_final_ba=false;
+        }
         if (!std::isfinite(parameters_.camera.image_delay)) throw Exception("Image delay must be finite");
         if(parameters_.frontend.max_tracking_seeds<0 || !std::isfinite(parameters_.frontend.seed_max_untracked_seconds)
             || parameters_.frontend.seed_max_untracked_seconds<0) throw Exception("Invalid tracking seed budget/lifetime");
-        if (!parameters_.nCameraSystem.overlapComputationValid()) parameters_.nCameraSystem.computeOverlaps();
+        if (visual && !parameters_.nCameraSystem.overlapComputationValid()) parameters_.nCameraSystem.computeOverlaps();
         const auto& imu = parameters_.imu;
+        if(imu.use&&!pipeline::validRuntimeZupt(imu.zupt)) throw Exception("Invalid runtime ZUPT configuration");
+        LOG(INFO)<<"[ZUPTConfig] enabled="<<pipeline::runtimeZuptActive(parameters_)
+            <<" duration_s="<<imu.zupt.duration_s<<" require_visual="<<imu.zupt.require_visual_confirmation
+            <<" accel_std_limit_mps2="<<imu.zupt.maximum_accel_std<<" gyro_std_limit_radps="<<imu.zupt.maximum_gyro_std
+            <<" visual_motion_limit_px="<<imu.zupt.maximum_pixel_motion<<" velocity_sigma_mps="<<imu.zupt.velocity_sigma_mps;
         const auto& health = parameters_.estimator;
         if (health.backend_max_retries<0 || health.backend_max_retries>10
             || !std::isfinite(health.visual_nis_threshold) || health.visual_nis_threshold<=0
@@ -110,6 +138,8 @@ namespace cgmli {
             throw Exception("Invalid global optimization budget");
         const auto& calibration = parameters_.camera.online_calibration;
         const auto positiveFinite = [](double value) { return std::isfinite(value) && value > 0; };
+        if(imu.estimate_gravity_direction && (!imu.use || !positiveFinite(imu.sigma_gravity_direction_rad)))
+            throw Exception("Gravity direction estimation requires IMU and a positive angular prior sigma");
         if ((calibration.do_extrinsics || calibration.estimate_td_camera) && !imu.use)
             throw Exception("Online camera calibration requires the IMU");
         if (calibration.do_extrinsics && (!positiveFinite(calibration.sigma_r) || !positiveFinite(calibration.sigma_alpha)
@@ -139,20 +169,22 @@ namespace cgmli {
         orbOptions.cudaEarlyIntegral=parameters_.frontend.orb_cuda_early_integral;
         orbOptions.keepCudaDescriptorRows=parameters_.frontend.orb_cuda_matcher;
         orbOptions.minimumFastThreshold = parameters_.frontend.orb_min_fast_threshold; orbOptions.virtualFocalLength = parameters_.frontend.orb_virtual_focal_length;
-        frontend_.setOrbOptions(orbOptions); 
+        if(visual) frontend_->setOrbOptions(orbOptions);
         frontend_pose::Options poseOptions;
         poseOptions.solver.analyticAbsoluteJacobians=parameters_.frontend.pose_analytic_absolute_jacobians;
-        poseOptions.adaptiveAbsoluteBudget=parameters_.frontend.pose_adaptive_ransac;
-        frontend_.setPoseSolverOptions(poseOptions);
-        LOG(INFO)<<"[LandmarkBudget] promotions_per_frame="<<parameters_.frontend.max_promotions_per_frame
-            <<" active_initialized_soft_limit="<<parameters_.frontend.max_active_initialized;
+        poseOptions.adaptiveAbsoluteBudget=false;
+        poseOptions.solver.ransac.max_iterations=50;poseOptions.solver.ransac.min_iterations=50;
+        if(visual) frontend_->setPoseSolverOptions(poseOptions);
+        LOG(INFO)<<"[LandmarkBudget] policy=okvis promotions_per_frame=0 active_initialized_soft_limit=0"
+            <<" max_tracking_seeds="<<parameters_.frontend.max_tracking_seeds;
         LOG(INFO)<<"[Pose] analytic_absolute_jacobians="<<poseOptions.solver.analyticAbsoluteJacobians
-            <<" adaptive_ransac="<<poseOptions.adaptiveAbsoluteBudget<<" tracking_min_iterations="<<poseOptions.trackingMinIterations
-            <<" full_min_iterations="<<poseOptions.solver.ransac.min_iterations<<" full_period="<<poseOptions.fullRansacPeriod;
-        frontend_.setOrbMatchingThreshold(parameters_.frontend.orb_matching_threshold);
+            <<" policy=okvis absolute_ransac_max_iterations=50 normal_relative_ransac=0 wide_appearance_recovery=0";
+        if(visual) frontend_->setOrbMatchingThreshold(parameters_.frontend.orb_matching_threshold);
         std::string error;
         if (!estimator_.initializeRig(parameters_.nCameraSystem, parameters_.lidar ? parameters_.lidar->T_SL : kinematics::Transformation(),
-            error, calibration.td_camera_initial_s, 0, imu.T_BS)) throw Exception(error);
+            error, calibration.td_camera_initial_s, parameters_.lidar ? parameters_.lidar->td_lidar_s : 0, imu.T_BS)) throw Exception(error);
+        if(imu.estimate_gravity_direction && !estimator_.initializeGravityDirection(
+            Eigen::Vector3d::UnitZ(),imu.sigma_gravity_direction_rad,error)) throw Exception(error);
         if (calibration.estimate_td_camera && !estimator_.setCameraTimeOffsetBounds(
             calibration.td_camera_initial_s - calibration.max_td_change_s,
             calibration.td_camera_initial_s + calibration.max_td_change_s, error)) throw Exception(error);
@@ -163,18 +195,43 @@ namespace cgmli {
                 << " gate=motion_and_tracks";
         // Move calibration-only ORB work out of the first image. No measurement,
         // gravity estimate, feature extraction or backend state is created here.
-        frontend_.prepareOrb(parameters_.nCameraSystem,parameters_.frontend.parallelise_detection);
+        if(visual) frontend_->prepareOrb(parameters_.nCameraSystem,parameters_.frontend.parallelise_detection);
         if (parameters_.estimator.do_loop_closures || parameters_.estimator.do_final_ba) global_ = std::make_unique<backend::GlobalSlamGraph>(parameters_);
-        if (parameters_.lidar) LOG(WARNING) << "LiDAR fusion remains deferred";
+        if (usesLidar(parameters_.mode)) {
+            const auto& cfg=parameters_.lidar->online_calibration;
+            const auto initial=parameters_.lidar->td_lidar_s;
+            if(cfg.enabled() && (!positiveFinite(cfg.sigma_rotation_rad) || !positiveFinite(cfg.sigma_translation_m)
+                || !positiveFinite(cfg.sigma_td_lidar_s))) throw Exception("Invalid LiDAR online calibration prior");
+            if(cfg.estimate_td_lidar && (!positiveFinite(cfg.max_td_deviation_s) || cfg.max_td_deviation_s>overlap
+                || std::abs(initial)+cfg.max_td_deviation_s>1
+                || !estimator_.setLidarTimeOffsetBounds(initial-cfg.max_td_deviation_s,initial+cfg.max_td_deviation_s,error)))
+                throw Exception("Invalid LiDAR clock calibration bounds: "+error);
+            lidarFrontend_=std::make_unique<lidar::Frontend>(*parameters_.lidar);
+            lidarMap_=std::make_unique<lidar::LocalMap>(*parameters_.lidar,imu,
+                visualizationOutput_ && visualizationOutput_->wantsLidarPointClouds());
+            LOG(INFO)<<"[LiDAR] CPU deskew and stable voxel matching; td_lidar_s="<<parameters_.lidar->td_lidar_s
+                <<" ring_capacity="<<parameters_.lidar->point_ring_capacity
+                <<" map_radius_m="<<parameters_.lidar->map_radius_m
+                <<" map_initial_capacity="<<parameters_.lidar->voxel_initial_capacity
+                <<" map_age_expiry=disabled map_node_limit=dynamic"
+                <<" plane_search_radius_min_m="<<parameters_.lidar->plane_search_radius_min_m
+                <<" plane_search_range_ratio="<<parameters_.lidar->plane_search_range_ratio
+                <<" plane_search_radius_max_m="<<parameters_.lidar->plane_search_radius_max_m
+                <<" enforce_full_rank_for_mapping="<<parameters_.lidar->enforce_full_rank_for_mapping
+                <<" online_extrinsics="<<cfg.do_extrinsics
+                <<" online_translation="<<(cfg.do_extrinsics && cfg.estimate_translation)<<" online_td="<<cfg.estimate_td_lidar;
+        }
         if (!vocabularyPath_.empty() && !std::filesystem::is_regular_file(vocabularyPath_)) {
             LOG(WARNING) << "ORB vocabulary path is not a file; global retrieval uses geometric-verified appearance proposals";
             vocabularyPath_.clear();
         }
-        if (parameters_.output.display_matches || parameters_.output.display_overhead)
+
+        captureLidarDebug_=lidarMap_ && visualizationOutput_ && visualizationOutput_->wantsLidar();
+        if (visualizationOutput_)
             visualizationThread_ = std::thread(&ThreadedSlam::visualizationLoop, this);
         try { publishingThread_ = std::thread(&ThreadedSlam::publishingLoop, this); }
         catch (...) { visualizationQueue_.Shutdown(); if (visualizationThread_.joinable()) visualizationThread_.join(); throw; }
-        LOG(INFO) << "[VIO] Ready; cameras=" << parameters_.nCameraSystem.numCameras()
+        LOG(INFO) << "[SLAM] Ready; mode="<<slamModeName(parameters_.mode)<<" cameras=" << parameters_.nCameraSystem.numCameras()
             << " imu=" << imu.use << " window_capacity=" << options_.windowSize
             << " solver_iterations=" << options_.maxIterations << " solver_threads=" << options_.numThreads
             << " visual_jacobian="<<(options_.analyticVisualJacobians?"analytic":"numerical")
@@ -182,10 +239,12 @@ namespace cgmli {
             << " loop_closures=" << parameters_.estimator.do_loop_closures << " final_ba=" << parameters_.estimator.do_final_ba;
         LOG(INFO)<<"[BackendPolicy] max_imu_interval_s="<<options_.maxImuIntervalSeconds
             <<" incremental_imu="<<options_.incrementalImu<<" preserve_oldest_visual_information="<<options_.preserveOldestVisualInformation
+            <<" preserve_lidar_information="<<options_.preserveLidarInformation
             <<" dense_schur="<<parameters_.estimator.backend_dense_schur
             <<" cache_visual_pairs="<<options_.cacheVisualPairs
             <<" backend_visual_batch="<<parameters_.estimator.backend_visual_batch
             <<" lightweight_non_keyframes="<<health.lightweight_non_keyframes
+            <<" lvio_force_margin_old="<<(parameters_.mode==SlamMode::Lvio && health.lvio_force_margin_old)
             <<" lightweight_new_imu_nis_gate="<<health.lightweight_new_imu_nis_gate
             <<" max_consecutive_lightweight_frames="<<health.max_consecutive_lightweight_frames
             <<" keyframe_anchor_promotion="<<parameters_.frontend.require_keyframe_anchor_for_promotion
@@ -193,6 +252,7 @@ namespace cgmli {
             <<" seed_max_untracked_s="<<parameters_.frontend.seed_max_untracked_seconds
             <<" enforce_solver_budget="<<parameters_.estimator.enforce_realtime;
         if(imu.use) LOG(INFO)<<"[ImuCalibration] noise_convention=continuous_density gravity="<<imu.g
+            <<" estimate_gravity_direction="<<imu.estimate_gravity_direction<<" gravity_direction_sigma_rad="<<imu.sigma_gravity_direction_rad
             <<" gyro_density="<<imu.sigma_g_c<<" accel_density="<<imu.sigma_a_c
             <<" gyro_random_walk="<<imu.sigma_gw_c<<" accel_random_walk="<<imu.sigma_aw_c
             <<" max_gap_s="<<imu.max_sample_gap<<" T_BS_translation="<<imu.T_BS.r().transpose()
@@ -217,17 +277,18 @@ namespace cgmli {
             << " hamming_threshold=" << parameters_.frontend.orb_matching_threshold
             << " descriptor_mode=" << descriptorModeName(orbOptions.descriptorMode)
             << " virtual_focal_config=" << orbOptions.virtualFocalLength;
-        if (imu.use) LOG(INFO) << "[Init] Waiting for stationary IMU initialization; max_sample_gap_s=" << imu.max_sample_gap;
+        if (imu.use) LOG(INFO) << "[Init] Waiting for stationary IMU initialization; source=IMU-only; max_sample_gap_s=" << imu.max_sample_gap;
     }
     bool ThreadedSlam::addImages(const Time& stamp, const std::map<size_t, cv::Mat>& images, const std::map<size_t, cv::Mat>& depths) {
         return addImagesWithTimestamps(stamp,images,{},depths);
     }
     bool ThreadedSlam::addImagesWithTimestamps(const Time& stamp,const std::map<size_t,cv::Mat>& images,
         const std::map<size_t,Time>& originalTimes,const std::map<size_t,cv::Mat>& depths) {
-        if (shutdown_ || stopping_ || faulted_) return false;
+        if (shutdown_ || stopping_ || faulted_ || !usesVision(parameters_.mode)) return false;
         if (!originalTimes.empty() && originalTimes.size()!=images.size()) { setError("Image timestamp count differs from image count"); return false; }
         const Time corrected = parameters_.camera.correctedImageTime(stamp);
-        std::vector<CameraMeasurement> packet(parameters_.nCameraSystem.numCameras()); packet.front().timeStamp = corrected; bool used = false;
+        EpochInput epoch{corrected,std::vector<CameraMeasurement>(parameters_.nCameraSystem.numCameras())};
+        auto& packet=epoch.cameras; bool used = false;
         try {
             for (const auto& item : images) {
                 if (!parameters_.nCameraSystem.isCameraConfigured(item.first) || !parameters_.nCameraSystem.cameraType(item.first).isUsed || item.second.empty()) continue;
@@ -247,8 +308,8 @@ namespace cgmli {
         catch (const std::exception& e) { setError(e.what()); return false; }
         catch (...) { setError("Unknown input exception"); return false; }
         if (!used) return true;
-        if (blocking_) return cameraQueue_.PushBlockingIfFull(packet, 1);
-        const bool dropped=cameraQueue_.PushNonBlockingDroppingIfFull(packet, 2);
+        if (blocking_) return epochQueue_.PushBlockingIfFull(epoch, 1);
+        const bool dropped=epochQueue_.PushNonBlockingDroppingIfFull(epoch, 2);
         if (dropped) {
             const auto count=droppedCameraPackets_.fetch_add(1,std::memory_order_relaxed)+1;
             LOG_IF(WARNING, count==1 || count%30==0) << "[Input] Camera queue full; oldest image packet dropped; total_dropped="
@@ -269,6 +330,22 @@ namespace cgmli {
         return !dropped;
     }
     bool ThreadedSlam::addLidarMeasurement(const Time&, const Eigen::Vector3d&) { return false; }
+    bool ThreadedSlam::addLidarScan(int64_t scanEndNs,std::vector<lidar::Point> points) {
+        if(!lidarFrontend_ || shutdown_ || stopping_ || faulted_ || scanEndNs<0 || scanEndNs>4294967295999999999LL) return false;
+        const int64_t corrected=scanEndNs+std::llround(parameters_.lidar->td_lidar_s*1e9);
+        if(corrected<0 || uint64_t(corrected)/1000000000ULL>std::numeric_limits<uint32_t>::max()) return false;
+        std::lock_guard<std::mutex> lock(lidarInputMutex_);
+        if(!lidarFrontend_->submitScan(scanEndNs,std::move(points))) return true;
+        if(parameters_.mode==SlamMode::Lio) {
+            // Scan-clock epochs have a timestamp and no image measurements.
+            EpochInput epoch;
+            epoch.timestamp.fromNSec(uint64_t(corrected));
+            if(blocking_) return epochQueue_.PushBlockingIfFull(epoch,2);
+            if(epochQueue_.PushNonBlockingDroppingIfFull(epoch,4))
+                LOG_EVERY_N(WARNING,30)<<"[LiDAR] Dropped a scan epoch due to input backlog";
+        }
+        return true;
+    }
     bool ThreadedSlam::addDepthMeasurement(const Time&, const cv::Mat&, const std::optional<cv::Mat>&) { return false; }
     void ThreadedSlam::writeDebugStatisticsCsv(const std::string&) { setError("LiDAR debug statistics are unavailable while submapping is deferred"); }
     bool ThreadedSlam::collectImu(const Time& time) {
@@ -288,16 +365,26 @@ namespace cgmli {
             SpeedAndBias sb = SpeedAndBias::Zero();
             if (parameters_.imu.use) {
                 std::string error;
-                if (!factor::initializeImu(imuBuffer_, parameters_.imu, frame.timestamp(), state.T_WS, sb, error))
+                ::cgmli::ceres::ImuStationarityStatistics statistics;
+                const bool imuAccepted=factor::initializeImu(imuBuffer_, parameters_.imu, frame.timestamp(), state.T_WS, sb, error,&statistics);
+                const bool logAttempt=++startupImuAttempts_==1 || startupImuAttempts_%10==0;
+                if(logAttempt || imuAccepted)
+                    LOG(INFO)<<"[Init][IMU] t_ns="<<frame.timestamp().toNSec()<<" accepted="<<imuAccepted
+                        <<" samples="<<statistics.samples<<" duration_s="<<statistics.duration
+                        <<" accel_std_mps2="<<statistics.accelStd<<" gyro_std_radps="<<statistics.gyroStd
+                        <<" mean_omega_radps="<<statistics.meanAngularSpeed<<" gravity_norm_error_mps2="<<statistics.gravityError
+                        <<" required_duration_s="<<::cgmli::ceres::ImuStationarityOptions().minimumDuration
+                        <<" subwindows="<<statistics.subwindows
+                        <<" subwindow_accel_mean_difference_mps2="<<statistics.maxSubwindowAccelMeanDifference
+                        <<" subwindow_gyro_mean_difference_radps="<<statistics.maxSubwindowGyroMeanDifference
+                        <<" reason="<<(imuAccepted?"IMU statistics passed":error);
+                if (!imuAccepted)
                 {
                     setError(error);
                     return false;
                 }
-                else
-                {
-                    LOG(INFO) << "IMU initialize with bg: " << sb[3] << " " << sb[4] << " " << sb[5] << " ba: "
-                        << sb[6] << " " << sb[7] << " " << sb[8];
-                }
+                LOG(INFO) << "IMU initialize with bg: " << sb[3] << " " << sb[4] << " " << sb[5] << " ba: "
+                    << sb[6] << " " << sb[7] << " " << sb[8];
             }
             else {
                 const kinematics::Transformation T_WC(Eigen::Vector3d::Zero(), Eigen::Quaterniond(-std::sqrt(0.5), std::sqrt(0.5), 0, 0));
@@ -307,12 +394,16 @@ namespace cgmli {
         }
         else {
             state.T_WS = latestLocal_.T_WS; SpeedAndBias sb; sb << latestLocal_.v_W, latestLocal_.b_g, latestLocal_.b_a;
+            state.gravityDirection=latestLocal_.gravityDirection;
             if (parameters_.imu.use) {
                 std::string reason;
                 if (!factor::validImuInterval(imuBuffer_,latestLocal_.timestamp,frame.timestamp(),reason,parameters_.imu.max_sample_gap)) {
                     setFatalError(reason+"; stop and initialize a new VIO segment"); return false;
                 }
-                if (!frontend_.propagation(imuBuffer_, parameters_.imu, state.T_WS, sb, latestLocal_.timestamp, frame.timestamp(), nullptr, nullptr)) {
+                const bool propagated=frontend_ && !parameters_.imu.estimate_gravity_direction
+                    ?frontend_->propagation(imuBuffer_,parameters_.imu,state.T_WS,sb,latestLocal_.timestamp,frame.timestamp(),nullptr,nullptr)
+                    :factor::propagateImu(imuBuffer_,parameters_.imu,state.T_WS,sb,latestLocal_.timestamp,frame.timestamp(),nullptr,nullptr,state.gravityDirection);
+                if (!propagated) {
                     setError("IMU propagation failed"); return false;
                 }
             }
@@ -337,7 +428,14 @@ namespace cgmli {
         std::vector<std::exception_ptr> errors(frame->numFrames()); std::vector<std::thread> workers;
         const auto run = [&](size_t c) { try {
             const auto extrinsic = snapshot ? live.at(c) : *parameters_.nCameraSystem.T_SC(c);
-            frontend_.detectAndDescribe(c, frame, state.T_WS * extrinsic, nullptr);
+            auto cameraPose=state.T_WS*extrinsic;
+            if(parameters_.imu.estimate_gravity_direction) {
+                // ORB's gravity convention is world +Z. Its feature-only pose
+                // must use the same accepted gravity direction as the dynamics.
+                const auto rotation=backend::gravityAlignedRotation(state.gravityDirection);
+                cameraPose.set(rotation*cameraPose.r(),Eigen::Quaterniond(rotation)*cameraPose.q());
+            }
+            frontend_->detectAndDescribe(c, frame, cameraPose, nullptr);
         }
         catch (...) { errors[c] = std::current_exception(); } };
         try {
@@ -347,7 +445,8 @@ namespace cgmli {
         }
         catch (...) { for (auto& t : workers) if (t.joinable()) t.join(); throw; }
         for (auto& t : workers) t.join(); for (const auto& e : errors) if (e) std::rethrow_exception(e);
-        if (parameters_.output.display_matches) try { cacheFeatureDebug(frame); }
+        if (parameters_.output.display_matches && visualizationOutput_ && visualizationOutput_->wantsFeatureDebug())
+            try { cacheFeatureDebug(frame); }
         catch (const std::exception& e) { LOG(WARNING) << "[Debug] Feature snapshot skipped: " << e.what(); }
         const double extractionMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         if(VLOG_IS_ON(1) || extractionMs>200 || frame->id()%30==0)
@@ -388,9 +487,10 @@ namespace cgmli {
     }
     bool ThreadedSlam::stage(const MultiFramePtr& frame, const State& sensor) {
         const auto state = pipeline::bodyPrediction(sensor, parameters_.imu.T_BS); auto candidate = estimator_; std::string error;
+        const bool visualMode=usesVision(parameters_.mode);
         const bool first = candidate.numFrames() == 0;
         const auto previous = first ? std::optional<backend::StateEstimate>() : candidate.window().estimate(candidate.currentStateId());
-        if (!candidate.addStates(*frame, state, imuBuffer_, error)) { setError(error); return false; }
+        if (!(visualMode?candidate.addStates(*frame,state,imuBuffer_,error):candidate.addState(state,error))) { setError(error); return false; }
         backend::FactorId currentImu=0;
         const bool sampleImu=VLOG_IS_ON(1) || frame->id()%30==0;
         const auto imuNis=[&]() {
@@ -432,10 +532,29 @@ namespace cgmli {
                 submit(backend::makeParameterPrior(graph.blocks.at({backend::BlockKind::CameraTimeOffset, 0}),
                     S, backend::FactorKind::Calibration));
             }
+            if(lidarMap_)
+            {
+                const auto& cfg=parameters_.lidar->online_calibration;
+                if(cfg.do_extrinsics) {
+                    const auto& rig=graph.blocks.at({backend::BlockKind::LidarExtrinsic,0});
+                    Eigen::Matrix<double,6,6> S=Eigen::Matrix<double,6,6>::Identity();
+                    S.topLeftCorner<3,3>()/=cfg.sigma_translation_m;
+                    S.topRightCorner<3,3>()=-backend::skew(backend::blockPose(rig).r())/cfg.sigma_translation_m;
+                    S.bottomRightCorner<3,3>()/=cfg.sigma_rotation_rad;
+                    submit(backend::makeParameterPrior(rig,S,backend::FactorKind::Calibration));
+                }
+                if(cfg.estimate_td_lidar) {
+                    Eigen::Matrix<double,1,1> S;
+                    S(0,0)=1/cfg.sigma_td_lidar_s;
+                    submit(backend::makeParameterPrior(graph.blocks.at({backend::BlockKind::LidarTimeOffset,0}),
+                        S,backend::FactorKind::Calibration));
+                }
+            }
         }
+        const bool frontendWasInitialized=frontend_&&frontend_->isInitialized();
         bool keyframe = false;
-        const bool associated = frontend_.dataAssociationAndInitialization(candidate, parameters_, frame, false, &keyframe);
-        pendingAssociation_ = frontend_.lastAssociationReport();
+        const bool associated = visualMode && frontend_->dataAssociationAndInitialization(candidate, parameters_, frame, false, &keyframe);
+        pendingAssociation_ = visualMode?frontend_->lastAssociationReport():FrontendAssociationReport{};
         if(currentImu && sampleImu) {
             const auto seeded=candidate.window().estimate(state.id);
             LOG(INFO)<<"[ImuSeed] frame="<<frame->id()<<" factor="<<currentImu
@@ -444,10 +563,11 @@ namespace cgmli {
                 <<" rotation_shift_rad="<<backend::logSO3(seeded->T_WB.q()*state.T_WB.q().conjugate()).norm()
                 <<" velocity_shift_mps="<<(seeded->speedBias.head<3>()-state.speedBias.head<3>()).norm();
         }
-        if (parameters_.output.display_matches) try { prepareFeatureDebug(frame,pendingAssociation_); }
+        if (parameters_.output.display_matches && visualizationOutput_ && visualizationOutput_->wantsFeatureDebug())
+            try { prepareFeatureDebug(frame,pendingAssociation_); }
         catch (const std::exception& e) { LOG(WARNING) << "[Debug] Match snapshot skipped: " << e.what(); }
         if (!associated) {
-            LOG(WARNING)<<"[VIO] Visual ingestion failed; frame="<<frame->id()
+            LOG_IF(WARNING,visualMode)<<"[VIO] Visual ingestion failed; frame="<<frame->id()
                 <<" imu_only="<<parameters_.imu.use<<" reason="<<pendingAssociation_.message;
             if (!parameters_.imu.use) { setError(pendingAssociation_.message); return false; }
             if (!candidate.setHealth(state.id, backend::SensorHealth::Invalid, backend::SensorHealth::Invalid)
@@ -455,7 +575,43 @@ namespace cgmli {
                 setError("Failed to stage an IMU-only state"); return false;
             }
         }
-        if (!first && !parameters_.imu.use && !pendingAssociation_.trackingAccepted) { setError("Visual-only pose rejected; frame dropped without publishing prediction"); return false; }
+        if (!first && !parameters_.imu.use && !pendingAssociation_.trackingAccepted) {
+            frontend_->resetTrackingState(frontendWasInitialized);
+            setError("Visual-only pose rejected; frame dropped without publishing prediction"); return false;
+        }
+        if(lidarMap_ && !stageLidar(candidate,previous,sensor)) {
+            if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
+            return false;
+        }
+        if(pipeline::runtimeZuptActive(parameters_)) {
+            std::optional<pipeline::RuntimeVisualFrame> visual;
+            if(visualMode&&parameters_.imu.zupt.require_visual_confirmation) {
+                const auto raw=candidate.associationFrame(state.id);
+                if(raw)visual=pipeline::captureRuntimeVisualFrame(*raw);
+            }
+            const auto stationary=pipeline::detectRuntimeStationarity(imuBuffer_,parameters_.imu,state.timestamp,
+                visual?&*visual:nullptr,stationaryVisualHistory_);
+            backend::FactorId zupt=0;
+            if(stationary.stationary) {
+                const auto added=candidate.addFactor(backend::makeVelocityZupt(state.id,
+                    Eigen::Matrix3d::Identity()/parameters_.imu.zupt.velocity_sigma_mps));
+                if(!added.accepted()) {
+                    if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
+                    setError("Cannot stage runtime ZUPT: "+added.message);return false;
+                }
+                zupt=added.id;
+            }
+            if(stationary.stationary||state.id.value()%10==0||VLOG_IS_ON(1))
+                LOG(INFO)<<"[ZUPT] frame="<<state.id.value()<<" t_ns="<<state.timestamp.toNSec()
+                    <<" stationary="<<stationary.stationary<<" factor="<<zupt<<" reason="<<stationary.reason
+                    <<" imu_duration_s="<<stationary.imu.duration<<" accel_std_mps2="<<stationary.imu.accelStd
+                    <<" gyro_std_radps="<<stationary.imu.gyroStd<<" mean_omega_radps="<<stationary.imu.meanAngularSpeed
+                    <<" visual_baseline_s="<<stationary.visualBaseline<<" common_tracks="<<stationary.commonTracks
+                    <<" supporting_tracks="<<stationary.supportingTracks<<" supporting_cameras="<<stationary.supportingCameras
+                    <<" visual_median_px="<<stationary.visualMedianPixels
+                    <<" speed_before_mps="<<candidate.window().estimate(state.id)->speedBias.head<3>().norm();
+        }
+        frontendWasInitialized_=frontendWasInitialized;
         stagedCheckpoint_.emplace(std::move(estimator_));
         estimator_ = std::move(candidate); pendingFrame_ = frame; pendingImu_ = imuBuffer_; staged_ = true;
         optimizationAttempts_=0; pendingPrediction_=state;
@@ -470,6 +626,197 @@ namespace cgmli {
         pendingVisualLandmarks_=visual.size();
         imuByFrame_[state.id] = pendingImu_; gyroByFrame_[state.id] = parameters_.imu.use ? factor::gyroAt(pendingImu_, frame->timestamp()) : sensor.omega_S + sensor.b_g;
         return true;
+    }
+
+    bool ThreadedSlam::stageLidar(ViSlamBackend& candidate,const std::optional<backend::StateEstimate>& previous,
+        const State& next) {
+        using backend::SensorHealth;
+        stagedLidar_.clear();
+        const auto calibration=parameters_.lidar->online_calibration.enabled()?std::optional<lidar::Calibration>(lidarCalibration()):std::nullopt;
+        if(previous && scheduledLidarAnchor_!=previous->id) {
+            lidarIntervals_.push_back({previous->id,previous->timestamp,next.timestamp,imuBuffer_,std::nullopt});
+            scheduledLidarAnchor_=previous->id;
+        }
+        for(auto it=lidarIntervals_.begin();it!=lidarIntervals_.end();) {
+            const auto estimate=candidate.window().estimate(it->id);
+            if(!estimate) {
+                ++lidarExpired_;
+                LOG(INFO)<<"[LiDAR][Admission] anchor="<<it->id.value()<<" status=anchor_retired";
+                it=lidarIntervals_.erase(it);
+                continue;
+            }
+            if(!it->prepared) {
+                lidar::FrameStatus status;
+                const bool expire=lidarIntervals_.size()>4 || stopping_;
+                auto points=lidarFrontend_->take(it->begin,it->end,expire,status);
+                if(!points) break;
+                const auto rawCount=points->size();
+                const auto started=std::chrono::steady_clock::now();
+                if(status==lidar::FrameStatus::Deskewed) {
+                    const auto sensor=pipeline::sensorState(*estimate,parameters_.imu.T_BS,it->imu,Eigen::Vector3d::Zero());
+                    const lidar::Anchor anchor{it->id.value(),it->begin,sensor.T_WS,sensor.v_W,sensor.b_g,sensor.b_a,sensor.gravityDirection};
+                    const auto offset=std::llround(parameters_.lidar->td_lidar_s*1e9);
+                    it->prepared=lidarMap_->prepare({anchor,it->end,offset,std::move(*points)},it->imu,*estimate,
+                        calibration?&*calibration:nullptr,captureLidarDebug_);
+                    if(!it->prepared) status=lidar::FrameStatus::MissingImu;
+                }
+                LOG(INFO)<<"[LiDAR][Admission] frame="<<next.id.value()<<" anchor="<<it->id.value()
+                    <<" status="<<lidar::statusName(status)<<" raw="<<rawCount
+                    <<" matches="<<(it->prepared?it->prepared->matches.size():0)
+                    <<" rank="<<(it->prepared?it->prepared->rank:0)
+                    <<" bootstrap="<<(it->prepared && it->prepared->bootstrap)
+                    <<" prepare_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                if(!it->prepared) { ++lidarExpired_; it=lidarIntervals_.erase(it); continue; }
+            }
+            const auto& prepared=*it->prepared;
+            it->factorIds.clear();
+            it->factorIds.reserve(prepared.matches.size());
+            if(!prepared.matches.empty()) {
+                const auto health=prepared.rank==6?SensorHealth::Valid:SensorHealth::Degraded;
+                if(!candidate.setHealth(it->id,estimate->visual,health)) return false;
+                // LiDAR can retain a mapping anchor when vision is absent or invalid.
+                if(estimate->visual==SensorHealth::Invalid && lidarMap_->hasMappingSupport(prepared)
+                    && !candidate.setKeyframe(it->id,true)) return false;
+                auto loss=std::make_shared<::ceres::HuberLoss>(1.5);
+                for(const auto& match:prepared.matches) {
+                    backend::FactorRecord factor;
+                    factor.kind=backend::FactorKind::Lidar; factor.sensorEpoch=it->id;
+                    factor.keys={backend::BlockKey::pose(it->id),backend::BlockKey::speedBias(it->id)};
+                    if(match.calibrationMotion) {
+                        factor.keys.push_back({backend::BlockKind::LidarExtrinsic,0});
+                        factor.keys.push_back({backend::BlockKind::LidarTimeOffset,0});
+                    }
+                    if(match.estimateGravity) factor.keys.push_back(backend::BlockKey::gravityDirection());
+                    factor.cost=lidar::pointPlaneCost(match); factor.loss=loss;
+                    factor.nisThreshold=parameters_.lidar->nis_threshold;
+                    const auto added=candidate.addFactor(std::move(factor));
+                    if(!added.accepted()) { setError(added.message); return false; }
+                    it->factorIds.push_back(added.id);
+                }
+            }
+            stagedLidar_.push_back(it->id);
+            ++it;
+        }
+        return true;
+    }
+
+    void ThreadedSlam::commitLidar(const backend::StepReport& step) {
+        if(!lidarMap_) return;
+        const auto calibration=parameters_.lidar->online_calibration.enabled()?std::optional<lidar::Calibration>(lidarCalibration()):std::nullopt;
+        const auto* live=calibration?&*calibration:nullptr;
+        if(!step.accepted) return;
+        const auto removeRejected=[&](lidar::PendingMapCommit& p) {
+            for(size_t i=p.factorIds.size();i-->0;) {
+                const auto id=p.factorIds[i];
+                if(std::find(step.solve.lidarPreRejected.begin(),step.solve.lidarPreRejected.end(),id)==step.solve.lidarPreRejected.end()
+                    &&std::find(step.solve.lidarPostRejected.begin(),step.solve.lidarPostRejected.end(),id)==step.solve.lidarPostRejected.end()) continue;
+                p.factorIds.erase(p.factorIds.begin()+i);p.informationRows.erase(p.informationRows.begin()+i);
+            }
+            p.survivors=size_t(std::count_if(p.informationRows.begin(),p.informationRows.end(),[](const auto& row) {return row.squaredNorm()>0;}));
+            Eigen::Matrix<double,6,6> information=Eigen::Matrix<double,6,6>::Zero();
+            for(const auto& row:p.informationRows) information.noalias()+=row*row.transpose();
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eigen(information,Eigen::EigenvaluesOnly);
+            p.rank=eigen.info()==Eigen::Success?size_t((eigen.eigenvalues().array()>std::max(1.0,eigen.eigenvalues().maxCoeff()*1e-5)).count()):0;
+            if(!p.bootstrap&&p.rank!=6) p.qualityPassed=false;
+            if(!p.bootstrap && (p.survivors<16||p.survivors*4<p.admitted*3)) p.qualityPassed=false;
+        };
+        for(auto& pending:pendingLidarMap_) removeRejected(pending.second);
+        lidarMatchesThisStep_=0; lidarRankThisStep_=0;
+        if(captureLidarDebug_) lidarViewThisStep_=std::make_shared<ViVisualizer::LidarDebugData>();
+        for(auto it=lidarIntervals_.begin();it!=lidarIntervals_.end();) {
+            if(std::find(stagedLidar_.begin(),stagedLidar_.end(),it->id)==stagedLidar_.end()) { ++it; continue; }
+            auto& update=*it->prepared;
+            const auto active=estimator_.window().estimate(it->id);
+            const auto* final=active?&*active:step.retiredState && step.retiredState->id==it->id?&*step.retiredState:nullptr;
+            if(!update.matches.empty()) {
+                if(final) {
+                    const auto survivors=std::count_if(update.matches.begin(),update.matches.end(),[&](const auto& m) {
+                        const auto r=m.residual(final->T_WB,final->speedBias,live,&final->gravityDirection);
+                        return r*r<=parameters_.lidar->nis_threshold;
+                    });
+                    if(survivors>=16) {
+                        ++lidarFactorUpdates_;
+                        lidarMatchesThisStep_+=size_t(survivors);
+                        lidarRankThisStep_=std::max(lidarRankThisStep_,update.rank);
+                    }
+                }
+            }
+            if(lidarViewThisStep_ && update.debug) {
+                auto& view=*lidarViewThisStep_;
+                using Status=ViVisualizer::LidarDebugData::MatchStatus;
+                using SolveUse=ViVisualizer::LidarDebugData::SolveUse;
+                const auto rejected=[](const auto& ids, backend::FactorId id) {
+                    return std::find(ids.begin(),ids.end(),id)!=ids.end();
+                };
+                view.anchor=it->id.value();
+                view.anchorTime=it->begin;
+                std::optional<lidar::Anchor> optimized;
+                if(final) {
+                    const auto sensor=pipeline::sensorState(*final,parameters_.imu.T_BS,it->imu,Eigen::Vector3d::Zero());
+                    optimized.emplace(lidar::Anchor{it->id.value(),it->begin,sensor.T_WS,sensor.v_W,sensor.b_g,sensor.b_a,sensor.gravityDirection});
+                }
+                view.scan=lidarMap_->displayScan(update,it->imu,optimized?&*optimized:nullptr,live);
+                view.origin=update.debug->origin;
+                view.rank=update.rank;
+                view.nisThreshold=parameters_.lidar->nis_threshold;
+                view.matches.clear();
+                view.matches.reserve(update.debug->associations.size());
+                for(const auto& source:update.debug->associations) {
+                    ViVisualizer::LidarDebugData::Match match;
+                    match.source=source.point;
+                    match.center=source.center;
+                    match.normal=source.normal;
+                    match.voxel=source.voxel;
+                    match.support=source.support;
+                    match.admissionNis=source.admissionNis;
+                    if(!source.matchIndex) match.status=Status::AdmissionRejected;
+                    if(source.matchIndex && *source.matchIndex<it->factorIds.size()) {
+                        const auto id=it->factorIds[*source.matchIndex];
+                        if(rejected(step.solve.lidarPreRejected,id)) match.solveUse=SolveUse::RejectedBeforeSolve;
+                        else if(rejected(step.solve.lidarPostRejected,id)) match.solveUse=SolveUse::RejectedDuringSolve;
+                        else match.solveUse=SolveUse::Retained;
+                    }
+                    if(final && source.matchIndex && *source.matchIndex<update.matches.size()) {
+                        const auto& factor=update.matches[*source.matchIndex];
+                        match.optimizedSource=factor.worldPoint(final->T_WB,final->speedBias,live,&final->gravityDirection);
+                        const double r=factor.invSigma*factor.normal.dot(*match.optimizedSource-factor.center);
+                        match.finalNis=r*r;
+                        match.status=*match.finalNis<=view.nisThreshold?Status::FinalPassed:Status::FinalRejected;
+                    }
+                    view.matches.push_back(std::move(match));
+                }
+                update.debug.reset();
+            }
+            if(final && (update.bootstrap || lidarMap_->hasMappingSupport(update))) {
+                auto pending=lidarMap_->pending(std::move(update),*final,live);
+                pending.factorIds=std::move(it->factorIds);removeRejected(pending);
+                pendingLidarMap_.emplace(it->id,std::move(pending));
+            }
+            it=lidarIntervals_.erase(it);
+        }
+        if(!step.retiredState) return;
+        const auto& retired=*step.retiredState;
+        const auto found=pendingLidarMap_.find(retired.id);
+        if(found==pendingLidarMap_.end()) return;
+        const auto& update=found->second;
+        const bool oldest=step.marginalization->policy==backend::MarginalizationPolicy::MARGIN_OLD;
+        const bool supported=retired.keyframe && retired.lidar==backend::SensorHealth::Valid && update.qualityPassed;
+        if(oldest && (supported || (update.bootstrap && !lidarMap_->ready()))) {
+            const auto changed=lidarMap_->commit(update,retired,live);
+            if(update.bootstrap) {
+                const auto& startup=lidarMap_->bootstrapStatistics();
+                LOG(INFO)<<"[LiDAR][Bootstrap] anchor="<<retired.id.value()<<" duration_s="<<startup.duration
+                    <<" required_s="<<parameters_.lidar->bootstrap_static_duration_s<<" frames="<<startup.frames
+                    <<" full_points="<<startup.points<<" ready="<<lidarMap_->ready()<<" resets="<<startup.resets<<" reason="<<startup.reason;
+            }
+            lidarMapView_.reset();
+            if(changed) ++lidarMapCommits_;
+            LOG(INFO)<<"[LiDAR][MapCommit] anchor="<<retired.id.value()<<" bootstrap="<<update.bootstrap<<" rank="<<update.rank
+                <<" inserted_points="<<changed<<" map_voxels="<<lidarMap_->size()
+                <<" planes="<<lidarMap_->statistics().planes<<" split="<<lidarMap_->statistics().split
+                <<" dropped="<<lidarMap_->statistics().dropped<<" backend="<<(lidarMap_->usesCuda()?"cuda_hash":"cpu_reference");
+        }
+        pendingLidarMap_.erase(found);
     }
 
 
@@ -499,23 +846,23 @@ namespace cgmli {
 
             if (!preparedFrame_) 
             {
-                std::vector<CameraMeasurement> packet;
-                if (!cameraQueue_.getCopyOfFront(&packet))
+                EpochInput epoch;
+                if (!epochQueue_.getCopyOfFront(&epoch))
                 {
                     // EOF/drain must still collect the last completed estimate.
                     waitForOptimization();
                     return false;
                 }
-                const auto time = packet.front().timeStamp;
+                const auto time = epoch.timestamp;
                 if (latestLocal_.id.isInitialised() && time <= latestLocal_.timestamp) {
-                    cameraQueue_.PopFrontIf(&packet, [&](const auto& p) {return p.front().timeStamp == time; });
-                    setError("Dropped non-increasing image timestamp");
+                    epochQueue_.PopFrontIf(&epoch, [&](const auto& p) {return p.timestamp == time; });
+                    setError("Dropped non-increasing epoch timestamp");
                     return true;
                 }
                 if (parameters_.imu.use && imuBuffer_.empty()) {
                     ImuMeasurement earliest;
                     if (imuQueue_.getCopyOfFront(&earliest) && earliest.timeStamp > before(time, overlap)) {
-                        cameraQueue_.PopFrontIf(&packet, [&](const auto& p) {return p.front().timeStamp == time; });
+                        epochQueue_.PopFrontIf(&epoch, [&](const auto& p) {return p.timestamp == time; });
                         ++startupImageDrops_;
                         LOG_IF(WARNING, startupImageDrops_==1 || startupImageDrops_%30==0) << "[Init] Dropping image without IMU prehistory; image_t_ns="
                             << time.toNSec() << " first_imu_t_ns=" << earliest.timeStamp.toNSec() << " total_dropped=" << startupImageDrops_;
@@ -532,10 +879,11 @@ namespace cgmli {
                     if (stopping_) waitForOptimization();
                     return false;
                 }
-                if (!cameraQueue_.PopFrontIf(&packet, [&](const auto& p) {return p.front().timeStamp == time; })) return true;
+                if (!epochQueue_.PopFrontIf(&epoch, [&](const auto& p) {return p.timestamp == time; })) return true;
 
                 if (nextId_ == std::numeric_limits<uint64_t>::max()) throw Exception("State IDs exhausted");
                 auto frame = std::make_shared<MultiFrame>(parameters_.nCameraSystem, time, nextId_++);
+                const auto& packet=epoch.cameras;
                 for (size_t c = 0; c < packet.size(); ++c) {
                     frame->setImage(c, packet[c].measurement.image);
                     frame->setDepthImage(c, packet[c].measurement.depthImage);
@@ -548,13 +896,13 @@ namespace cgmli {
                     // Startup can discard old stationary-test samples. Once a
                     // state exists, keep the IMU interval needed from that state.
                     if (!latestLocal_.id.isInitialised())
-                        while (imuBuffer_.size() > 2 && imuBuffer_[1].timeStamp < before(time, 0.6)) imuBuffer_.pop_front();
+                        while (imuBuffer_.size() > 2 && imuBuffer_[1].timeStamp < before(time, factor::startupImuHistorySeconds(parameters_.imu))) imuBuffer_.pop_front();
                     return true;
                 }
                 // The backend may still be solving frame N-1. Extraction of N
                 // touches only its own images, per-camera extractors and cached
                 // accepted state/calibration, never mutable estimator contents.
-                extract(frame, prediction);
+                if(usesVision(parameters_.mode)) extract(frame,prediction);
                 preparedFrame_ = frame;
                 preparedPrediction_ = prediction;
                 preparedFromState_ = latestLocal_.id;
@@ -659,9 +1007,24 @@ namespace cgmli {
         latestLocal_ = localHistory_.at(id); previousLocal_ = State{};
         const auto it = localHistory_.lower_bound(id); if (it != localHistory_.begin()) previousLocal_ = std::prev(it)->second;
         extractionSnapshot_ = snapshot;
+        if(pipeline::runtimeZuptActive(parameters_)) {
+            if(parameters_.imu.zupt.require_visual_confirmation&&usesVision(parameters_.mode)) {
+                const auto raw=estimator_.associationFrame(id);
+                if(raw)stationaryVisualHistory_.push_back(pipeline::captureRuntimeVisualFrame(*raw));
+                const auto cutoff=before(latestLocal_.timestamp,parameters_.imu.zupt.duration_s+parameters_.imu.max_sample_gap+.5);
+                while(stationaryVisualHistory_.size()>1&&stationaryVisualHistory_[1].timestamp<cutoff)stationaryVisualHistory_.pop_front();
+            }
+            for(const auto& item:estimator_.window().graph().factors)
+                if(item.second.kind==backend::FactorKind::Zupt&&item.second.participates()
+                    &&std::find(item.second.epochs.begin(),item.second.epochs.end(),id)!=item.second.epochs.end())
+                    LOG(INFO)<<"[ZUPTUpdate] frame="<<id.value()<<" factor="<<item.first
+                        <<" speed_after_mps="<<latestLocal_.v_W.norm()<<" velocity_W="<<latestLocal_.v_W.transpose();
+        }
         std::set<StateId> retained; for (const auto& s : snapshot->states) retained.insert(s.id);
         for (auto it = imuByFrame_.begin(); it != imuByFrame_.end();) if (!retained.count(it->first)) it = imuByFrame_.erase(it); else ++it;
-        while (imuBuffer_.size() > 2 && imuBuffer_[1].timeStamp < before(latestLocal_.timestamp, overlap)) imuBuffer_.pop_front();
+        const double retainedImuSeconds=pipeline::runtimeZuptActive(parameters_)
+            ?std::max(overlap,parameters_.imu.zupt.duration_s+parameters_.imu.max_sample_gap):overlap;
+        while (imuBuffer_.size() > 2 && imuBuffer_[1].timeStamp < before(latestLocal_.timestamp, retainedImuSeconds)) imuBuffer_.pop_front();
         pendingFrame_.reset(); pendingImu_.clear(); staged_ = false;
         stagedCheckpoint_.reset(); optimizationAttempts_=0; return true;
     }
@@ -674,7 +1037,7 @@ namespace cgmli {
         imuByFrame_.erase(failed); gyroByFrame_.erase(failed);
         pendingFrame_.reset(); pendingImu_.clear(); pendingAssociation_=FrontendAssociationReport();
         staged_=false; optimizationAttempts_=0; pendingVisualLandmarks_=0;
-        frontend_.resetTrackingState();
+        if(frontend_) frontend_->resetTrackingState(frontendWasInitialized_);
         // IMU samples remain available to bridge from the last accepted state to
         // the next image. A rollback never publishes the rejected prediction.
         setError(std::string(optimizationRetryable_?"Backend retries exhausted; rolled back and dropped frame ":
@@ -695,7 +1058,7 @@ namespace cgmli {
     bool ThreadedSlam::validateSolution(const backend::BackendGraph& graph,std::string& reason) const {
         const StateId id(pendingFrame_->id());
         const auto& speed=graph.blocks.at(backend::BlockKey::speedBias(id)).value;
-        if (parameters_.imu.use && pendingPredictionSeconds_>0) {
+        if (!pendingAssociation_.okvisTracking && parameters_.imu.use && pendingPredictionSeconds_>0) {
             const auto pose=backend::blockPose(graph.blocks.at(backend::BlockKey::pose(id)));
             if (!frontend_pose::inertialPoseConsistent(pendingPrediction_.T_WB*parameters_.imu.T_BS,
                 pose*parameters_.imu.T_BS,pendingPredictionSeconds_,parameters_.estimator,&reason)) return false;
@@ -709,7 +1072,7 @@ namespace cgmli {
         }
         // Do not apply map-support requirements to legitimate IMU-only or
         // low-parallax bootstrap frames that had no finite visual map at ingestion.
-        if (pendingAssociation_.trackingAccepted && pendingVisualLandmarks_>=10) {
+        if (!pendingAssociation_.okvisTracking && pendingAssociation_.trackingAccepted && pendingVisualLandmarks_>=10) {
             std::set<LandmarkId> surviving;
             for (const auto& item:graph.factors) {
                 const auto& factor=item.second;
@@ -720,22 +1083,12 @@ namespace cgmli {
         }
         return true;
     }
-    ThreadedSlam::CameraCalibrationDecision ThreadedSlam::cameraCalibrationDecision() {
-        CameraCalibrationDecision decision;
-        const auto& config = parameters_.camera.online_calibration;
-        if (!config.do_extrinsics && !config.estimate_td_camera) return decision;
-        if (optimizationAttempts_ > 1) { decision.reason = "retry_with_fixed_calibration"; return decision; }
-        const auto& window = estimator_.window();
-        const auto& order = window.order();
-        decision.reason = "insufficient_healthy_window";
-        if (order.size() < 5 || window.epochs().at(order.back()).visual != backend::SensorHealth::Valid) return decision;
-        constexpr size_t minimumCalibrationTracks=10;
-        if (pendingVisualLandmarks_ < minimumCalibrationTracks) {
-            decision.reason = "insufficient_temporal_tracks";
-            return decision;
-        }
-
-        // Use recent motion and live tracks to decide which calibration blocks to release.
+    ThreadedSlam::CalibrationMotion ThreadedSlam::calibrationMotion(bool checkLeverArm) const {
+        CalibrationMotion decision;
+        const auto& window=estimator_.window();
+        const auto& order=window.order();
+        if(order.size()<5) return decision;
+        // Shared camera/LiDAR motion gate using the current fixed-lag states.
         // Gyro axes are compared in the IMU frame and accelerations in the world frame.
         struct MotionSamples {
             Eigen::Vector3d sum = Eigen::Vector3d::Zero();
@@ -748,11 +1101,18 @@ namespace cgmli {
             }
         } gyro, velocity, acceleration;
         std::optional<backend::StateEstimate> first, previous;
+        Eigen::Matrix3d leverInformation=Eigen::Matrix3d::Zero();
         double maxTurn = 0;
         for (const auto id : order) {
             const auto state = window.estimate(id);
             if (!state) return decision;
             if (!first) first = state;
+            if(checkLeverArm) {
+                const Eigen::Quaterniond change=first->T_WB.q().conjugate()*state->T_WB.q();
+                const Eigen::Matrix3d baseline=change.toRotationMatrix()-Eigen::Matrix3d::Identity();
+                leverInformation.noalias()+=baseline.transpose()*baseline;
+                decision.attitudeSpan=std::max(decision.attitudeSpan,change.angularDistance(Eigen::Quaterniond::Identity()));
+            }
             const Eigen::Vector3d v = state->speedBias.head<3>();
             velocity.add(v);
             decision.translationSpan = std::max(decision.translationSpan, (state->T_WB.r() - first->T_WB.r()).norm());
@@ -780,11 +1140,43 @@ namespace cgmli {
         decision.velocityVariation = std::sqrt(std::max(0.0, velocity.covariance().trace()));
         decision.accelerationVariation = std::sqrt(std::max(0.0, accelCov.trace()));
         decision.speed = previous->speedBias.head<3>().norm();
-        const bool rotationExcited = decision.angularVariation >= 0.03 && decision.angularSecondAxis >= 0.02;
-        const bool clockMotion = rotationExcited || (decision.speed >= 0.2 && decision.velocityVariation >= 0.05
+        decision.rotation = decision.angularVariation >= 0.03 && decision.angularSecondAxis >= 0.02;
+        decision.timeOffset = decision.rotation || (decision.speed >= 0.2 && decision.velocityVariation >= 0.05
             && decision.accelerationVariation >= 0.15);
-        const bool translationExcited = decision.translationSpan >= 0.05 && decision.velocityVariation >= 0.05
+        decision.translation = decision.translationSpan >= 0.05 && decision.velocityVariation >= 0.05
             && decision.accelerationVariation >= 0.15 && (maxTurn >= 0.10 || accelEig.eigenvalues()[1] >= 0.01);
+        if(checkLeverArm) {
+            // A single rotation axis leaves the lever-arm component parallel to
+            // that axis unobservable. Use a normalized three-dimensional motion
+            // test before allowing translation to move against the fixed map.
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> lever(leverInformation/double(order.size()),Eigen::EigenvaluesOnly);
+            if(lever.info()==Eigen::Success) decision.leverArmExcitation=std::sqrt(std::max(0.0,lever.eigenvalues()[0]));
+        }
+        decision.ready=true;
+        return decision;
+    }
+
+    ThreadedSlam::CameraCalibrationDecision ThreadedSlam::cameraCalibrationDecision() {
+        CameraCalibrationDecision decision;
+        const auto& config = parameters_.camera.online_calibration;
+        if (!config.do_extrinsics && !config.estimate_td_camera) return decision;
+        if (optimizationAttempts_ > 1) { decision.reason = "retry_with_fixed_calibration"; return decision; }
+        const auto& window = estimator_.window();
+        const auto& order = window.order();
+        decision.reason = "insufficient_healthy_window";
+        if (order.size() < 5 || window.epochs().at(order.back()).visual != backend::SensorHealth::Valid) return decision;
+        constexpr size_t minimumCalibrationTracks=10;
+        if (pendingVisualLandmarks_ < minimumCalibrationTracks) {
+            decision.reason = "insufficient_temporal_tracks";
+            return decision;
+        }
+
+        const auto motion=calibrationMotion();
+        if(!motion.ready) return decision;
+        decision.angularVariation=motion.angularVariation; decision.angularSecondAxis=motion.angularSecondAxis;
+        decision.accelerationVariation=motion.accelerationVariation; decision.velocityVariation=motion.velocityVariation;
+        decision.translationSpan=motion.translationSpan; decision.speed=motion.speed;
+        const bool rotationExcited=motion.rotation,clockMotion=motion.timeOffset,translationExcited=motion.translation;
         const bool wantTranslation = config.do_extrinsics && config.estimate_camera_rig_translation;
         const bool warmedUp = (!config.do_extrinsics || rotationCalibrationUpdates_ >= 3)
             && (!config.estimate_td_camera || timeCalibrationUpdates_ >= 3);
@@ -876,6 +1268,71 @@ namespace cgmli {
             << " solve_status=" << step.message;
     }
 
+    lidar::Calibration ThreadedSlam::lidarCalibration() const {
+        const auto& blocks=estimator_.window().graph().blocks;
+        return {backend::blockPose(blocks.at({backend::BlockKind::LidarExtrinsic,0})),
+            blocks.at({backend::BlockKind::LidarTimeOffset,0}).value[0]};
+    }
+
+    ThreadedSlam::LidarCalibrationDecision ThreadedSlam::lidarCalibrationDecision() const {
+        LidarCalibrationDecision decision;
+        if(!lidarMap_ || !parameters_.lidar->online_calibration.enabled()) return decision;
+        if(optimizationAttempts_>1 && !pendingCalibrationRetry_) { decision.reason="retry_frozen"; return decision; }
+        const auto& cfg=parameters_.lidar->online_calibration;
+        const auto& window=estimator_.window();
+        const auto& order=window.order();
+        const auto recent=order.end()-std::min<size_t>(4,order.size());
+        decision.reason="insufficient_plane_support";
+        for(const auto& interval:lidarIntervals_) {
+            if(!interval.prepared || interval.prepared->rank!=6 || interval.prepared->matches.size()<30
+                || std::find(recent,order.end(),interval.id)==order.end()) continue;
+            const auto estimate=window.estimate(interval.id);
+            if(!estimate || estimate->lidar!=backend::SensorHealth::Valid) continue;
+            for(const auto& m:interval.prepared->matches) {
+                if(!m.calibrationMotion) continue;
+                ++decision.matches;
+                Eigen::Vector3d rate=estimate->T_WB.q()*m.calibrationMotion->timeDerivativeBody+estimate->speedBias.head<3>();
+                rate-=m.gravity*m.dt*estimate->gravityDirection;
+                if(std::abs(m.normal.dot(rate))>=0.05) ++decision.timedMatches;
+            }
+        }
+        if(decision.matches<30) return decision;
+        const auto motion=calibrationMotion(cfg.do_extrinsics && cfg.estimate_translation);
+        decision.reason="weak_motion_excitation";
+        if(!motion.ready) return decision;
+        decision.attitudeSpan=motion.attitudeSpan; decision.leverArmExcitation=motion.leverArmExcitation;
+        decision.rotation=cfg.do_extrinsics && motion.rotation;
+        decision.timeOffset=cfg.estimate_td_lidar && motion.timeOffset && decision.timedMatches>=20;
+        if(!decision.rotation && !decision.timeOffset) {
+            if(cfg.estimate_td_lidar && motion.timeOffset) decision.reason="insufficient_timed_planes";
+            return decision;
+        }
+        const bool leverExcited=motion.attitudeSpan>=0.12 && motion.leverArmExcitation>=0.035;
+        decision.translation=decision.rotation && cfg.estimate_translation && motion.translation && leverExcited && lidarRotationUpdates_>=3
+            && (!cfg.estimate_td_lidar || (decision.timeOffset && lidarTimeUpdates_>=3));
+        decision.reason=decision.translation?"full_motion_and_planes":"rotation_clock_motion_and_planes";
+        return decision;
+    }
+
+    void ThreadedSlam::recordLidarCalibration(const LidarCalibrationDecision& decision,const backend::StepReport& step) {
+        if(!lidarMap_ || !parameters_.lidar->online_calibration.enabled()) return;
+        const auto& blocks=estimator_.window().graph().blocks;
+        const bool extrinsicFree=step.accepted && !blocks.at({backend::BlockKind::LidarExtrinsic,0}).constant;
+        const bool timeFree=step.accepted && !blocks.at({backend::BlockKind::LidarTimeOffset,0}).constant;
+        lidarRotationUpdates_+=extrinsicFree && decision.rotation;
+        lidarTranslationUpdates_+=extrinsicFree && decision.translation;
+        lidarTimeUpdates_+=timeFree && decision.timeOffset;
+        if(lidarCalibrationPhase_==decision.reason && pendingFrame_->id()%30!=0 && step.accepted) return;
+        lidarCalibrationPhase_=decision.reason;
+        const auto estimate=lidarCalibration();
+        LOG(INFO)<<"[LiDAR][Calibration] frame="<<pendingFrame_->id()<<" reason="<<decision.reason
+            <<" accepted="<<step.accepted<<" rotation="<<extrinsicFree<<" translation="<<(extrinsicFree && decision.translation)
+            <<" td_variable="<<timeFree<<" matches="<<decision.matches<<" timed_matches="<<decision.timedMatches
+            <<" attitude_span_rad="<<decision.attitudeSpan<<" lever_excitation="<<decision.leverArmExcitation
+            <<" td_lidar_s="<<estimate.offsetSeconds<<" p_BL_m="<<estimate.T_BL.r().transpose()
+            <<" q_BL_xyzw="<<estimate.T_BL.q().coeffs().transpose();
+    }
+
     void ThreadedSlam::optimizeAndPublish() {
         try {
             const auto started=std::chrono::steady_clock::now();
@@ -884,12 +1341,13 @@ namespace cgmli {
                 && pendingAssociation_.trackingAccepted && pendingAssociation_.metricPose
                 && pendingAssociation_.inliers >= 20 && pendingVisualLandmarks_ >= 20;
             auto fullBudget=pendingBudget_;
-            fullBudget.skipPreNis=parameters_.estimator.skip_pre_nis_when_tracking_healthy && healthy;
+            fullBudget.skipPreNis=!lidarMap_ && parameters_.estimator.skip_pre_nis_when_tracking_healthy && healthy;
             fullBudget.allowOnlineSchur=optimizationAttempts_==1;
             const backend::SolutionValidator quality = [this](const backend::BackendGraph& graph,std::string& reason) {
                 return validateSolution(graph,reason);
             };
             CameraCalibrationDecision decision;
+            LidarCalibrationDecision lidarDecision;
             backend::StepReport step;
             bool lightweight=false,lightweightFallback=false;
             double lightweightMs=0;
@@ -897,7 +1355,7 @@ namespace cgmli {
             const bool canRefineLocally=optimizationAttempts_==1 && latestTracking_.id.isInitialised()
                 && latestTracking_.trackingQuality!=TrackingQuality::Lost
                 && pendingAssociation_.trackingAccepted && pendingAssociation_.metricPose;
-            if(parameters_.estimator.lightweight_non_keyframes && parameters_.imu.use && canRefineLocally
+            if(!lidarMap_ && parameters_.estimator.lightweight_non_keyframes && parameters_.imu.use && canRefineLocally
                 && consecutiveLightweightFrames_<parameters_.estimator.max_consecutive_lightweight_frames
                 && window.canOptimizeLatestTwo()) {
                 const auto lightStarted=std::chrono::steady_clock::now();
@@ -924,23 +1382,34 @@ namespace cgmli {
             } else {
                 const auto calibrationStarted=std::chrono::steady_clock::now();
                 decision=pendingCalibrationRetry_?*pendingCalibrationRetry_:cameraCalibrationDecision();
+                lidarDecision=lidarCalibrationDecision();
                 decision.gateMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-calibrationStarted).count();
-                const backend::CalibrationUpdatePolicy calibration=[decision](backend::BlockKey key,const backend::BackendGraph&) {
+                const backend::CalibrationUpdatePolicy calibration=[decision,lidarDecision](backend::BlockKey key,const backend::BackendGraph&) {
                     return (decision.rotation && key.kind==backend::BlockKind::CameraExtrinsic)
-                        || (decision.timeOffset && key.kind==backend::BlockKind::CameraTimeOffset);
+                        || (decision.timeOffset && key.kind==backend::BlockKind::CameraTimeOffset)
+                        || (lidarDecision.rotation && key.kind==backend::BlockKind::LidarExtrinsic)
+                        || (lidarDecision.timeOffset && key.kind==backend::BlockKind::LidarTimeOffset);
                 };
                 fullBudget.cameraRotationOnly=decision.rotation && !decision.translation;
+                fullBudget.lidarRotationOnly=lidarDecision.rotation && !lidarDecision.translation;
                 if(parameters_.camera.online_calibration.do_extrinsics)
                     fullBudget.calibrationBlockViolation=[this](const backend::ParameterBlock& block) {
                         return cameraCalibrationViolation(block);
                     };
-                step=estimator_.optimize(std::nullopt,calibration,quality,{},fullBudget);
+                const bool pendingPenultimate=window.size()>=3 && std::any_of(lidarIntervals_.begin(),lidarIntervals_.end(),[&](const auto& item) {
+                    return !item.prepared && item.id==window.order()[window.size()-2];
+                });
+                const bool forceOldest=parameters_.mode==SlamMode::Lvio && parameters_.estimator.lvio_force_margin_old;
+                const auto policy=lidarMap_ && (parameters_.mode==SlamMode::Lio || forceOldest || !lidarMap_->ready() || pendingPenultimate)
+                    ? std::optional<backend::MarginalizationPolicy>(backend::MarginalizationPolicy::MARGIN_OLD) : std::nullopt;
+                step=estimator_.optimize(policy,calibration,quality,{},fullBudget);
                 if(step.accepted) consecutiveLightweightFrames_=0;
             }
             pendingCalibrationRetry_.reset();
             if (!step.solve.rejectedCalibration.empty())
                 pendingCalibrationRetry_ = calibrationRetryDecision(decision, step.solve.rejectedCalibration);
             if(!lightweight || pendingFrame_->id()%30==0) recordCameraCalibration(decision,step);
+            recordLidarCalibration(lidarDecision,step);
             optimizationRetryable_=step.solve.retryable;
             if(step.solve.residualStatisticsValid && (VLOG_IS_ON(1) || !step.accepted || pendingFrame_->id()%30==0)) {
                 const char* kinds[]{"visual","imu","lidar","prior","other"};
@@ -1018,6 +1487,7 @@ namespace cgmli {
                 LOG(INFO) << "[Window] frame=" << pendingFrame_->id() << " policy="
                     << (marginal.policy==backend::MarginalizationPolicy::MARGIN_OLD?"MARGIN_OLD":"MARGIN_SECOND_NEW")
                     << " removed=" << marginal.removed.value() << " consumed_factors=" << marginal.consumedFactors
+                    << " discarded_lidar_factors=" << marginal.discardedLidarFactors
                     << " eliminated_dim=" << marginal.eliminatedDimension << " retained_dim=" << marginal.retainedDimension
                     << " prior_rank=" << marginal.priorRank << " reanchored=" << marginal.reanchoredLandmarks.size()
                     << " imu_mode="<<marginal.imuMode<<" replaced_imu="<<marginal.replacedImuFactors
@@ -1089,7 +1559,7 @@ namespace cgmli {
                         <<" at_most_two_epochs="<<shortSeeds<<" mean_observed_epochs="<<double(seedEpochSum)/retiredSeedCount;
             }
             const auto publicationStarted=std::chrono::steady_clock::now();
-            accepted_ = true; publishStep(step);
+            accepted_ = true; commitLidar(step); publishStep(step);
             const double publicationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-publicationStarted).count();
             if(VLOG_IS_ON(1) || elapsed>200 || publicationMs>200 || step.snapshot->revision==1 || step.snapshot->revision%30==0)
                 LOG(INFO)<<"[Timing][Backend] frame="<<pendingFrame_->id()<<" gate_ms="<<step.solve.gatingMs
@@ -1159,23 +1629,61 @@ namespace cgmli {
             };
         if (global_ && global_->lastLoopClosed()) for (const auto& value : global_->estimates()) output(value);
         else { if (step.retiredState) output(*step.retiredState); for (const auto& value : snapshot.states) output(value); }
+        if(snapshot.estimatesGravityDirection) {
+            // Gravity remains a joint physical state. Output uses the fixed estimator world.
+            for(auto& item:*updates) item.second.gravityDirection=snapshot.gravityDirection;
+            LOG(INFO)<<std::setprecision(17)<<"[GravityDirection] frame="<<current.value()
+                <<" direction_M="<<snapshot.gravityDirection.transpose()<<" magnitude="<<parameters_.imu.g
+                <<" tilt_deg="<<std::acos(std::clamp(snapshot.gravityDirection.z(),-1.0,1.0))*180.0/3.141592653589793;
+            if(current.value()%30==0) {
+                const auto& prior=estimator_.window().graph().prior;
+                double columns=0,poseCross=0,velocityCross=0,gyroCross=0,accelCross=0;
+                int gravityColumn=-1,offset=0;
+                if(prior) {
+                    for(size_t i=0;i<prior->keys().size();++i) {
+                        if(prior->keys()[i]==backend::BlockKey::gravityDirection()) gravityColumn=offset;
+                        offset+=prior->tangentSizes()[i];
+                    }
+                    if(gravityColumn>=0) {
+                        const auto& A=prior->squareRootInformation();columns=A.middleCols(gravityColumn,2).norm();offset=0;
+                        for(size_t i=0;i<prior->keys().size();++i) {
+                            const int width=prior->tangentSizes()[i];
+                            const Eigen::MatrixXd cross=A.middleCols(gravityColumn,2).transpose()*A.middleCols(offset,width);
+                            if(prior->keys()[i].kind==backend::BlockKind::Pose) poseCross=std::max(poseCross,cross.norm());
+                            if(prior->keys()[i].kind==backend::BlockKind::SpeedBias) {
+                                velocityCross=std::max(velocityCross,cross.leftCols(3).norm());
+                                gyroCross=std::max(gyroCross,cross.middleCols(3,3).norm());accelCross=std::max(accelCross,cross.rightCols(3).norm());
+                            }
+                            offset+=width;
+                        }
+                    }
+                }
+                LOG(INFO)<<"[GravityPrior] frame="<<current.value()<<" retained="<<(gravityColumn>=0)
+                    <<" direction_columns_norm="<<columns<<" cross_pose="<<poseCross<<" cross_velocity="<<velocityCross
+                    <<" cross_gyro_bias="<<gyroCross<<" cross_accel_bias="<<accelCross;
+            }
+        }
         Publication publication; publication.states = updates; publication.state = updates->at(current); publication.points = activeMap;
         if (global_) for (auto& point : *publication.points) {
             const auto landmark = std::find_if(snapshot.landmarks.begin(), snapshot.landmarks.end(), [&](const auto& p) {return p.metadata.id.value() == point.id; });
             if (landmark != snapshot.landmarks.end()) point.point.head<3>() = global_->correctPoint(StateId(landmark->metadata.anchor.frameId), point.point.head<3>());
         }
         auto& tracking = publication.tracking; tracking.id = current; tracking.isKeyframe = publication.state.isKeyframe;
-        tracking.isLidarKeyframe = false; tracking.recognisedPlace = global_ && global_->lastLoopClosed(); tracking.isFullGraphOptimising = false;
+        tracking.isLidarKeyframe = lidarRankThisStep_==6; tracking.recognisedPlace = global_ && global_->lastLoopClosed(); tracking.isFullGraphOptimising = false;
         const double coverage = pipeline::trackingCoverage(*pendingFrame_, snapshot);
         tracking.trackingQuality = !pendingAssociation_.trackingAccepted || coverage < 0.01 ? TrackingQuality::Lost :
             (coverage < 0.3 ? TrackingQuality::Marginal : TrackingQuality::Good);
+        if(lidarMatchesThisStep_ && tracking.trackingQuality!=TrackingQuality::Good)
+            tracking.trackingQuality=lidarRankThisStep_==6?TrackingQuality::Good:TrackingQuality::Marginal;
         for (auto it = snapshot.states.rbegin(); it != snapshot.states.rend(); ++it) if (it->keyframe) { tracking.currentKeyframeId = it->id; break; }
         if (snapshot.revision==1 || tracking.trackingQuality!=latestTracking_.trackingQuality) {
             if (tracking.trackingQuality==TrackingQuality::Lost && snapshot.revision>1)
                 LOG(WARNING) << "[Tracking] frame=" << current.value() << " quality=lost; visual_consensus="
-                    << pendingAssociation_.trackingAccepted << " coverage=" << coverage << " inliers=" << pendingAssociation_.inliers;
+                    << pendingAssociation_.trackingAccepted << " coverage=" << coverage << " inliers=" << pendingAssociation_.inliers
+                    << " lidar_rank=" << lidarRankThisStep_ << " lidar_inliers=" << lidarMatchesThisStep_;
             else LOG(INFO) << "[Tracking] frame=" << current.value() << " quality=" << trackingName(tracking.trackingQuality)
-                << " coverage=" << coverage << " inliers=" << pendingAssociation_.inliers;
+                << " coverage=" << coverage << " inliers=" << pendingAssociation_.inliers
+                << " lidar_rank=" << lidarRankThisStep_ << " lidar_inliers=" << lidarMatchesThisStep_;
         }
         if (snapshot.revision==1 || snapshot.revision%30==0)
             LOG(INFO) << std::setprecision(12) << "[VIO] frame=" << current.value() << " t_ns=" << publication.state.timestamp.toNSec()
@@ -1195,35 +1703,52 @@ namespace cgmli {
     }
     void ThreadedSlam::prepareVisualization(const Publication& publication, const backend::BackendSnapshot& snapshot,
         const backend::SolveReport& solve) {
-        if(!parameters_.output.display_matches && !parameters_.output.display_overhead) return;
+        if (!visualizationOutput_) return;
         auto data = std::make_shared<ViVisualizer::VisualizationData>();
         data->acceptedFrame=publication.state.id.value(); data->T_WS=publication.state.T_WS;
-        if (parameters_.output.display_overhead) {
+        data->timestamp = publication.state.timestamp;
+        data->velocityWorld = publication.state.v_W;
+        data->gyroBias = publication.state.b_g;
+        data->accelBias = publication.state.b_a;
+        data->angularVelocitySensor = publication.state.omega_S;
+        data->activeMap = publication.points;
+        if(lidarViewThisStep_) {
+            if(!lidarMapView_)
+                lidarMapView_=std::make_shared<const std::vector<Eigen::Vector3f>>(
+                    visualizationOutput_->wantsLidarPointClouds()?lidarMap_->mapPoints(150000):lidarMap_->voxelCenters(30000));
+            lidarViewThisStep_->map=lidarMapView_;
+            lidarViewThisStep_->mapVoxelCount=lidarMap_->size();
+            if(!lidarViewThisStep_->anchorTime && !snapshot.states.empty())
+                lidarViewThisStep_->origin=snapshot.states.back().T_WB.r();
+            data->lidarDebug=std::move(lidarViewThisStep_);
+        }
+        data->isKeyframe = publication.state.isKeyframe; data->recognisedPlace = publication.tracking.recognisedPlace;
+        data->trackingQuality = publication.tracking.trackingQuality == TrackingQuality::Good ? ViVisualizer::VisualizationData::TrackingQuality::Good :
+            (publication.tracking.trackingQuality == TrackingQuality::Marginal ? ViVisualizer::VisualizationData::TrackingQuality::Marginal : ViVisualizer::VisualizationData::TrackingQuality::Lost);
+        if (parameters_.output.display_overhead || (visualizationOutput_ && visualizationOutput_->wantsTrajectory())) {
             const size_t stride=std::max<size_t>(1,(localHistory_.size()+7999)/8000); size_t i=0;
             for(const auto& state:localHistory_) {
                 if(i++%stride && state.first!=publication.state.id) continue;
-                data->trajectory.push_back({state.first.value(),state.second.T_WS.r(),state.second.isKeyframe});
+                data->trajectory.push_back({state.first.value(),state.second.T_WS.r(),state.second.isKeyframe,state.second.timestamp.toNSec()});
             }
             for(const auto& state:snapshot.states)
                 data->window.push_back({state.id.value(),(state.T_WB*parameters_.imu.T_BS).r(),state.keyframe});
         }
         if (!parameters_.output.display_matches) { visualizationQueue_.PushNonBlockingDroppingIfFull(data,2); return; }
         data->activeLandmarksByCamera=solve.activeLandmarksByCamera;
-        data->currentFrames = backend::FrameStore::copyMeasurements(*pendingFrame_, true);
+        auto frame = backend::FrameStore::copyMeasurements(*pendingFrame_, true);
         data->featureDebug=pendingFeatureDebug_;
-        estimator_.synchronizeFrame(publication.state.id,*data->currentFrames);
+        estimator_.synchronizeFrame(publication.state.id,*frame);
+        data->currentFrames = std::move(frame);
         std::map<uint64_t,const MapPoint*> points;
-        for(const auto& point:*publication.points) points.emplace(point.id,&point);
+        for(const auto& point:*data->activeMap) points.emplace(point.id,&point);
         for(const auto& landmark:snapshot.landmarks) {
             const auto& m=landmark.metadata;
             if (m.initialized && landmark.pointWorld && landmark.pointWorld->allFinite()) ++data->windowMature3d;
             data->trackLifecycles.emplace(m.id.value(),ViVisualizer::VisualizationData::TrackLifecycle{
                 m.initializationCount,m.resetCount,m.demotionCount,m.lastResetFrame});
         }
-        data->T_WS = publication.state.T_WS; data->T_SCi = pipeline::cameraExtrinsics(snapshot, parameters_.nCameraSystem, parameters_.imu.T_BS);
-        data->isKeyframe = publication.state.isKeyframe; data->recognisedPlace = publication.tracking.recognisedPlace;
-        data->trackingQuality = publication.tracking.trackingQuality == TrackingQuality::Good ? ViVisualizer::VisualizationData::TrackingQuality::Good :
-            (publication.tracking.trackingQuality == TrackingQuality::Marginal ? ViVisualizer::VisualizationData::TrackingQuality::Marginal : ViVisualizer::VisualizationData::TrackingQuality::Lost);
+        data->T_SCi = pipeline::cameraExtrinsics(snapshot, parameters_.nCameraSystem, parameters_.imu.T_BS);
         for (size_t c = 0; c < pendingFrame_->numFrames(); ++c) for (size_t k = 0; k < pendingFrame_->numKeypoints(c); ++k) {
             Observation observation{}; observation.classification = -1; observation.frameId = pendingFrame_->id(); observation.cameraIdx = c; observation.keypointIdx = k;
             pendingFrame_->getKeypoint(c, k, observation.keypointMeasurement); pendingFrame_->getKeypointSize(c, k, observation.keypointSize);
@@ -1239,39 +1764,22 @@ namespace cgmli {
             if (optimisedGraphCallback_) try { optimisedGraphCallback_(p.state, p.tracking, p.states, p.points); }
             catch (const std::exception& e) { setError(std::string("Output callback failed: ") + e.what()); }
             catch (...) { setError("Unknown output callback exception"); }
-            };
+        };
         Publication p; while (publicationQueue_.PopBlocking(&p)) publish(p);
         while (publicationQueue_.PopNonBlocking(&p)) publish(p);
     }
     void ThreadedSlam::visualizationLoop() {
-        ViVisualizer::VisualizationData::Ptr data;
-        std::map<std::string,cv::Mat> views;
-        std::shared_ptr<const ViVisualizer::FeatureDebugData> rendered;
-        while (visualizationQueue_.PopBlocking(&data)) try {
-            if (data->featureDebug && data->featureDebug!=rendered) {
-                const auto debugViews=ViVisualizer::drawFeatureDebug(*data->featureDebug);
-                for (const auto& view:debugViews) views[view.first]=view.second;
-                rendered=data->featureDebug;
-            }
-            if (data->currentFrames) {
-                views["06 Feature Tracks"]=visualizer_.drawTrackTrails(*data);
-                std::vector<cv::Mat> images(data->currentFrames->numFrames());
-                for (size_t c=0;c<images.size();++c) if (parameters_.nCameraSystem.cameraType(c).isUsed && !data->currentFrames->image(c).empty())
-                    images[c]=visualizer_.drawMatches(data,c);
-                views["04 Backend Reprojection"]=ViVisualizer::cameraMosaic(images,"Backend accepted frame="+std::to_string(data->currentFrames->id()));
-            }
-            if(!data->trajectory.empty()) views["05 Trajectory"]=ViVisualizer::drawTrajectory(*data);
-            // Publish all named views together. Reprojection updates must not erase
-            // the latest feature/match dashboards when the UI consumes a slower queue.
-            visualizationImages_.PushNonBlockingDroppingIfFull(views, 1);
+        const auto present = [this](ViVisualizer::Output* output, const ViVisualizer::VisualizationData& data) {
+            if (!output) return;
+            try { output->present(data); }
+            catch (const std::exception& e) { setError(std::string("Visualization output failed: ") + e.what()); }
+            catch (...) { setError("Unknown visualization output exception"); }
+        };
+        ViVisualizer::VisualizationData::ConstPtr data;
+        // The accepted snapshot may be queued just before shutdown.
+        while (visualizationQueue_.PopBlocking(&data) || visualizationQueue_.PopNonBlocking(&data)) {
+            present(visualizationOutput_.get(), *data);
         }
-        catch (const std::exception& e) { setError(e.what()); }
-        catch (...) { setError("Unknown visualization exception"); }
-    }
-    void ThreadedSlam::display(std::map<std::string, cv::Mat>& images) {
-        std::map<std::string,cv::Mat> cameraViews;
-        if (visualizationImages_.PopNonBlocking(&cameraViews)) for (const auto& view:cameraViews) if (!view.second.empty()) images[view.first]=view.second;
-        cv::Mat overhead; if (overheadImages_.PopNonBlocking(&overhead)) images["Top Debug View"] = overhead;
     }
     void ThreadedSlam::stopThreading() {
         const auto self = std::this_thread::get_id();
@@ -1286,18 +1794,33 @@ namespace cgmli {
         catch (const std::exception& e) { setError(e.what()); }
         catch (...) { setError("Unknown exception while stopping the pipeline"); }
         if (optimizationThread_.joinable()) optimizationThread_.join();
-        shutdown_ = true; cameraQueue_.Shutdown(); imuQueue_.Shutdown();
+        shutdown_ = true; epochQueue_.Shutdown(); imuQueue_.Shutdown();
         publicationQueue_.Shutdown(); visualizationQueue_.Shutdown();
         if (publishingThread_.joinable()) publishingThread_.join();
         if (visualizationThread_.joinable()) visualizationThread_.join();
-        visualizationImages_.Shutdown(); overheadImages_.Shutdown();
+        if(lidarFrontend_) {
+            const auto stats=lidarFrontend_->statistics();
+            LOG(INFO)<<"[LiDAR][Summary] scans="<<stats.scans<<" factor_updates="<<lidarFactorUpdates_
+                <<" map_commits="<<lidarMapCommits_<<" map_voxels="<<lidarMap_->size()
+                <<" expired_intervals="<<lidarExpired_<<" pending_intervals="<<lidarIntervals_.size()
+                <<" out_of_order_scans="<<stats.outOfOrderScans<<" late_points="<<stats.latePoints
+                <<" overflow_points="<<stats.overflowPoints;
+            if(parameters_.lidar->online_calibration.enabled()) {
+                const auto estimate=lidarCalibration();
+                LOG(INFO)<<"[LiDAR][CalibrationSummary] rotation_updates="<<lidarRotationUpdates_
+                    <<" translation_updates="<<lidarTranslationUpdates_<<" td_updates="<<lidarTimeUpdates_
+                    <<" td_lidar_s="<<estimate.offsetSeconds<<" p_BL_m="<<estimate.T_BL.r().transpose()
+                    <<" q_BL_xyzw="<<estimate.T_BL.q().coeffs().transpose();
+            }
+        }
         featureDebugFrames_.clear(); pendingFeatureDebug_.reset();
         LOG(INFO) << "[VIO] Stopped; trajectory_states=" << outputHistory_.size() << " terminal_fault=" << faulted_.load()
             << " queue_dropped_images=" << droppedCameraPackets_.load(std::memory_order_relaxed)
             << " queue_dropped_IMU=" << droppedImuSamples_.load(std::memory_order_relaxed) << " startup_dropped_images=" << startupImageDrops_;
     }
     void ThreadedSlam::writeFinalTrajectoryCsv() {
-        stopThreading(); if (!trajectoryFile_.empty() && !pipeline::writeTrajectory(trajectoryFile_, outputHistory_, rpg_)) throw Exception("Trajectory CSV write failed");
+        stopThreading(); if (!trajectoryFile_.empty() && !pipeline::writeTrajectory(trajectoryFile_,
+            outputHistory_,rpg_)) throw Exception("Trajectory CSV write failed");
         if (!trajectoryFile_.empty()) LOG(INFO) << "[Output] Trajectory saved; states=" << outputHistory_.size() << " path=" << trajectoryFile_;
     }
     bool ThreadedSlam::saveMap() {
@@ -1308,6 +1831,18 @@ namespace cgmli {
         if (saved) LOG(INFO) << "[Output] Map saved; points=" << points.size() << " path=" << mapFile_;
         else LOG(ERROR) << "[Output] Map write failed; path=" << mapFile_;
         return saved;
+    }
+    bool ThreadedSlam::saveLidarMap(const std::string& path) {
+        stopThreading();
+        if(!lidarMap_) return false;
+        std::ofstream file(std::filesystem::u8path(path));
+        if(!file) return false;
+        file<<std::setprecision(12)<<"x,y,z\n";
+        for(const auto& local:lidarMap_->planeCenters()) {
+            const Eigen::Vector3d point=local;
+            file<<point.x()<<','<<point.y()<<','<<point.z()<<'\n';
+        }
+        return bool(file);
     }
     void ThreadedSlam::updateGlobalHistory() {
         if (!global_) return;
@@ -1331,7 +1866,8 @@ namespace cgmli {
         updateGlobalHistory();
         LOG(INFO) << "[Backend] Final bundle adjustment completed; trajectory_states=" << outputHistory_.size();
         if (optimisedGraphCallback_ && !outputHistory_.empty()) {
-            auto states = std::make_shared<pipeline::StateHistory>(outputHistory_); auto points = std::make_shared<MapPointVector>(global_->mapPoints());
+            auto states = std::make_shared<pipeline::StateHistory>(outputHistory_);
+            auto points = std::make_shared<MapPointVector>(global_->mapPoints());
             latestTracking_.id = states->rbegin()->first; latestTracking_.isKeyframe = states->rbegin()->second.isKeyframe;
             optimisedGraphCallback_(states->rbegin()->second, latestTracking_, states, points);
         }

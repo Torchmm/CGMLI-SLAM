@@ -10,6 +10,7 @@
 namespace cgmli { namespace pipeline {
 backend::StateEstimate bodyPrediction(const State& sensor,const kinematics::Transformation& T_BS) {
     backend::StateEstimate body; body.id=sensor.id; body.timestamp=sensor.timestamp;
+    body.gravityDirection=sensor.gravityDirection;
     body.T_WB=sensor.T_WS*T_BS.inverse(); body.speedBias<<sensor.v_W,sensor.b_g,sensor.b_a;
     body.speedBias.head<3>()-=(sensor.T_WS.C()*sensor.omega_S).cross(body.T_WB.C()*T_BS.r());
     body.visual=backend::SensorHealth::Degraded; body.keyframe=sensor.isKeyframe; return body;
@@ -17,6 +18,7 @@ backend::StateEstimate bodyPrediction(const State& sensor,const kinematics::Tran
 State sensorState(const backend::StateEstimate& body,const kinematics::Transformation& T_BS,
     const ImuMeasurementDeque& samples,const Eigen::Vector3d& fallbackOmega) {
     State state{}; state.id=body.id; state.timestamp=body.timestamp; state.T_WS=body.T_WB*T_BS;
+    state.gravityDirection=body.gravityDirection;
     state.b_g=body.speedBias.segment<3>(3); state.b_a=body.speedBias.tail<3>();
     state.omega_S=samples.empty()?fallbackOmega:factor::gyroAt(samples,body.timestamp)-state.b_g;
     state.v_W=body.speedBias.head<3>()+(state.T_WS.C()*state.omega_S).cross(body.T_WB.C()*T_BS.r());
@@ -31,6 +33,21 @@ AlignedVector<kinematics::Transformation> cameraExtrinsics(const backend::Backen
     AlignedVector<kinematics::Transformation> result;
     for(size_t c=0;c<rig.numCameras();++c) result.push_back(T_SR*rig.T_SC(0)->inverse()*(*rig.T_SC(c)));
     return result;
+}
+State rotateWorld(State state,const Eigen::Matrix3d& rotation) {
+    if(rotation.isIdentity(0.0)) return state;
+    state.T_WS.set(rotation*state.T_WS.r(),Eigen::Quaterniond(rotation)*state.T_WS.q());
+    state.v_W=rotation*state.v_W;state.gravityDirection=rotation*state.gravityDirection;
+    const kinematics::Transformation inverse(Eigen::Vector3d::Zero(),Eigen::Quaterniond(rotation.transpose()));
+    for(auto& agent:state.T_AiW) agent.second=agent.second*inverse;
+    return state;
+}
+StateHistory rotateWorld(const StateHistory& history,const Eigen::Matrix3d& rotation) {
+    StateHistory result;for(const auto& item:history) result.emplace(item.first,rotateWorld(item.second,rotation));return result;
+}
+void rotateWorld(MapPointVector& points,const Eigen::Matrix3d& rotation) {
+    if(rotation.isIdentity(0.0)) return;
+    for(auto& point:points) point.point.head<3>()=rotation*point.point.head<3>();
 }
 std::shared_ptr<MapPointVector> mapPoints(const backend::BackendSnapshot& snapshot) {
     auto result=std::make_shared<MapPointVector>();

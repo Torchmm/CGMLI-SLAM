@@ -9,7 +9,7 @@ namespace cgmli { namespace backend {
 std::vector<ParameterBlock> RigCalibration::parameterBlocks(double tdCamera, double tdLidar) const {
     // Only shared rig/LiDAR extrinsics and scalar clock offsets belong in the graph.
     // Sensor factor factories capture T_RC by value and combine it with the live T_BR.
-    if (T_RC.empty() || !std::isfinite(tdCamera) || !std::isfinite(tdLidar)) throw std::invalid_argument("invalid rig/time calibration");
+    if (!std::isfinite(tdCamera) || !std::isfinite(tdLidar)) throw std::invalid_argument("invalid rig/time calibration");
     std::vector<ParameterBlock> blocks;
     blocks.push_back(ParameterBlock::pose({BlockKind::CameraExtrinsic,0},T_BR));
     blocks.push_back(ParameterBlock::euclidean({BlockKind::CameraTimeOffset,0},Eigen::VectorXd::Constant(1,tdCamera)));
@@ -20,12 +20,14 @@ std::vector<ParameterBlock> RigCalibration::parameterBlocks(double tdCamera, dou
 }
 RigCalibration makeRigCalibration(const cameras::NCameraSystem& cameras,
     const kinematics::Transformation& T_SL, const kinematics::Transformation& T_BS) {
-    if (!cameras.numCameras() || !cameras.T_SC(0)) throw std::invalid_argument("camera rig is empty/missing reference extrinsic");
     RigCalibration out;
+    out.T_BL=T_BS*T_SL;
+    if (!cameras.numCameras()) return out; // Scan-clock LIO has no camera rig.
+    if (!cameras.T_SC(0)) throw std::invalid_argument("camera rig is missing reference extrinsic");
     const auto T_SC0=*cameras.T_SC(0);
     // Choose camera 0 as rig R. Factoring all T_BCi through this common transform
     // preserves calibrated inter-camera baselines during online extrinsic optimization.
-    out.T_BR=T_BS*T_SC0; out.T_BL=T_BS*T_SL;
+    out.T_BR=T_BS*T_SC0;
     for (size_t i=0;i<cameras.numCameras();++i) {
         if (!cameras.T_SC(i) || !cameras.cameraGeometry(i)) throw std::invalid_argument("missing camera calibration");
         out.T_RC.push_back(T_SC0.inverse()*(*cameras.T_SC(i)));

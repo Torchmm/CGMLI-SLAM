@@ -64,7 +64,8 @@ namespace cgmli {
         }
 
         void Options::validate() const {
-            if (!maxSourceFrames || !maxNewLandmarks || !mapDescriptorsPerLandmark || mapDescriptorsPerLandmark > 8
+            if ((searchMode!=SearchMode::Guided && searchMode!=SearchMode::Wide && searchMode!=SearchMode::Appearance)
+                || !maxSourceFrames || !maxNewLandmarks || !mapDescriptorsPerLandmark || mapDescriptorsPerLandmark > 8
                 || !minimumStageMatchesPerCamera || !matchingThreads || matchingThreads > 64 || !std::isfinite(searchRadiusPixels) || searchRadiusPixels <= 0
                 || !std::isfinite(pixelSigma) || pixelSigma <= 0 || !std::isfinite(pyramidScale) || pyramidScale < 1
                 || !std::isfinite(minimumParallax)
@@ -112,10 +113,26 @@ namespace cgmli {
                 }
             }
         }
-        Plan propose(const Estimator& estimator, const Options& options,const MultiFrame* descriptorSource) {
+        Plan propose(const Estimator& estimator, const Options& requested,const MultiFrame* descriptorSource,
+            const kinematics::Transformation* currentPose) {
             const auto started = std::chrono::steady_clock::now();
             const auto milliseconds = [](const auto& beginning) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - beginning).count(); };
-            options.validate(); Plan plan; const auto currentId = estimator.currentStateId();
+            requested.validate(); auto options=requested;
+            const bool matureOnly=options.phase==Options::Phase::MatureMap;
+            const bool seedsOnly=options.phase==Options::Phase::SeedMap;
+            const bool motionOnly=options.phase==Options::Phase::MotionStereo;
+            if(options.searchMode==Options::SearchMode::Wide) {
+                options.searchRadiusPixels*=3;
+                options.maximumAngularError=std::min(.1,3*options.maximumAngularError);
+                options.matcher.epipolarThresholdRadians=std::min(.1,3*options.matcher.epipolarThresholdRadians);
+                options.matcher.rotationThresholdRadians=std::min(.1,3*options.matcher.rotationThresholdRadians);
+            }
+            const bool appearance=options.searchMode==Options::SearchMode::Appearance;
+            if(options.searchMode!=Options::SearchMode::Guided) options.stagedMatching=false;
+            Plan plan; const auto currentId = estimator.currentStateId();
+            plan.associationPose=currentPose?*currentPose:estimator.pose(currentId);
+            if(!plan.associationPose.T().allFinite() || std::abs(plan.associationPose.q().squaredNorm()-1)>1e-6)
+                throw std::invalid_argument("Invalid current-pose matching override");
             const auto current = estimator.associationFrame(currentId);
             if (!current) throw std::invalid_argument("Append extracted features with addStates before association");
             if(descriptorSource && (descriptorSource->id()!=current->id() ||
@@ -140,6 +157,7 @@ namespace cgmli {
             }
             plan.framePreparationMs = milliseconds(started); const auto mapStarted = std::chrono::steady_clock::now();
             features::OrbMatcher matcher(options.matcher);
+            const features::OrbMatcher physicalStereoMatcher(requested.matcher);
             for (const auto& item : estimator.window().landmarks().landmarks()) if (item.second.initialized) {
                 Eigen::Vector3d world;
                 if (!estimator.window().landmarkPoint(item.first, world)) throw std::runtime_error("Cannot prepare initialized landmark coordinates");
@@ -196,13 +214,18 @@ namespace cgmli {
             std::map<uint64_t, std::vector<PreparedCamera>> prepared;
             const auto prepare = [&](const MultiFrame& frame) {
                 auto& cameras = prepared[frame.id()]; cameras.resize(frame.numFrames());
-                const auto pose = estimator.pose(StateId(frame.id()));
+                const auto pose = frame.id()==currentId.value()?plan.associationPose:estimator.pose(StateId(frame.id()));
                 for (size_t c = 0; c < frame.numFrames(); ++c) {
                     auto& value = cameras[c]; value.T_WC = pose * estimator.extrinsics(StateId(frame.id()), c);
                     value.bearings.resize(frame.numKeypoints(c)); value.queryEnabled.resize(frame.numKeypoints(c));
                     value.queryPriorities.resize(frame.numKeypoints(c));
                     value.words.resize(frame.numKeypoints(c));
-                    if (frame.id() == current->id()) value.trainIndex = features::OrbMatcher::prepareTrainIndex(frame.keypoints(c), frame.geometry(c).get(), options.searchRadiusPixels);
+                    if (frame.id() == current->id()) {
+                        Eigen::VectorXd intrinsics;frame.geometry(c)->getIntrinsics(intrinsics);
+                        const float radius=options.okvisTracking && matureOnly
+                            ?float(3+.5*(intrinsics[0]+intrinsics[1])*(options.imuPrediction?.06:.34)):options.searchRadiusPixels;
+                        value.trainIndex=features::OrbMatcher::prepareTrainIndex(frame.keypoints(c),frame.geometry(c).get(),radius);
+                    }
                     value.trainEnabled.resize(frame.numKeypoints(c));
                     for (size_t k = 0; k < frame.numKeypoints(c); ++k) {
                         const KeypointIdentifier key(frame.id(), c, k);
@@ -266,7 +289,7 @@ namespace cgmli {
                 catch (...) { for (auto& worker : workers) worker.join(); throw; }
                 for (auto& worker : workers) worker.join();
                 };
-            if (plan.stagedUsed) {
+            if ((plan.stagedUsed || matureOnly) && !seedsOnly && !motionOnly) {
                 struct Representative { KeypointIdentifier key; double score; };
                 std::map<LandmarkId, std::vector<KeypointIdentifier>> observations;
                 for (const auto& source : plan.sources) for (size_t q = 0; q < source.second->numFrames(); ++q)
@@ -278,15 +301,27 @@ namespace cgmli {
                 std::vector<Result> mapResults(current->numFrames());
                 parallelFor(current->numFrames(), [&](size_t t) { try {
                     auto& result = mapResults[t]; const auto guidanceStarted = std::chrono::steady_clock::now();
+                    if(!current->numKeypoints(t)) return;
                     const auto& trainCache = immutable.at(current->id()).at(t); const auto T_CW = trainCache.T_WC.inverse();
                     cv::Mat descriptors; std::vector<cv::KeyPoint> keys; features::OrbBearings rays;
+                    std::vector<cv::Point2f> projections;
                     features::OrbWordRows words; std::vector<uint64_t> identities; std::vector<KeypointIdentifier> owners;
+                    Eigen::VectorXd intrinsics;current->geometry(t)->getIntrinsics(intrinsics);
+                    const float searchRadius=options.okvisTracking
+                        ?float(3+.5*(intrinsics[0]+intrinsics[1])*(options.imuPrediction?.06:.34)):options.searchRadiusPixels;
                     for (const auto& point : observations) {
                         const auto& world = points.at(point.first); const Eigen::Vector3d pc = T_CW.C() * world + T_CW.r();
-                        Eigen::Vector2d projection;
-                        if (!pc.allFinite() || pc.norm() < 1e-10
-                            || current->geometry(t)->project(pc, &projection) != cameras::ProjectionStatus::Successful
-                            || !usablePixel(*current->geometry(t), projection)) continue;
+                        Eigen::Vector2d projection=Eigen::Vector2d::Zero();
+                        if (!pc.allFinite() || pc.norm() < 1e-10) continue;
+                        if(!appearance) {
+                            const auto status=current->geometry(t)->project(pc,&projection);
+                            if(options.okvisTracking) {
+                                if(status==cameras::ProjectionStatus::Invalid || status==cameras::ProjectionStatus::Behind
+                                    || !projection.allFinite() || projection.x() < -searchRadius || projection.y() < -searchRadius
+                                    || projection.x()>current->geometry(t)->imageWidth()+searchRadius
+                                    || projection.y()>current->geometry(t)->imageHeight()+searchRadius) continue;
+                            } else if(status!=cameras::ProjectionStatus::Successful || !usablePixel(*current->geometry(t),projection)) continue;
+                        }
                         const Eigen::Vector3d currentView = (world - trainCache.T_WC.r()).normalized();
                         const Eigen::Vector3d expectedBearing = pc.normalized();
                         const double distance = (world - trainCache.T_WC.r()).norm();
@@ -304,7 +339,12 @@ namespace cgmli {
                         for (size_t r = 0; r < std::min(options.mapDescriptorsPerLandmark, representatives.size()); ++r) {
                             const auto& key = representatives[r].key; const auto& frame = *plan.sources.at(StateId(key.frameId));
                             auto kp = frame.keypoints(key.cameraIndex)[key.keypointIndex];
-                            kp.pt = cv::Point2f(float(projection.x()), float(projection.y())); keys.push_back(kp);
+                            // Map descriptors are synthetic queries in the TARGET
+                            // camera. Keep validation pixels inside its mask;
+                            // search centres may legitimately be outside it.
+                            kp.pt=options.okvisTracking?current->keypoints(t).front().pt:
+                                cv::Point2f(float(projection.x()),float(projection.y()));
+                            keys.push_back(kp);projections.emplace_back(float(projection.x()),float(projection.y()));
                             words.push_back(immutable.at(key.frameId).at(key.cameraIndex).words[key.keypointIndex]);
                             descriptors.push_back(frame.descriptors(key.cameraIndex).row(int(key.keypointIndex)));
                             rays.push_back(expectedBearing); identities.push_back(point.first.value()); owners.push_back(key);
@@ -323,15 +363,18 @@ namespace cgmli {
                     guidance.queryBearings = &rays; guidance.trainBearings = &trainCache.bearings;
                     guidance.queryWords = &words; guidance.trainWords = &trainCache.words; guidance.trainIndex = &trainCache.trainIndex;
                     guidance.queryIdentities = &identities; guidance.trainEnabled = trainCache.trainEnabled;
-                    guidance.searchRadiusPixels = options.searchRadiusPixels;
-                    for (const auto& key : keys) guidance.predictedTrainPixels.push_back(key.pt);
-                    auto mapOptions = options.matcher; mapOptions.rotationThresholdRadians = std::min(options.maximumAngularError, 0.49);
+                    guidance.searchRadiusPixels=searchRadius;
+                    if(!appearance) {
+                        if(options.okvisTracking) guidance.predictedTrainPixels=projections;
+                        else for(const auto& key:keys) guidance.predictedTrainPixels.push_back(key.pt);
+                    }
+                    auto mapOptions = options.matcher; mapOptions.rotationThresholdRadians = options.okvisTracking?.49:std::min(options.maximumAngularError, 0.49);
                     features::OrbMatcher mapMatcher(mapOptions); std::vector<cv::DMatch> matches;
                     result.guidanceMs = milliseconds(guidanceStarted);
                     mapMatcher.matchGuided(descriptors, current->descriptors(t), keys, current->keypoints(t), guidance, matches, &result.statistics);
                     for (const auto& match : matches) {
                         const KeypointIdentifier key{ current->id(),t,size_t(match.trainIdx) };
-                        if (fits(*current, key, trainCache.T_WC, points.at(LandmarkId(identities[size_t(match.queryIdx)])), options.maximumAngularError))
+                        if (options.okvisTracking || appearance || fits(*current, key, trainCache.T_WC, points.at(LandmarkId(identities[size_t(match.queryIdx)])), options.maximumAngularError))
                             result.matches.push_back({ owners[size_t(match.queryIdx)],key,match.distance });
                     }
                 }
@@ -365,6 +408,9 @@ namespace cgmli {
                 const auto& T_WQ = queryCache.T_WC;
                 const auto& T_WT = trainCache.T_WC;
                 guidance.T_train_query = T_WT.inverse() * T_WQ;
+                // Same-epoch stereo keeps physical rig geometry in every stage.
+                // Appearance recovery only removes uncertain temporal motion gates.
+                guidance.useSphericalGeometry=stereo || !appearance;
                 if (stereo) {
                     if (!current->hasOverlap(t, q) || !current->hasOverlap(q, t)) {
                         VLOG(2) << "[Match] Stereo pair skipped; frame=" << current->id() << " cameras=" << q << ',' << t << " reason=no_FOV_overlap";
@@ -373,6 +419,12 @@ namespace cgmli {
                     guidance.queryRegionMask = current->overlap(t, q); guidance.trainRegionMask = current->overlap(q, t);
                 }
                 guidance.queryEnabled = queryCache.queryEnabled; guidance.trainEnabled = trainCache.trainEnabled;
+                if(seedsOnly) for(size_t k=0;k<guidance.queryEnabled.size();++k) {
+                    const LandmarkId identity(source.landmarkId(q,k));
+                    if(!identity.isInitialised() || points.count(identity)) guidance.queryEnabled[k]=0;
+                }
+                if(motionOnly && !stereo) for(size_t k=0;k<guidance.queryEnabled.size();++k)
+                    if(points.count(LandmarkId(source.landmarkId(q,k)))) guidance.queryEnabled[k]=0;
                 guidance.queryBearings = &queryCache.bearings; guidance.trainBearings = &trainCache.bearings;
                 guidance.queryWords = &queryCache.words; guidance.trainWords = &trainCache.words;
                 guidance.queryPriorities=&queryCache.queryPriorities;
@@ -390,7 +442,7 @@ namespace cgmli {
                     if (!guidance.queryEnabled[i]) continue;
                     const LandmarkId id(source.landmarkId(q, i)); const auto point = points.find(id);
                     Eigen::Vector2d projected;
-                    if (point != points.end()) {
+                    if (!appearance && point != points.end()) {
                         const Eigen::Vector3d& world = point->second;
                         // Vector3 multiplication rotates directions only in this project.
                         // A finite map point requires the complete affine transformation.
@@ -404,7 +456,8 @@ namespace cgmli {
                 }
                 std::vector<cv::DMatch> matches;
                 result.guidanceMs = milliseconds(guidanceStarted);
-                matcher.matchGuided(source.descriptors(q), current->descriptors(t), source.keypoints(q), current->keypoints(t), guidance, matches, &result.statistics);
+                const auto& jobMatcher=stereo?physicalStereoMatcher:matcher;
+                jobMatcher.matchGuided(source.descriptors(q), current->descriptors(t), source.keypoints(q), current->keypoints(t), guidance, matches, &result.statistics);
                 VLOG(2) << "[Match] " << (stereo ? "stereo" : "temporal") << " query=" << source.id() << ':' << q
                     << " train=" << current->id() << ':' << t << " guided_matches=" << matches.size();
                 for (const auto& match : matches) result.matches.push_back({ {source.id(),q,size_t(match.queryIdx)},
@@ -428,12 +481,14 @@ namespace cgmli {
             const auto latestSource = plan.sources.empty() ? StateId() : plan.sources.rbegin()->first;
             for (size_t i = 0; i < jobs.size(); ++i) {
                 const auto& job = jobs[i];
+                if(matureOnly || (seedsOnly && job.stereo)) continue;
+                if(motionOnly && !job.stereo && job.q!=job.t) continue;
                 if(deferStereo && job.stereo) { stereo.push_back(i); continue; }
                 if (!plan.stagedUsed || job.stereo || (StateId(job.source->id()) == latestSource && job.q == job.t)) primary.push_back(i);
                 else remaining.push_back(i);
             }
             runJobs(primary);
-            if (plan.stagedUsed) {
+            if (plan.stagedUsed && !matureOnly && !seedsOnly && !motionOnly) {
                 const auto weakCoverage = [&](std::vector<size_t>& counts, std::vector<unsigned>& sectors,std::vector<size_t>& existingCounts) {
                     std::vector<std::set<size_t>> covered(current->numFrames()),existingCovered(current->numFrames());
                     sectors.assign(current->numFrames(), 0); counts.assign(current->numFrames(), 0);
@@ -577,7 +632,14 @@ namespace cgmli {
                 if (!observationSlots || key.frameId != current->id() || assigned.count(key)
                     || occupied.count({ id,key.frameId,key.cameraIndex })) return false;
                 const auto point = points.find(id);
-                if (point != points.end()) {
+                if(point!=points.end() && options.okvisTracking && !matureOnly) {
+                    Eigen::Vector2d projection,pixel;const auto& camera=frame(key).geometry(key.cameraIndex);
+                    const auto T_CW=immutable.at(current->id()).at(key.cameraIndex).T_WC.inverse();
+                    if(!frame(key).getKeypoint(key.cameraIndex,key.keypointIndex,pixel)
+                        || camera->project(T_CW.C()*point->second+T_CW.r(),&projection)!=cameras::ProjectionStatus::Successful
+                        || (pixel-projection).norm()>4) return false;
+                }
+                if (point != points.end() && !appearance && !options.okvisTracking) {
                     if (!fits(frame(key), key, immutable.at(current->id()).at(key.cameraIndex).T_WC,
                         point->second, options.maximumAngularError)) return false;
                 }
@@ -806,7 +868,8 @@ namespace cgmli {
                     if (!estimator.isObservationConsumed(key)) all.push_back(key);
                 std::sort(all.begin(), all.end()); all.erase(std::unique(all.begin(), all.end()), all.end());
                 const auto stable=[&](const KeypointIdentifier& key) {
-                    if(victim && key.frameId==victim->value()) return false;
+                    if(victim && key.frameId==victim->value()
+                        &&!estimator.window().migratesTrackedLandmarks()) return false;
                     if(estimator.isObservationConsumed(key)) return false;
                     if(key.frameId==currentId.value()) return !options.requireKeyframeAnchor || currentKeyframe;
                     const auto epoch=estimator.window().epochs().find(StateId(key.frameId));
@@ -880,9 +943,19 @@ namespace cgmli {
                         // No repeated camera inversion/back-projection for each depth hypothesis.
                         const Eigen::Vector3d delta = point - view->origin; const double dot = delta.dot(view->direction);
                         if (!delta.allFinite() || delta.norm() < 1e-10 || dot <= 0
-                            || std::atan2(delta.cross(view->direction).norm(), dot) > options.maximumAngularError) {
+                            || (!options.okvisTracking && std::atan2(delta.cross(view->direction).norm(), dot) > options.maximumAngularError)) {
                             valid = false; break;
                         }
+                    }
+                    if(valid && options.okvisTracking) for(size_t j=0;j<all.size();++j) {
+                        const auto& key=all[j];const auto camera=cache.at(StateId(key.frameId))->geometry(key.cameraIndex);
+                        const auto T_CW=poses.at({StateId(key.frameId),key.cameraIndex}).inverse();
+                        Eigen::Vector2d predicted,measured;
+                        // Project the timing-corrected measured ray as well as
+                        // the point, retaining the original pixel error units.
+                        if(camera->project(T_CW.C()*point+T_CW.r(),&predicted)!=cameras::ProjectionStatus::Successful
+                            || camera->project(T_CW.C()*retainedRays[j]->direction,&measured)!=cameras::ProjectionStatus::Successful
+                            || (predicted-measured).norm()>=4) {valid=false;break;}
                     }
                     if (valid) { bestDepth = depth; bestParallax = parallax; }
                 }

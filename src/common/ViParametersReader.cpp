@@ -62,9 +62,17 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                     "Could not open config file: " << filename)
   LOG(INFO) << "Opened configuration file: " << filename;
 
+  const auto mode=file["slam_mode"];
+  if(!mode.empty()) {
+    const std::string value=mode.isString()?std::string(mode):std::string();
+    if(value=="lio") viParameters_.mode=SlamMode::Lio;
+    else if(value=="lvio") viParameters_.mode=SlamMode::Lvio;
+    else if(value!="vio") throw Exception("slam_mode must be vio, lio, or lvio");
+  }
+
   // camera calibration
   std::vector<CameraCalibration,Eigen::aligned_allocator<CameraCalibration>> calibrations;
-  if(!getCameraCalibration(calibrations, file)) {
+  if(usesVision(viParameters_.mode) && !getCameraCalibration(calibrations, file)) {
     throw Exception("Invalid camera calibration; see the model-specific diagnostic");
   }
 
@@ -197,12 +205,12 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
   }
   // All camera models and extrinsics are now available. Compute each directed
   // cross-camera mask once, rather than recomputing the growing rig on insertion.
-  viParameters_.nCameraSystem.computeOverlaps();
+  if(usesVision(viParameters_.mode)) viParameters_.nCameraSystem.computeOverlaps();
 
   if(file["lidar"].isMap()){
     viParameters_.lidar = cgmli::LidarParameters(); 
     if(!getLiDARCalibration(file["lidar"], *viParameters_.lidar)){
-      LOG(ERROR) << "Could not parse the LiDAR config file";
+      throw Exception("Invalid lidar calibration or point buffer configuration");
     } else {
       std::stringstream s;
       s << (*viParameters_.lidar).T_SL.T();
@@ -211,39 +219,43 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                 << "azimuth_resolution_angle: " << std::to_string((*viParameters_.lidar).azimuth_resolution_angle) << "\n"
                 << "T_SL:\n " << s.str();
     }
+  } else if(usesLidar(viParameters_.mode)) {
+    throw Exception("lio/lvio require a lidar calibration section with T_SL");
   } else {
     LOG(INFO) << "No LiDAR declared";
   }
 
-  //camera parameters.
-  parseEntry(file["camera_parameters"], "timestamp_tolerance",
-             viParameters_.camera.timestamp_tolerance);
-  parseEntry(file["camera_parameters"], "image_delay",
-             viParameters_.camera.image_delay);
-  parseEntry(file["camera_parameters"]["online_calibration"], "do_extrinsics",
-             viParameters_.camera.online_calibration.do_extrinsics);
-  parseEntry(file["camera_parameters"]["online_calibration"], "do_extrinsics_final_ba",
-             viParameters_.camera.online_calibration.do_extrinsics_final_ba);
-  parseEntry(file["camera_parameters"]["online_calibration"], "sigma_r",
-             viParameters_.camera.online_calibration.sigma_r);
-  parseEntry(file["camera_parameters"]["online_calibration"], "sigma_alpha",
-             viParameters_.camera.online_calibration.sigma_alpha);
-  parseEntry(file["camera_parameters"]["online_calibration"], "sigma_r_final_ba",
-             viParameters_.camera.online_calibration.sigma_r_final_ba);
-  parseEntry(file["camera_parameters"]["online_calibration"], "sigma_alpha_final_ba",
-             viParameters_.camera.online_calibration.sigma_alpha_final_ba);
-  const auto calibrationNode=file["camera_parameters"]["online_calibration"];
-  auto& calibration=viParameters_.camera.online_calibration;
-  const auto optionalCalibration=[&](const char* name,auto& value) {
-    if (!calibrationNode[name].empty()) parseEntry(calibrationNode,name,value);
-  };
-  optionalCalibration("estimate_camera_rig_translation",calibration.estimate_camera_rig_translation);
-  optionalCalibration("estimate_td_camera",calibration.estimate_td_camera);
-  optionalCalibration("td_camera_initial_s",calibration.td_camera_initial_s);
-  optionalCalibration("sigma_td_camera_s",calibration.sigma_td_camera_s);
-  optionalCalibration("max_td_change_s",calibration.max_td_change_s);
-  optionalCalibration("max_rig_translation_change_m",calibration.max_rig_translation_change_m);
-  optionalCalibration("max_rig_rotation_change_rad",calibration.max_rig_rotation_change_rad);
+  if(usesVision(viParameters_.mode)) {
+    //camera parameters.
+    parseEntry(file["camera_parameters"], "timestamp_tolerance",
+               viParameters_.camera.timestamp_tolerance);
+    parseEntry(file["camera_parameters"], "image_delay",
+               viParameters_.camera.image_delay);
+    parseEntry(file["camera_parameters"]["online_calibration"], "do_extrinsics",
+               viParameters_.camera.online_calibration.do_extrinsics);
+    parseEntry(file["camera_parameters"]["online_calibration"], "do_extrinsics_final_ba",
+               viParameters_.camera.online_calibration.do_extrinsics_final_ba);
+    parseEntry(file["camera_parameters"]["online_calibration"], "sigma_r",
+               viParameters_.camera.online_calibration.sigma_r);
+    parseEntry(file["camera_parameters"]["online_calibration"], "sigma_alpha",
+               viParameters_.camera.online_calibration.sigma_alpha);
+    parseEntry(file["camera_parameters"]["online_calibration"], "sigma_r_final_ba",
+               viParameters_.camera.online_calibration.sigma_r_final_ba);
+    parseEntry(file["camera_parameters"]["online_calibration"], "sigma_alpha_final_ba",
+               viParameters_.camera.online_calibration.sigma_alpha_final_ba);
+    const auto calibrationNode=file["camera_parameters"]["online_calibration"];
+    auto& calibration=viParameters_.camera.online_calibration;
+    const auto optionalCalibration=[&](const char* name,auto& value) {
+      if (!calibrationNode[name].empty()) parseEntry(calibrationNode,name,value);
+    };
+    optionalCalibration("estimate_camera_rig_translation",calibration.estimate_camera_rig_translation);
+    optionalCalibration("estimate_td_camera",calibration.estimate_td_camera);
+    optionalCalibration("td_camera_initial_s",calibration.td_camera_initial_s);
+    optionalCalibration("sigma_td_camera_s",calibration.sigma_td_camera_s);
+    optionalCalibration("max_td_change_s",calibration.max_td_change_s);
+    optionalCalibration("max_rig_translation_change_m",calibration.max_rig_translation_change_m);
+    optionalCalibration("max_rig_rotation_change_rad",calibration.max_rig_rotation_change_rad);
+  }
 
   //IMU parameters.
   parseEntry(file["imu_parameters"], "use",
@@ -273,74 +285,96 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.imu.g0);
   parseEntry(file["imu_parameters"], "g",
              viParameters_.imu.g);
+  if(!file["imu_parameters"]["estimate_gravity_direction"].empty())
+    parseEntry(file["imu_parameters"],"estimate_gravity_direction",viParameters_.imu.estimate_gravity_direction);
+  if(!file["imu_parameters"]["sigma_gravity_direction_rad"].empty())
+    parseEntry(file["imu_parameters"],"sigma_gravity_direction_rad",viParameters_.imu.sigma_gravity_direction_rad);
   parseEntry(file["imu_parameters"], "s_a",
              viParameters_.imu.s_a);
   if (!file["imu_parameters"]["max_sample_gap"].empty())
     parseEntry(file["imu_parameters"], "max_sample_gap", viParameters_.imu.max_sample_gap);
+  const auto zuptNode=file["imu_parameters"]["zupt"];
+  if(!zuptNode.empty()) {
+    auto& z=viParameters_.imu.zupt;
+    if(!zuptNode["enabled"].empty())parseEntry(zuptNode,"enabled",z.enabled);
+    if(!zuptNode["require_visual_confirmation"].empty())parseEntry(zuptNode,"require_visual_confirmation",z.require_visual_confirmation);
+    if(!zuptNode["duration_s"].empty())parseEntry(zuptNode,"duration_s",z.duration_s);
+    if(!zuptNode["maximum_accel_std"].empty())parseEntry(zuptNode,"maximum_accel_std",z.maximum_accel_std);
+    if(!zuptNode["maximum_gyro_std"].empty())parseEntry(zuptNode,"maximum_gyro_std",z.maximum_gyro_std);
+    if(!zuptNode["maximum_mean_angular_speed"].empty())parseEntry(zuptNode,"maximum_mean_angular_speed",z.maximum_mean_angular_speed);
+    if(!zuptNode["maximum_gravity_error"].empty())parseEntry(zuptNode,"maximum_gravity_error",z.maximum_gravity_error);
+    if(!zuptNode["minimum_visual_tracks"].empty())parseEntry(zuptNode,"minimum_visual_tracks",z.minimum_visual_tracks);
+    if(!zuptNode["minimum_tracks_per_camera"].empty())parseEntry(zuptNode,"minimum_tracks_per_camera",z.minimum_tracks_per_camera);
+    if(!zuptNode["maximum_pixel_motion"].empty())parseEntry(zuptNode,"maximum_pixel_motion",z.maximum_pixel_motion);
+    if(!zuptNode["minimum_static_fraction"].empty())parseEntry(zuptNode,"minimum_static_fraction",z.minimum_static_fraction);
+    if(!zuptNode["velocity_sigma_mps"].empty())parseEntry(zuptNode,"velocity_sigma_mps",z.velocity_sigma_mps);
+  }
 
-  // Parameters for detection etc.
-  parseEntry(file["frontend_parameters"], "max_num_keypoints",
-             viParameters_.frontend.max_num_keypoints);
-  parseEntry(file["frontend_parameters"], "parallelise_detection",
-             viParameters_.frontend.parallelise_detection);
-  parseEntry(file["frontend_parameters"], "num_matching_threads",
-             viParameters_.frontend.num_matching_threads);
-  // Optional native ORB controls retain their explicit defaults when omitted.
-  const auto frontendNode=file["frontend_parameters"];
-  if(!frontendNode["require_keyframe_anchor_for_promotion"].empty())
-    parseEntry(frontendNode,"require_keyframe_anchor_for_promotion",viParameters_.frontend.require_keyframe_anchor_for_promotion);
-  if(!frontendNode["max_tracking_seeds"].empty()) parseEntry(frontendNode,"max_tracking_seeds",viParameters_.frontend.max_tracking_seeds);
-  if(!frontendNode["seed_max_untracked_seconds"].empty()) parseEntry(frontendNode,"seed_max_untracked_seconds",viParameters_.frontend.seed_max_untracked_seconds);
-  CGMLI_ASSERT_TRUE(Exception,viParameters_.frontend.max_tracking_seeds>=0
-      && std::isfinite(viParameters_.frontend.seed_max_untracked_seconds) && viParameters_.frontend.seed_max_untracked_seconds>=0,
-      "invalid tracking seed budget/lifetime")
-  if(!frontendNode["keyframe_parallax"].empty()) parseEntry(frontendNode,"keyframe_parallax",viParameters_.frontend.keyframe_parallax);
-  if(!frontendNode["keyframe_translation"].empty()) parseEntry(frontendNode,"keyframe_translation",viParameters_.frontend.keyframe_translation);
-  if(!frontendNode["keyframe_rotation"].empty()) parseEntry(frontendNode,"keyframe_rotation",viParameters_.frontend.keyframe_rotation);
-  if(!frontendNode["keyframe_min_shared_tracks"].empty()) parseEntry(frontendNode,"keyframe_min_shared_tracks",viParameters_.frontend.keyframe_min_shared_tracks);
-  if(!frontendNode["keyframe_low_motion_translation"].empty()) parseEntry(frontendNode,"keyframe_low_motion_translation",viParameters_.frontend.keyframe_low_motion_translation);
-  if(!frontendNode["keyframe_low_motion_rotation"].empty()) parseEntry(frontendNode,"keyframe_low_motion_rotation",viParameters_.frontend.keyframe_low_motion_rotation);
-  const auto& kf=viParameters_.frontend;
-  CGMLI_ASSERT_TRUE(Exception, std::isfinite(kf.keyframe_parallax) && kf.keyframe_parallax>0
-      && std::isfinite(kf.keyframe_translation) && kf.keyframe_translation>0
-      && std::isfinite(kf.keyframe_rotation) && kf.keyframe_rotation>0
-      && std::isfinite(kf.keyframe_low_motion_translation) && kf.keyframe_low_motion_translation>0
-      && std::isfinite(kf.keyframe_low_motion_rotation) && kf.keyframe_low_motion_rotation>0
-      && kf.keyframe_min_shared_tracks>=1, "invalid frontend keyframe parallax/motion thresholds")
-  if(!frontendNode["orb_pyramid_levels"].empty())
-    parseEntry(frontendNode,"orb_pyramid_levels",viParameters_.frontend.orb_pyramid_levels);
-  if(!frontendNode["orb_scale_factor"].empty())
-    parseEntry(frontendNode,"orb_scale_factor",viParameters_.frontend.orb_scale_factor);
-  if(!frontendNode["max_promotions_per_frame"].empty()) parseEntry(frontendNode,"max_promotions_per_frame",viParameters_.frontend.max_promotions_per_frame);
-  if(!frontendNode["max_active_initialized"].empty()) parseEntry(frontendNode,"max_active_initialized",viParameters_.frontend.max_active_initialized);
-  CGMLI_ASSERT_TRUE(Exception, viParameters_.frontend.max_promotions_per_frame>=0 && viParameters_.frontend.max_active_initialized>=0, "invalid promotion budget")
-  if(!frontendNode["orb_layer_fast"].empty())
-    parseEntry(frontendNode,"orb_layer_fast",viParameters_.frontend.orb_layer_fast);
-  if(!frontendNode["orb_boundary_fast"].empty())
-    parseEntry(frontendNode,"orb_boundary_fast",viParameters_.frontend.orb_boundary_fast);
-  if(!frontendNode["orb_adaptive_geometry"].empty())
-    parseEntry(frontendNode,"orb_adaptive_geometry",viParameters_.frontend.orb_adaptive_geometry);
-  if(!frontendNode["orb_batch_descriptor_coordinates"].empty()) parseEntry(frontendNode,"orb_batch_descriptor_coordinates",viParameters_.frontend.orb_batch_descriptor_coordinates);
-  if(!frontendNode["orb_grouped_balancing"].empty())
-    parseEntry(frontendNode,"orb_grouped_balancing",viParameters_.frontend.orb_grouped_balancing);
-  if(!frontendNode["pose_analytic_absolute_jacobians"].empty())
-    parseEntry(frontendNode,"pose_analytic_absolute_jacobians",viParameters_.frontend.pose_analytic_absolute_jacobians);
-  if(!frontendNode["pose_adaptive_ransac"].empty())
-    parseEntry(frontendNode,"pose_adaptive_ransac",viParameters_.frontend.pose_adaptive_ransac);
-  if(!frontendNode["orb_staged_matching"].empty())
-    parseEntry(frontendNode,"orb_staged_matching",viParameters_.frontend.orb_staged_matching);
-  if(!frontendNode["orb_cuda_matcher"].empty())
-    parseEntry(frontendNode,"orb_cuda_matcher",viParameters_.frontend.orb_cuda_matcher);
-  if(!frontendNode["orb_cuda_early_integral"].empty())
-    parseEntry(frontendNode,"orb_cuda_early_integral",viParameters_.frontend.orb_cuda_early_integral);
-  if(!frontendNode["orb_fast_threshold"].empty())
-    parseEntry(frontendNode,"orb_fast_threshold",viParameters_.frontend.orb_fast_threshold);
-  if(!frontendNode["orb_min_fast_threshold"].empty())
-    parseEntry(frontendNode,"orb_min_fast_threshold",viParameters_.frontend.orb_min_fast_threshold);
-  if(!frontendNode["orb_virtual_focal_length"].empty())
-    parseEntry(frontendNode,"orb_virtual_focal_length",viParameters_.frontend.orb_virtual_focal_length);
-  if(!frontendNode["orb_matching_threshold"].empty())
-    parseEntry(frontendNode,"orb_matching_threshold",viParameters_.frontend.orb_matching_threshold);
+  if(usesVision(viParameters_.mode)) {
+    // Parameters for detection etc.
+    parseEntry(file["frontend_parameters"], "max_num_keypoints",
+               viParameters_.frontend.max_num_keypoints);
+    parseEntry(file["frontend_parameters"], "parallelise_detection",
+               viParameters_.frontend.parallelise_detection);
+    parseEntry(file["frontend_parameters"], "num_matching_threads",
+               viParameters_.frontend.num_matching_threads);
+    // Optional native ORB controls retain their explicit defaults when omitted.
+    const auto frontendNode=file["frontend_parameters"];
+    if(!frontendNode["require_keyframe_anchor_for_promotion"].empty())
+      parseEntry(frontendNode,"require_keyframe_anchor_for_promotion",viParameters_.frontend.require_keyframe_anchor_for_promotion);
+    if(!frontendNode["max_tracking_seeds"].empty()) parseEntry(frontendNode,"max_tracking_seeds",viParameters_.frontend.max_tracking_seeds);
+    if(!frontendNode["seed_max_untracked_seconds"].empty()) parseEntry(frontendNode,"seed_max_untracked_seconds",viParameters_.frontend.seed_max_untracked_seconds);
+    CGMLI_ASSERT_TRUE(Exception,viParameters_.frontend.max_tracking_seeds>=0
+        && std::isfinite(viParameters_.frontend.seed_max_untracked_seconds) && viParameters_.frontend.seed_max_untracked_seconds>=0,
+        "invalid tracking seed budget/lifetime")
+    if(!frontendNode["keyframe_parallax"].empty()) parseEntry(frontendNode,"keyframe_parallax",viParameters_.frontend.keyframe_parallax);
+    if(!frontendNode["keyframe_translation"].empty()) parseEntry(frontendNode,"keyframe_translation",viParameters_.frontend.keyframe_translation);
+    if(!frontendNode["keyframe_rotation"].empty()) parseEntry(frontendNode,"keyframe_rotation",viParameters_.frontend.keyframe_rotation);
+    if(!frontendNode["keyframe_min_shared_tracks"].empty()) parseEntry(frontendNode,"keyframe_min_shared_tracks",viParameters_.frontend.keyframe_min_shared_tracks);
+    if(!frontendNode["keyframe_low_motion_translation"].empty()) parseEntry(frontendNode,"keyframe_low_motion_translation",viParameters_.frontend.keyframe_low_motion_translation);
+    if(!frontendNode["keyframe_low_motion_rotation"].empty()) parseEntry(frontendNode,"keyframe_low_motion_rotation",viParameters_.frontend.keyframe_low_motion_rotation);
+    const auto& kf=viParameters_.frontend;
+    CGMLI_ASSERT_TRUE(Exception, std::isfinite(kf.keyframe_parallax) && kf.keyframe_parallax>0
+        && std::isfinite(kf.keyframe_translation) && kf.keyframe_translation>0
+        && std::isfinite(kf.keyframe_rotation) && kf.keyframe_rotation>0
+        && std::isfinite(kf.keyframe_low_motion_translation) && kf.keyframe_low_motion_translation>0
+        && std::isfinite(kf.keyframe_low_motion_rotation) && kf.keyframe_low_motion_rotation>0
+        && kf.keyframe_min_shared_tracks>=1, "invalid frontend keyframe parallax/motion thresholds")
+    if(!frontendNode["orb_pyramid_levels"].empty())
+      parseEntry(frontendNode,"orb_pyramid_levels",viParameters_.frontend.orb_pyramid_levels);
+    if(!frontendNode["orb_scale_factor"].empty())
+      parseEntry(frontendNode,"orb_scale_factor",viParameters_.frontend.orb_scale_factor);
+    if(!frontendNode["max_promotions_per_frame"].empty()) parseEntry(frontendNode,"max_promotions_per_frame",viParameters_.frontend.max_promotions_per_frame);
+    if(!frontendNode["max_active_initialized"].empty()) parseEntry(frontendNode,"max_active_initialized",viParameters_.frontend.max_active_initialized);
+    CGMLI_ASSERT_TRUE(Exception, viParameters_.frontend.max_promotions_per_frame>=0 && viParameters_.frontend.max_active_initialized>=0, "invalid promotion budget")
+    if(!frontendNode["orb_layer_fast"].empty())
+      parseEntry(frontendNode,"orb_layer_fast",viParameters_.frontend.orb_layer_fast);
+    if(!frontendNode["orb_boundary_fast"].empty())
+      parseEntry(frontendNode,"orb_boundary_fast",viParameters_.frontend.orb_boundary_fast);
+    if(!frontendNode["orb_adaptive_geometry"].empty())
+      parseEntry(frontendNode,"orb_adaptive_geometry",viParameters_.frontend.orb_adaptive_geometry);
+    if(!frontendNode["orb_batch_descriptor_coordinates"].empty()) parseEntry(frontendNode,"orb_batch_descriptor_coordinates",viParameters_.frontend.orb_batch_descriptor_coordinates);
+    if(!frontendNode["orb_grouped_balancing"].empty())
+      parseEntry(frontendNode,"orb_grouped_balancing",viParameters_.frontend.orb_grouped_balancing);
+    if(!frontendNode["pose_analytic_absolute_jacobians"].empty())
+      parseEntry(frontendNode,"pose_analytic_absolute_jacobians",viParameters_.frontend.pose_analytic_absolute_jacobians);
+    if(!frontendNode["pose_adaptive_ransac"].empty())
+      parseEntry(frontendNode,"pose_adaptive_ransac",viParameters_.frontend.pose_adaptive_ransac);
+    if(!frontendNode["orb_staged_matching"].empty())
+      parseEntry(frontendNode,"orb_staged_matching",viParameters_.frontend.orb_staged_matching);
+    if(!frontendNode["orb_cuda_matcher"].empty())
+      parseEntry(frontendNode,"orb_cuda_matcher",viParameters_.frontend.orb_cuda_matcher);
+    if(!frontendNode["orb_cuda_early_integral"].empty())
+      parseEntry(frontendNode,"orb_cuda_early_integral",viParameters_.frontend.orb_cuda_early_integral);
+    if(!frontendNode["orb_fast_threshold"].empty())
+      parseEntry(frontendNode,"orb_fast_threshold",viParameters_.frontend.orb_fast_threshold);
+    if(!frontendNode["orb_min_fast_threshold"].empty())
+      parseEntry(frontendNode,"orb_min_fast_threshold",viParameters_.frontend.orb_min_fast_threshold);
+    if(!frontendNode["orb_virtual_focal_length"].empty())
+      parseEntry(frontendNode,"orb_virtual_focal_length",viParameters_.frontend.orb_virtual_focal_length);
+    if(!frontendNode["orb_matching_threshold"].empty())
+      parseEntry(frontendNode,"orb_matching_threshold",viParameters_.frontend.orb_matching_threshold);
+  }
 
   // Parameters regarding the estimator.
   const auto windowNode=file["estimator_parameters"];
@@ -349,6 +383,10 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
   if(!windowNode["incremental_imu"].empty()) parseEntry(windowNode,"incremental_imu",viParameters_.estimator.incremental_imu);
   if(!windowNode["preserve_oldest_visual_information"].empty())
     parseEntry(windowNode,"preserve_oldest_visual_information",viParameters_.estimator.preserve_oldest_visual_information);
+  if(!windowNode["vins_landmark_migration"].empty())
+    parseEntry(windowNode,"vins_landmark_migration",viParameters_.estimator.vins_landmark_migration);
+  if(!windowNode["preserve_lidar_information"].empty())
+    parseEntry(windowNode,"preserve_lidar_information",viParameters_.estimator.preserve_lidar_information);
   if(!windowNode["backend_dense_schur"].empty()) parseEntry(windowNode,"backend_dense_schur",viParameters_.estimator.backend_dense_schur);
   if(!windowNode["cache_visual_pairs"].empty()) parseEntry(windowNode,"cache_visual_pairs",viParameters_.estimator.cache_visual_pairs);
   auto& visualBatch = viParameters_.estimator.backend_visual_batch;
@@ -396,6 +434,8 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
     parseEntry(estimatorNode, "skip_pre_nis_when_tracking_healthy", viParameters_.estimator.skip_pre_nis_when_tracking_healthy);
   if (!estimatorNode["lightweight_non_keyframes"].empty())
     parseEntry(estimatorNode, "lightweight_non_keyframes", viParameters_.estimator.lightweight_non_keyframes);
+  if (!estimatorNode["lvio_force_margin_old"].empty())
+    parseEntry(estimatorNode, "lvio_force_margin_old", viParameters_.estimator.lvio_force_margin_old);
   if (!estimatorNode["lightweight_new_imu_nis_gate"].empty())
     parseEntry(estimatorNode, "lightweight_new_imu_nis_gate", viParameters_.estimator.lightweight_new_imu_nis_gate);
   if (!estimatorNode["max_consecutive_lightweight_frames"].empty())
@@ -412,6 +452,8 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.output.display_matches);
   parseEntry(file["output_parameters"], "display_overhead",
              viParameters_.output.display_overhead);
+  if (!file["output_parameters"]["display_lidar"].empty())
+    parseEntry(file["output_parameters"], "display_lidar", viParameters_.output.display_lidar);
 
   // done!
   readConfigFile_ = true;
@@ -674,21 +716,96 @@ bool ViParametersReader::getCalibrationViaConfig(
 }
 
 bool ViParametersReader::getLiDARCalibration(const cv::FileNode& calibrationNode, cgmli::LidarParameters& lidarParameters){
-  
-  if(!calibrationNode["T_SL"].isSeq() || !calibrationNode["elevation_resolution_angle"].isReal() || !calibrationNode["azimuth_resolution_angle"].isReal()){
-    return false;
-  }
-
   cv::FileNode T_SL_node = calibrationNode["T_SL"];
+  if(!T_SL_node.isSeq() || T_SL_node.size()!=16) return false;
   Eigen::Matrix4d T_SL;
   T_SL << T_SL_node[0], T_SL_node[1], T_SL_node[2], T_SL_node[3],
           T_SL_node[4], T_SL_node[5], T_SL_node[6], T_SL_node[7],
           T_SL_node[8], T_SL_node[9], T_SL_node[10], T_SL_node[11],
           T_SL_node[12], T_SL_node[13], T_SL_node[14], T_SL_node[15];
-  lidarParameters.T_SL = cgmli::kinematics::Transformation(T_SL);
-  lidarParameters.elevation_resolution_angle = calibrationNode["elevation_resolution_angle"];
-  lidarParameters.azimuth_resolution_angle = calibrationNode["azimuth_resolution_angle"];
-
+  const Eigen::Matrix3d rotation=T_SL.topLeftCorner<3,3>();
+  if(!T_SL.allFinite() || !T_SL.row(3).isApprox(Eigen::RowVector4d(0,0,0,1),1e-8)
+      || !(rotation.transpose()*rotation).isApprox(Eigen::Matrix3d::Identity(),1e-6)
+      || std::abs(rotation.determinant()-1)>1e-6) return false;
+  lidarParameters.T_SL=cgmli::kinematics::Transformation(T_SL);
+  const auto td=calibrationNode["td_lidar_s"];
+  if(!td.empty()) {
+    if(!td.isReal() && !td.isInt()) return false;
+    lidarParameters.td_lidar_s=double(td);
+    if(!std::isfinite(lidarParameters.td_lidar_s) || std::abs(lidarParameters.td_lidar_s)>1.0) return false;
+  }
+  const auto capacity=calibrationNode["point_ring_capacity"];
+  if(!capacity.empty()) {
+    if(!capacity.isInt() || int(capacity)<=0) return false;
+    lidarParameters.point_ring_capacity=size_t(int(capacity));
+  }
+  const auto elevation=calibrationNode["elevation_resolution_angle"],azimuth=calibrationNode["azimuth_resolution_angle"];
+  if(!elevation.empty()) lidarParameters.elevation_resolution_angle=float(elevation);
+  if(!azimuth.empty()) lidarParameters.azimuth_resolution_angle=float(azimuth);
+  const auto optionalPositive=[](const cv::FileNode& parent,const char* key,double& value) {
+    const auto node=parent[key];
+    if(node.empty()) return true;
+    if(!node.isInt() && !node.isReal()) return false;
+    value=double(node);
+    return std::isfinite(value) && value>0;
+  };
+  const auto maxPoints=calibrationNode["max_plane_points"];
+  if(!maxPoints.empty()) {
+    if(!maxPoints.isInt() || int(maxPoints)<16 || int(maxPoints)>1000) return false;
+    lidarParameters.max_plane_points=int(maxPoints);
+  }
+  if(!optionalPositive(calibrationNode,"voxel_size_m",lidarParameters.voxel_size_m)
+      || !optionalPositive(calibrationNode,"plane_search_radius_min_m",lidarParameters.plane_search_radius_min_m)
+      || !optionalPositive(calibrationNode,"plane_search_radius_max_m",lidarParameters.plane_search_radius_max_m)
+      || !optionalPositive(calibrationNode,"point_plane_sigma_m",lidarParameters.point_plane_sigma_m)
+      || !optionalPositive(calibrationNode,"voxel_allowed_error_m",lidarParameters.voxel_allowed_error_m)
+      || !optionalPositive(calibrationNode,"plane_max_eigenvalue_m2",lidarParameters.plane_max_eigenvalue_m2)
+      || !optionalPositive(calibrationNode,"plane_max_eigenvalue_ratio",lidarParameters.plane_max_eigenvalue_ratio)
+      || !optionalPositive(calibrationNode,"bootstrap_static_duration_s",lidarParameters.bootstrap_static_duration_s)
+      || !optionalPositive(calibrationNode,"map_radius_m",lidarParameters.map_radius_m)
+      || !optionalPositive(calibrationNode,"lidar_range_sigma_m",lidarParameters.lidar_range_sigma_m)
+      || !optionalPositive(calibrationNode,"lidar_angle_sigma_rad",lidarParameters.lidar_angle_sigma_rad)
+      || !optionalPositive(calibrationNode,"map_uncertainty_floor_m",lidarParameters.map_uncertainty_floor_m)
+      || !optionalPositive(calibrationNode,"map_motion_error_limit_m",lidarParameters.map_motion_error_limit_m)
+      || !optionalPositive(calibrationNode,"nis_threshold",lidarParameters.nis_threshold)) return false;
+  const auto level=calibrationNode["voxel_max_level"],voxelCapacity=calibrationNode["voxel_initial_capacity"];
+  const auto planeMinimum=calibrationNode["plane_min_points"];
+  if(!planeMinimum.empty()) {
+    if(!planeMinimum.isInt()||int(planeMinimum)<6)return false;
+    lidarParameters.plane_min_points=int(planeMinimum);
+  }
+  if(lidarParameters.plane_max_eigenvalue_ratio>=1||lidarParameters.bootstrap_static_duration_s<0.5)return false;
+  if(!level.empty()) {
+    if(!level.isInt()||int(level)<0||int(level)>3) return false;
+    lidarParameters.voxel_max_level=int(level);
+  }
+  if(!voxelCapacity.empty()) {
+    if(!voxelCapacity.isInt()||int(voxelCapacity)<16) return false;
+    lidarParameters.voxel_initial_capacity=int(voxelCapacity);
+  }
+  const auto rangeRatio=calibrationNode["plane_search_range_ratio"];
+  if(!rangeRatio.empty()) {
+    if(!rangeRatio.isInt() && !rangeRatio.isReal()) return false;
+    lidarParameters.plane_search_range_ratio=double(rangeRatio);
+  }
+  if(!std::isfinite(lidarParameters.plane_search_range_ratio) || lidarParameters.plane_search_range_ratio<0
+      || lidarParameters.plane_search_radius_max_m<lidarParameters.plane_search_radius_min_m
+      || lidarParameters.plane_search_radius_max_m>1.5) return false;
+  if(!calibrationNode["enforce_full_rank_for_mapping"].empty())
+    parseEntry(calibrationNode,"enforce_full_rank_for_mapping",lidarParameters.enforce_full_rank_for_mapping);
+  const auto online=calibrationNode["online_calibration"];
+  auto& p=lidarParameters.online_calibration;
+  if(!online.empty()) {
+    if(!online.isMap()) return false;
+    if(!online["do_extrinsics"].empty()) parseEntry(online,"do_extrinsics",p.do_extrinsics);
+    if(!online["estimate_translation"].empty()) parseEntry(online,"estimate_translation",p.estimate_translation);
+    if(!online["estimate_td_lidar"].empty()) parseEntry(online,"estimate_td_lidar",p.estimate_td_lidar);
+    if(!optionalPositive(online,"sigma_rotation_rad",p.sigma_rotation_rad)
+        || !optionalPositive(online,"sigma_translation_m",p.sigma_translation_m)
+        || !optionalPositive(online,"sigma_td_lidar_s",p.sigma_td_lidar_s)
+        || !optionalPositive(online,"max_td_deviation_s",p.max_td_deviation_s)) return false;
+  }
+  if(p.estimate_td_lidar && (p.max_td_deviation_s>0.02 || std::abs(lidarParameters.td_lidar_s)+p.max_td_deviation_s>1)) return false;
   return true;
 }
 

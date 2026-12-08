@@ -133,11 +133,12 @@ namespace cgmli {
             if (!f.cost || f.cost->num_residuals() <= 0 || f.keys.empty()
                 || f.keys.size() != f.cost->parameter_block_sizes().size() || !(f.nisThreshold > 0)
                 || f.kind == FactorKind::Marginalization) return reject("invalid factor contract");
-            if(f.imuReplay && (f.kind!=FactorKind::Imu || f.keys.size()!=4 || f.cost->num_residuals()!=15
+            if(f.imuReplay && (f.kind!=FactorKind::Imu || f.keys.size()!=(f.imuReplay->parameters && f.imuReplay->parameters->estimate_gravity_direction?5u:4u) || f.cost->num_residuals()!=15
                 || f.keys[0].kind!=BlockKind::Pose || f.keys[1].kind!=BlockKind::SpeedBias
                 || f.keys[2].kind!=BlockKind::Pose || f.keys[3].kind!=BlockKind::SpeedBias
                 || f.keys[0].id!=f.keys[1].id || f.keys[2].id!=f.keys[3].id
                 || !f.imuReplay->parameters || f.imuReplay->samples.size()<2
+                || (f.imuReplay->parameters->estimate_gravity_direction && f.keys.back()!=BlockKey::gravityDirection())
                 || f.imuReplay->end<=f.imuReplay->start))
                 return reject("invalid native IMU layout");
             if(!f.solveEnabled && !f.imuReplay) return reject("only native IMU intervals may be suppressed");
@@ -199,7 +200,7 @@ namespace cgmli {
             const bool invalidated=(v==SensorHealth::Invalid && e->second.visual!=SensorHealth::Invalid)
                 || (l==SensorHealth::Invalid && e->second.lidar!=SensorHealth::Invalid);
             e->second.visual = v; e->second.lidar = l;
-            if (v == SensorHealth::Invalid && l == SensorHealth::Invalid) e->second.keyframe = false;
+            if (v == SensorHealth::Invalid && l == SensorHealth::Invalid) (void)setKeyframe(id,false);
             // Valid/degraded updates cannot invalidate a live measurement. In
             // particular the unused LiDAR remaining Invalid needs no graph scan.
             if(invalidated) for (auto& item : graph_.factors) {
@@ -213,6 +214,9 @@ namespace cgmli {
         bool SlidingWindowManager::setKeyframe(StateId id, bool keyframe) {
             auto e = frames_.epochs_.find(id); if (e == frames_.epochs_.end()) return false;
             if (keyframe && e->second.visual == SensorHealth::Invalid && e->second.lidar == SensorHealth::Invalid) return false;
+            if(options_.vinsLandmarkMigration && e->second.keyframe && !keyframe)
+                for(const auto& item:landmarks_.landmarks_)
+                    if(item.second.initialized && item.second.anchor.frameId==id.value())return false;
             e->second.keyframe = keyframe; return true;
         }
         MarginalizationPolicy SlidingWindowManager::choosePolicy() const {
@@ -235,7 +239,9 @@ namespace cgmli {
             const auto interval=[](const FactorRecord& factor,const EpochNode& from,const EpochNode& to) {
                 return factor.solveEnabled && factor.imuReplay && factor.imuReplay->completeSamples
                     && factor.imuReplay->start==from.timestamp && factor.imuReplay->end==to.timestamp
-                    && factor.keys.size()==4 && factor.keys.front()==BlockKey::pose(from.id)
+                    && factor.imuReplay->parameters
+                    && factor.keys.size()==(factor.imuReplay->parameters->estimate_gravity_direction?5u:4u)
+                    && factor.keys.front()==BlockKey::pose(from.id)
                     && factor.keys[2]==BlockKey::pose(to.id);
             };
             bool incoming=false,outgoing=false;
@@ -258,6 +264,8 @@ namespace cgmli {
             s.id = id; s.timestamp = e->second.timestamp; s.visual = e->second.visual; s.lidar = e->second.lidar; s.keyframe = e->second.keyframe;
             s.T_WB = blockPose(graph_.blocks.at(BlockKey::pose(id)));
             s.speedBias = graph_.blocks.at(BlockKey::speedBias(id)).value;
+            const auto gravity=graph_.blocks.find(BlockKey::gravityDirection());
+            if(gravity!=graph_.blocks.end()) s.gravityDirection=gravity->second.value;
             return s;
         }
         bool SlidingWindowManager::prepareEviction(MarginalizationReport& out,BackendGraph& graph,
@@ -341,6 +349,9 @@ namespace cgmli {
                     landmark.anchor=surviving.front(); landmark.anchorBearing=store.find(landmark.anchor)->bearing;
                     ++out.movedSeeds; continue;
                 }
+                // VINS-style mature depths are migrated only AFTER their old
+                // visual costs/rho have been eliminated, never by editing a prior column.
+                if(options_.vinsLandmarkMigration) continue;
                 if(!redundant && options_.preserveOldestVisualInformation) continue;
                 if(priorKeys.count(rho)) { reasons[item.first]="historical_prior_coupled"; continue; }
                 if(!eligible) { reasons[item.first]="absorbed_or_time_varying_anchor"; continue; }
@@ -460,7 +471,7 @@ namespace cgmli {
             // for joint elimination of the outgoing state and incident ranges.
             const auto outgoing=store.inFrame(out.removed);
             for(const auto& key:outgoing) {
-                if(!redundant && options_.preserveOldestVisualInformation) continue;
+                if(!redundant && options_.preserveOldestVisualInformation && !options_.vinsLandmarkMigration) continue;
                 const auto& observation=*store.find(key);
                 if(store.landmarks_.at(observation.landmark).anchor.frameId==out.removed.value()) continue;
                 if(observation.use==ObservationUse::LiveFactor) {
@@ -483,6 +494,13 @@ namespace cgmli {
         bool SlidingWindowManager::promotionWouldBeMarginalized(const KeypointIdentifier& anchor,
             const std::vector<KeypointIdentifier>& support) const {
             if(!needsMarginalization()) return false;
+            if(options_.vinsLandmarkMigration) {
+                const auto outgoing=choosePolicy()==MarginalizationPolicy::MARGIN_OLD?order_.front():order_[size()-2];
+                std::set<KeypointIdentifier> surviving;
+                for(const auto& key:support) if(key.frameId!=outgoing.value()&&!landmarks_.consumed(key))surviving.insert(key);
+                return surviving.size()<2;
+            }
+
             const auto policy=choosePolicy();
             const auto outgoing=policy==MarginalizationPolicy::MARGIN_OLD?order_.front():order_[size()-2];
             if(anchor.frameId==outgoing.value()) return true;
@@ -581,8 +599,32 @@ namespace cgmli {
                 }
             }
             std::map<LandmarkId,std::string> reanchorReasons;
-            if(policy==MarginalizationPolicy::MARGIN_OLD
+            if(!options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD
                 && !reanchorOutgoing(out.removed,candidate,candidateLandmarks,out.reanchoredLandmarks,out.message,&reanchorReasons)) return out;
+            std::vector<LandmarkEstimate> migrationGeometry;
+            if(options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD) for(const auto& item:candidateLandmarks.landmarks_) {
+                if(!item.second.initialized||item.second.anchor.frameId!=out.removed.value())continue;
+                const auto& coordinate=candidate.blocks.at({BlockKind::Landmark,item.first.value()});
+                if(coordinate.constant||coordinate.lower.size()!=1||coordinate.upper.size()!=1
+                    ||coordinate.lower[0]!=options_.minInverseDepth||coordinate.upper[0]!=options_.maxInverseDepth) {
+                    // A caller's fixed/chart-specific constraint has no defined
+                    // transport to the fresh range. Retire it, never silently relax it.
+                    reanchorReasons[item.first]="vins_explicit_depth_constraint";continue;
+                }
+                LandmarkEstimate saved;saved.metadata=item.second;Eigen::Vector3d world;
+                if(!pointWorld(candidate,candidateLandmarks,item.first,world,out.message))return out;
+                saved.pointWorld=world;
+                for(const auto& key:candidateLandmarks.ofLandmark(item.first)) {
+                    const auto& view=*candidateLandmarks.find(key);
+                    if(key.frameId==out.removed.value()||candidateLandmarks.consumed(key)
+                        ||candidateFrames.epochs_.at(StateId(key.frameId)).visual==SensorHealth::Invalid)continue;
+                    const auto factor=candidate.factors.find(view.factorId);
+                    if(view.use==ObservationUse::TrackingOnly||(view.use==ObservationUse::LiveFactor
+                        &&factor!=candidate.factors.end()&&factor->second.participates()))saved.observations.push_back(view);
+                }
+                if(saved.observations.size()>=2)migrationGeometry.push_back(std::move(saved));
+                else reanchorReasons[item.first]="vins_insufficient_surviving_views";
+            }
             std::vector<FactorEvent> discarded;
             if(!prepareEviction(out,candidate,candidateLandmarks,candidateFrames,discarded,reanchorReasons,out.message)) return out;
             std::set<LandmarkId> outgoingTracks;
@@ -625,7 +667,7 @@ namespace cgmli {
             // Phase 2: ownership selects Pose, SpeedBias, and any tracks still anchored
             // to the victim. Global T_BR/T_BL/td blocks have no owner and survive.
             for (const auto& p : candidate.blocks) if (p.second.owner && *p.second.owner == out.removed) eliminate.insert(p.first);
-            if(policy==MarginalizationPolicy::MARGIN_OLD && options_.preserveOldestVisualInformation) {
+            if(!options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD && options_.preserveOldestVisualInformation) {
                 // Keep ALL outgoing visual evidence. Eliminate incident ranges
                 // too, so retained ranges do not become mutually coupled through
                 // the separator prior. SECOND_NEW still discards redundant views.
@@ -656,6 +698,22 @@ namespace cgmli {
             }
             // Unreanchored tracks are retired together with ALL live measurements, preserving pose/calibration
             // information through Schur, without reusing the same observations in a fresh track.
+            if(!options_.preserveLidarInformation) {
+                // The outgoing costs already participated in the accepted window solve.
+                // Discard only LiDAR costs incident to eliminated variables, on the
+                // private staging graph. Keep live-frame costs and the existing prior.
+                for(auto it=candidate.factors.begin();it!=candidate.factors.end();) {
+                    const auto& factor=it->second;
+                    const bool incident=std::any_of(factor.keys.begin(),factor.keys.end(),
+                        [&](const BlockKey& key) { return eliminate.count(key)!=0; });
+                    if(factor.kind==FactorKind::Lidar && factor.participates() && incident) {
+                        discarded.push_back({it->first,FactorKind::Lidar,FactorLifecycle::Rejected,
+                            "LiDAR information discarded at eviction: preserve_lidar_information=false"});
+                        ++out.discardedLidarFactors;
+                        it=candidate.factors.erase(it);
+                    } else ++it;
+                }
+            }
             auto result = marginalizer_.compute(candidate, eliminate);
             if (!result.success) { out.message = result.message; return out; }
             consumedEvents.reserve(result.consumed.size());
@@ -686,7 +744,9 @@ namespace cgmli {
                 } else ++it;
             }
             for (auto k : eliminate) candidate.blocks.erase(k);
-            if(policy==MarginalizationPolicy::MARGIN_OLD && options_.preserveOldestVisualInformation && options_.preserveSchurTrackIds) {
+            if(options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD
+                &&!migrateVinsDepths(migrationGeometry,out,candidate,candidateLandmarks,candidateFrames,out.message))return out;
+            if(!options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD && options_.preserveOldestVisualInformation && options_.preserveSchurTrackIds) {
                 for(auto key:eliminate) if(key.kind==BlockKind::Landmark) {
                     auto point=candidateLandmarks.landmarks_.find(LandmarkId(key.id));
                     if(point==candidateLandmarks.landmarks_.end()) continue;
@@ -734,7 +794,8 @@ namespace cgmli {
                 const auto found=candidateLandmarks.landmarks_.find(track);
                 if(found==candidateLandmarks.landmarks_.end()) continue;
                 const auto& item=*found;
-                const bool removedRange=item.second.initialized && eliminate.count({BlockKind::Landmark,item.first.value()});
+                const bool removedRange=item.second.initialized && eliminate.count({BlockKind::Landmark,item.first.value()})
+                    &&!candidate.blocks.count({BlockKind::Landmark,item.first.value()});
                 if(item.second.anchor.frameId!=out.removed.value() && !removedRange) continue;
                 retired.push_back(item.first);
                 if(removedRange && item.second.anchor.frameId!=out.removed.value()) {

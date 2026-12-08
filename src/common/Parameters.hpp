@@ -74,6 +74,15 @@ struct CameraParameters{
  * A simple struct to specify properties of an IMU.
  *
  */
+struct ZuptParameters {
+  bool enabled=true,require_visual_confirmation=false;
+  double duration_s=1.0;
+  double maximum_accel_std=0.5,maximum_gyro_std=0.05,maximum_mean_angular_speed=0.05;
+  double maximum_gravity_error=0.7;
+  int minimum_visual_tracks=30,minimum_tracks_per_camera=5;
+  double maximum_pixel_motion=2.0,minimum_static_fraction=0.8;
+  double velocity_sigma_mps=0.03;
+};
 struct ImuParameters{
 	EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   bool use; ///< Use the IMU at all?
@@ -89,8 +98,11 @@ struct ImuParameters{
   Eigen::Vector3d g0;  ///< Mean of the prior gyro bias.
   Eigen::Vector3d a0;  ///< Mean of the prior accelerometer bias.
   double g;  ///< Earth acceleration.
+  bool estimate_gravity_direction = false; ///< One persistent S2 direction, jointly marginalized with states.
+  double sigma_gravity_direction_rad = 0.1; ///< Initial direction prior; magnitude remains g.
   Eigen::Vector3d s_a; ///< Scale factor for accelerometer measurements
   double max_sample_gap = 0.05; ///< Maximum interval between physical IMU samples [s].
+  ZuptParameters zupt; ///< Runtime detection is separate from the strict two-second startup.
 };
 
 /**
@@ -140,12 +152,15 @@ struct EstimatorParameters {
   double visual_nis_threshold = 9.210340371976184; ///< Squared whitened 2D bearing residual.
   bool skip_pre_nis_when_tracking_healthy = true;
   bool lightweight_non_keyframes = false; ///< Refine the two newest VIO epochs before removing the penultimate frame.
+  bool lvio_force_margin_old = false; ///< Always retire the oldest state when the LVIO window overflows.
   bool lightweight_new_imu_nis_gate = false; ///< Gate the newest IMU edge after a lightweight solve.
   int max_consecutive_lightweight_frames = 4; ///< Zero prevents lightweight solves.
   bool parallel_marginalization_accumulation = true;
     double max_imu_interval_seconds = 10.0;
     bool incremental_imu = true;
     bool preserve_oldest_visual_information = true;
+    bool vins_landmark_migration = true; ///< VIO: marginalize old depth, migrate its value and rebuild window views.
+    bool preserve_lidar_information = true; ///< Retain outgoing LiDAR factors in the marginalization prior.
     bool backend_dense_schur = false; ///< Controlled alternative for the small pose/SB separator.
     bool cache_visual_pairs = true; ///< Solver-local camera-pair geometry cache, refreshed at every new point.
     std::string backend_visual_batch = "cpu"; ///< CPU, CUDA, hybrid, Schur, or audit path for visual optimization.
@@ -171,6 +186,7 @@ struct EstimatorParameters {
 struct OutputParameters {
     bool display_matches = false; ///< Enables feature, stereo, temporal, reprojection and accepted track-trail views.
     bool display_overhead = false; ///< Accepted local trajectory in XY/XZ; rendered on the visualization worker.
+    bool display_lidar = false; ///< Local LiDAR map and point-to-plane diagnostics in LIO/LVIO.
 };
 
 
@@ -178,14 +194,57 @@ struct OutputParameters {
 struct LidarParameters {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     cgmli::kinematics::Transformation T_SL;   ///< Transformation from LiDAR to sensor (IMU) frame.
-    float elevation_resolution_angle; ///< Resolution angle for the elevation of the LiDAR sensor
-    float azimuth_resolution_angle; ///< Resolution angle for the azimuth of the LiDAR sensor
+    float elevation_resolution_angle=0; ///< Optional for nonuniform LiDARs.
+    float azimuth_resolution_angle=0;
+    double td_lidar_s=0; ///< Fixed correction added to the raw point time.
+    size_t point_ring_capacity=500000;
+    double voxel_size_m=0.6;
+    int voxel_max_level=2; ///< Flat hash levels: s, s/2, s/4; no pointer octree.
+    int voxel_initial_capacity=4096; ///< Initial pool only; grows without a configured total-node ceiling.
+    double voxel_allowed_error_m=0.025;
+    int plane_min_points=6;
+    double plane_max_eigenvalue_m2=0.0025; ///< Absolute normal-direction variance, before noise subtraction.
+    double plane_max_eigenvalue_ratio=0.25; ///< Smallest / largest covariance eigenvalue.
+    double bootstrap_static_duration_s=0.5; ///< Continuous stationary full-cloud support before map publication.
+    double map_radius_m=100; ///< Spatial retention and raw scan selection; no temporal expiry.
+    double lidar_range_sigma_m=0.015, lidar_angle_sigma_rad=0.001;
+    double map_uncertainty_floor_m=0.015;
+    double map_motion_error_limit_m=0.03;
+    double plane_search_radius_min_m=0.3;
+    double plane_search_range_ratio=0.024; ///< Added radius per metre of raw LiDAR range.
+    double plane_search_radius_max_m=1.5;
+    double point_plane_sigma_m=0.06;
+    double nis_threshold=6.634896601;
+    int max_plane_points=160;
+    bool enforce_full_rank_for_mapping=true;
+    struct OnlineCalibration {
+        bool do_extrinsics=false;
+        bool estimate_translation=true;
+        bool estimate_td_lidar=false;
+        double sigma_rotation_rad=0.05;
+        double sigma_translation_m=0.05;
+        double sigma_td_lidar_s=0.005;
+        double max_td_deviation_s=0.015;
+        bool enabled() const { return do_extrinsics || estimate_td_lidar; }
+    } online_calibration;
 };
 
+enum class SlamMode { Vio, Lio, Lvio };
+inline bool usesVision(SlamMode mode) { return mode!=SlamMode::Lio; }
+inline bool usesLidar(SlamMode mode) { return mode!=SlamMode::Vio; }
+inline const char* slamModeName(SlamMode mode) {
+    switch(mode) {
+    case SlamMode::Vio: return "vio";
+    case SlamMode::Lio: return "lio";
+    case SlamMode::Lvio: return "lvio";
+    }
+    return "unknown";
+}
 
 /// @brief Struct to combine all parameters and settings.
 struct ViParameters {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  SlamMode mode=SlamMode::Vio;
   cgmli::cameras::NCameraSystem nCameraSystem;  ///< Camera extrinsics and intrinsics.
   CameraParameters camera; ///< Camera parameters.
   ImuParameters imu; ///< Imu parameters.

@@ -108,9 +108,12 @@ bool SlidingWindowManager::initializeLandmarkImpl(LandmarkId id,double rho,std::
     // Depth/gauge observability still has to come from real multi-view measurements
     // and initialization constraints supplied by the caller.
     auto point=landmarks_.landmarks_.find(id);
-    if(point==landmarks_.landmarks_.end() || point->second.initialized || !std::isfinite(rho) || rho<options_.minInverseDepth
+    if(point==landmarks_.landmarks_.end() || point->second.initialized || !std::isfinite(rho) || rho<options_.minInverseDepth || rho>options_.maxInverseDepth
         || !graph_.blocks.count({BlockKind::CameraExtrinsic,0})) {
         error="invalid seed/rho or global rig calibration missing"; return false;
+    }
+    if(options_.vinsLandmarkMigration && !frames_.epochs_.at(StateId(point->second.anchor.frameId)).keyframe) {
+        error="mature depth requires a keyframe anchor in VINS migration mode"; return false;
     }
     const BlockKey key{BlockKind::Landmark,id.value()};
     if(graph_.blocks.count(key)) { error="landmark parameter already exists"; return false; }
@@ -120,6 +123,7 @@ bool SlidingWindowManager::initializeLandmarkImpl(LandmarkId id,double rho,std::
     }
     auto block=ParameterBlock::euclidean(key,Eigen::VectorXd::Constant(1,rho),StateId(point->second.anchor.frameId));
     block.lower=Eigen::VectorXd::Constant(1,options_.minInverseDepth);
+    block.upper=Eigen::VectorXd::Constant(1,options_.maxInverseDepth);
     graph_.blocks.emplace(key,std::move(block)); point->second.initialized=true;
     ++point->second.initializationCount;
     point->second.lastInitializedFrame=order_.back().value();
@@ -326,7 +330,7 @@ bool SlidingWindowManager::valid(std::string& error) const {
         if(item.first.kind==BlockKind::Landmark) {
             auto record=landmarks_.find(LandmarkId(item.first.id));
             if(!record || !record->initialized || !item.second.owner || item.second.owner->value()!=record->anchor.frameId
-                || item.second.value.size()!=1 || item.second.manifold || item.second.value[0]<options_.minInverseDepth) {
+                || item.second.value.size()!=1 || item.second.manifold || item.second.value[0]<options_.minInverseDepth || item.second.value[0]>options_.maxInverseDepth) {
                 error="landmark metadata/rho/anchor owner mismatch"; return false;
             }
         }

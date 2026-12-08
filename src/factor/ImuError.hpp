@@ -25,8 +25,10 @@ namespace ceres {
 /// covariance of the mean or the optimizer's residual covariance.
 struct ImuStationarityOptions {
   size_t minimumSamples=10;
-  double minimumDuration=0.4,maximumSampleGap=0.05;
+  double minimumDuration=2.0,maximumSampleGap=0.05;
   double maximumAccelStd=0.5,maximumGyroStd=0.05,maximumMeanAngularSpeed=0.05;
+  double subwindowDuration=0.5,subwindowStep=0.25;
+  double maximumSubwindowAccelMeanDifference=0.10,maximumSubwindowGyroMeanDifference=0.01;
   double gravity=9.81,maximumGravityError=0.7;
   Eigen::Vector3d accelBias=Eigen::Vector3d::Zero(),gyroBiasPrior=Eigen::Vector3d::Zero();
 };
@@ -34,6 +36,9 @@ struct ImuStationarityStatistics {
   Eigen::Vector3d meanAccel=Eigen::Vector3d::Zero(),meanGyro=Eigen::Vector3d::Zero();
   Eigen::Matrix3d accelCovariance=Eigen::Matrix3d::Zero(),gyroCovariance=Eigen::Matrix3d::Zero();
   double accelStd=0,gyroStd=0,duration=0,meanAngularSpeed=0,gravityError=0;
+  double maxSubwindowAccelStd=0,maxSubwindowGyroStd=0;
+  double maxSubwindowAccelMeanDifference=0,maxSubwindowGyroMeanDifference=0;
+  size_t subwindows=0;
   size_t samples=0;
   std::string reason;
 };
@@ -248,6 +253,12 @@ class ImuError :
   bool EvaluateWithMinimalJacobians(double const* const * parameters,
                                     double* residuals, double** jacobians,
                                     double** jacobiansMinimal) const override final;
+
+  /// Same frozen preintegration/whitening, with an explicit world gravity
+  /// compensation vector. gravityJacobian is row-major 15x3, in m/s^2 units.
+  bool EvaluateWithGravityVector(double const* const* parameters,double* residuals,
+                                double** jacobians,double** jacobiansMinimal,
+                                const Eigen::Vector3d& gravityVector,double* gravityJacobian) const;
 
   /**
    * @brief This evaluates the cost and additionally computes

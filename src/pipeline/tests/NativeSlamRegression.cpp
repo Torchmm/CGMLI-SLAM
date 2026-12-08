@@ -1,3 +1,5 @@
+#include <pipeline/RuntimeStationarity.hpp>
+#define CGMLI_HAS_RUNTIME_ZUPT 1
 // Standalone numerical/integration regressions. Not compiled or executed by the
 // static-only workflow; register a dedicated test target before running these.
 #include <debug/ModuleDebug.hpp>
@@ -24,8 +26,34 @@
 
 namespace cgmli {
 struct ThreadedSlamRegressionAccess {
+    static bool okvisUsesFrontendSupportPolicy(ThreadedSlam& slam) {
+        const StateId id(1);slam.pendingFrame_=std::make_shared<MultiFrame>(slam.parameters_.nCameraSystem,Time(1,0),1);
+        backend::BackendGraph graph;
+        graph.blocks.emplace(backend::BlockKey::pose(id),backend::ParameterBlock::pose(backend::BlockKey::pose(id),kinematics::Transformation(),id));
+        graph.blocks.emplace(backend::BlockKey::speedBias(id),backend::ParameterBlock::euclidean(backend::BlockKey::speedBias(id),Eigen::Matrix<double,9,1>::Zero(),id));
+        slam.pendingAssociation_.trackingAccepted=true;slam.pendingVisualLandmarks_=20;
+        // Eight independent surviving landmarks satisfy the selected tracking
+        // policy, but must still fail the legacy ten-map-landmark policy.
+        for(uint64_t n=1;n<=8;++n) {
+            backend::FactorRecord factor;factor.id=n;factor.kind=backend::FactorKind::Visual;
+            factor.sensorEpoch=id;factor.lifecycle=backend::FactorLifecycle::Active;
+            factor.keys.push_back({backend::BlockKind::Landmark,n});graph.factors.emplace(n,std::move(factor));
+        }
+        std::string error;slam.pendingAssociation_.okvisTracking=false;
+        const bool legacyRejected=!slam.validateSolution(graph,error);
+        slam.pendingAssociation_.okvisTracking=true;error.clear();
+        return legacyRejected&&slam.validateSolution(graph,error);
+    }
+    static double imuHistorySeconds(const ThreadedSlam& slam) {
+        return slam.imuBuffer_.size()<2?0:(slam.imuBuffer_.back().timeStamp-slam.imuBuffer_.front().timeStamp).toSec();
+    }
     static bool finish(ThreadedSlam& slam) { return slam.waitForOptimization(); }
-    static bool takeImages(ThreadedSlam& slam,std::vector<CameraMeasurement>& packet) { return slam.cameraQueue_.PopNonBlocking(&packet); }
+    static bool takeImages(ThreadedSlam& slam,std::vector<CameraMeasurement>& packet) {
+        ThreadedSlam::EpochInput epoch;
+        if(!slam.epochQueue_.PopNonBlocking(&epoch)) return false;
+        packet=std::move(epoch.cameras);
+        return true;
+    }
     static bool calibrationRetryKeepsEligibleBlocks() {
         using backend::BlockKind;
         ThreadedSlam::CameraCalibrationDecision joint;
@@ -107,6 +135,7 @@ struct ThreadedSlamRegressionAccess {
 
 using namespace cgmli;
 namespace {
+
 void require(bool value,const char* reason) { if(!value) throw std::runtime_error(reason); }
 Time timeAt(double seconds) { Time t; t.fromSec(seconds); return t; }
 ViParameters parameters() {
@@ -121,7 +150,7 @@ ViParameters parameters() {
     p.frontend.max_num_keypoints=200; p.frontend.orb_pyramid_levels=1;
     p.estimator.window_size=3; p.estimator.realtime_max_iterations=6;
     p.estimator.realtime_num_threads=1; p.estimator.full_graph_num_threads=1; p.estimator.full_graph_iterations=10;
-    return p;
+    p.imu.zupt.enabled=false; return p;
 }
 ImuMeasurementDeque samples(double end) {
     ImuMeasurementDeque data;
@@ -186,9 +215,12 @@ void featureDebugSnapshotsAndRendering() {
     require(!ViVisualizer::drawFeatureDebug(data).at("03 Temporal Matches").empty(),"missing reference images and invalid diagnostic indices must not crash rendering");
     require(cv::countNonZero(data.current->cameras[0].image)==160*160,"rendering must not paint into cached input thumbnails");
     ViVisualizer::VisualizationData accepted;
-    accepted.acceptedFrame=2; accepted.currentFrames=backend::FrameStore::copyMeasurements(current,true);
-    accepted.currentFrames->setLandmarkId(0,0,42);
-    accepted.currentFrames->setLandmark(0,0,Eigen::Vector4d(0,0,4,1),true);
+    auto acceptedFrame=backend::FrameStore::copyMeasurements(current,true);
+    acceptedFrame->setLandmarkId(0,0,42);
+    acceptedFrame->setLandmark(0,0,Eigen::Vector4d(0,0,4,1),true);
+    accepted.acceptedFrame=2; accepted.currentFrames=acceptedFrame;
+    for(size_t c=0;c<acceptedFrame->numFrames();++c) accepted.T_SCi.push_back(*p.nCameraSystem.T_SC(c));
+    accepted.featureDebug=std::make_shared<const ViVisualizer::FeatureDebugData>(data);
     accepted.trajectory={{1,Eigen::Vector3d::Zero(),true},{2,Eigen::Vector3d(1,0.2,0.1),false}};
     accepted.window=accepted.trajectory;
     accepted.trackLifecycles.emplace(42,ViVisualizer::VisualizationData::TrackLifecycle{2,3,1,2});
@@ -197,6 +229,9 @@ void featureDebugSnapshotsAndRendering() {
     const auto trajectory=ViVisualizer::drawTrajectory(accepted),tracks=visualizer.drawTrackTrails(accepted);
     require(!trajectory.empty() && !tracks.empty(),"accepted trajectory and identity trails render");
     require(cv::norm(untouched,accepted.currentFrames->image(0),cv::NORM_INF)==0,"trail rendering cannot modify input image");
+    const auto desktopViews=visualizer.drawFeatureTrackImages(accepted);
+    require(desktopViews.size()==accepted.currentFrames->numFrames() && !desktopViews.front().empty(),
+        "desktop output renders each camera's accepted feature tracks");
     debug::saveImage("accepted_trajectory.png",trajectory); debug::saveImage("accepted_feature_tracks.png",tracks);
 }
 class CalibrationReaderProbe : public ViParametersReader {
@@ -245,11 +280,11 @@ void failedSolveRollbackPreservesNextFrame() {
             if(state.id.value()==2) publishedRejected=true;
             latest=state.id.value(); ++count;
         });
-        for(const auto& m:samples(1.0)) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue rollback IMU");
+        for(const auto& m:samples(3.0)) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue rollback IMU");
         cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128));
-        require(slam.addImages(timeAt(0.5),{{0,blank},{1,blank}}) && slam.processFrame(),"stage accepted reference");
+        require(slam.addImages(timeAt(2.5),{{0,blank},{1,blank}}) && slam.processFrame(),"stage accepted reference");
         require(ThreadedSlamRegressionAccess::finish(slam),"commit reference before injected failure");
-        ThreadedSlamRegressionAccess::injectFailingFrameAndPrepareNext(slam,timeAt(0.55),timeAt(0.6),blank);
+        ThreadedSlamRegressionAccess::injectFailingFrameAndPrepareNext(slam,timeAt(2.55),timeAt(2.6),blank);
         for(int attempt=0;attempt<retries;++attempt) {
             require(!slam.processFrame() && slam.hasPendingImages(),"retryable rejection preserves extracted next frame");
             require(slam.processFrame(),"launch a bounded retry");
@@ -262,16 +297,16 @@ void failedSolveRollbackPreservesNextFrame() {
     }
 }
 void imuGapStopsCurrentSegment() {
-    auto p=parameters(); auto data=samples(1.0);
-    data.erase(std::remove_if(data.begin(),data.end(),[](const auto& m){return m.timeStamp>timeAt(0.6) && m.timeStamp<timeAt(0.7);}),data.end());
+    auto p=parameters(); auto data=samples(3.0);
+    data.erase(std::remove_if(data.begin(),data.end(),[](const auto& m){return m.timeStamp>timeAt(2.6) && m.timeStamp<timeAt(2.7);}),data.end());
     ThreadedSlam slam(p,""); slam.setBlocking(true);
     for(const auto& m:data) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue gap test IMU");
     cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128));
-    require(slam.addImages(timeAt(0.5),{{0,blank},{1,blank}}) && slam.processFrame(),"initialize before physical gap");
+    require(slam.addImages(timeAt(2.5),{{0,blank},{1,blank}}) && slam.processFrame(),"initialize before physical gap");
     require(ThreadedSlamRegressionAccess::finish(slam),"accept pre-gap estimate");
-    require(slam.addImages(timeAt(0.75),{{0,blank},{1,blank}}),"enqueue image after gap");
+    require(slam.addImages(timeAt(2.75),{{0,blank},{1,blank}}),"enqueue image after gap");
     require(!slam.processFrame() && slam.hasFatalError(),"physical gap terminates the current segment explicitly");
-    require(!slam.addImages(timeAt(0.8),{{0,blank}}),"faulted segment rejects further input");
+    require(!slam.addImages(timeAt(2.8),{{0,blank}}),"faulted segment rejects further input");
     slam.stopThreading();
 }
 void eucmBackProjectionJacobian() {
@@ -289,7 +324,7 @@ void eucmBackProjectionJacobian() {
     }
 }
 void stationaryPoseEntryRejectsMotion() {
-    const auto data=samples(0.5);
+    const auto data=samples(2.0);
     cgmli::ceres::ImuStationarityOptions options;
     cgmli::ceres::ImuStationarityStatistics statistics;
     const kinematics::Transformation original(Eigen::Vector3d(1,2,3),
@@ -345,9 +380,9 @@ void stationaryPoseEntryRejectsMotion() {
     debug::recordError("calibrated_stationary_gravity_error",(pose.C()-Eigen::Matrix3d::Identity()).norm(),1e-12);
 }
 void stationaryInitializationAndAtomicFailure() {
-    const auto p=parameters(); const auto data=samples(1.0);
+    const auto p=parameters(); const auto data=samples(3.0);
     kinematics::Transformation pose; SpeedAndBias sb=SpeedAndBias::Zero(); std::string error;
-    require(factor::initializeImu(data,p.imu,timeAt(0.5),pose,sb,error),"stationary initialization");
+    require(factor::initializeImu(data,p.imu,timeAt(2.5),pose,sb,error),"stationary initialization");
     require((pose.C()-Eigen::Matrix3d::Identity()).norm()<1e-12,"parallel gravity must remain finite and aligned");
     debug::recordError("stationary_gravity_rotation_error",(pose.C()-Eigen::Matrix3d::Identity()).norm(),1e-12);
     auto init=debug::artifactFile("initial_state.csv");
@@ -360,7 +395,7 @@ void stationaryInitializationAndAtomicFailure() {
     require(!factor::propagateImu({},p.imu,pose,sb,timeAt(0.5),timeAt(0.6)),"missing IMU rejected");
     require((pose.T()-originalPose.T()).norm()==0 && (sb-originalSb).norm()==0,"propagation failure is atomic");
     auto moving=data; for(size_t i=0;i<moving.size();++i) moving[i].measurement.gyroscopes.x()=i%2?1.0:-1.0;
-    require(!factor::initializeImu(moving,p.imu,timeAt(0.5),pose,sb,error),"moving startup cannot claim zero velocity");
+    require(!factor::initializeImu(moving,p.imu,timeAt(2.5),pose,sb,error),"moving startup cannot claim zero velocity");
     require((pose.T()-originalPose.T()).norm()==0 && (sb-originalSb).norm()==0,"moving initialization preserves both pose and speed/bias");
 }
 void nativeSecondNewestImuReplay() {
@@ -802,30 +837,45 @@ void nativePipelineImuWindowAndHistory() {
     // Cover both explicit per-frame draining and continuous submission. In the
     // latter schedule the next image is available while the preceding backend
     // worker is still joinable; every input must survive window eviction/EOF.
+    struct SnapshotOutput final : ViVisualizer::Output {
+        uint64_t frame=0;
+        std::optional<Time> stamp;
+        std::shared_ptr<const MapPointVector> points;
+        bool desktopData=false;
+        void present(const ViVisualizer::VisualizationData& data) override {
+            frame=data.acceptedFrame; stamp=data.timestamp; points=data.activeMap;
+            desktopData=bool(data.currentFrames) || bool(data.featureDebug);
+        }
+    };
     for (const bool drainEachFrame : {false, true}) {
         auto p=parameters(); std::atomic<int> count{0}; std::atomic<uint64_t> latest{0};
         auto trace=debug::artifactFile(drainEachFrame?"stationary_tracking_drained.csv":"stationary_tracking_async.csv");
         if(trace) trace<<"frame,timestamp_ns,x,y,z,speed_mps,quality\n";
         std::mutex traceMutex; double maximumSpeed=0;
-        ThreadedSlam slam(p,""); slam.setBlocking(true);
-        slam.setOptimisedGraphCallback([&](const State& state,const TrackingState& tracking,std::shared_ptr<const AlignedMap<StateId,State>> updates,std::shared_ptr<const MapPointVector>) {
+        const auto visualization=std::make_shared<SnapshotOutput>();
+        std::shared_ptr<const MapPointVector> latestPoints;
+        ThreadedSlam slam(p,"",visualization); slam.setBlocking(true);
+        slam.setOptimisedGraphCallback([&](const State& state,const TrackingState& tracking,std::shared_ptr<const AlignedMap<StateId,State>> updates,std::shared_ptr<const MapPointVector> points) {
             require(state.T_WS.T().allFinite() && state.v_W.norm()<0.05,"stationary IMU-only state remains finite");
             {
                 std::lock_guard<std::mutex> lock(traceMutex); maximumSpeed=std::max(maximumSpeed,state.v_W.norm());
                 if(trace) trace<<state.id.value()<<','<<state.timestamp.toNSec()<<','<<state.T_WS.r().x()<<','<<state.T_WS.r().y()<<','<<state.T_WS.r().z()
                     <<','<<state.v_W.norm()<<','<<int(tracking.trackingQuality)<<'\n';
             }
-            require(updates->count(state.id),"state and revision agree"); latest=state.id.value(); ++count;
+            require(updates->count(state.id),"state and revision agree"); latest=state.id.value(); latestPoints=std::move(points); ++count;
         });
-        for(const auto& m:samples(1.4)) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue IMU");
+        for(const auto& m:samples(3.4)) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue IMU");
         cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128));
         for(int i=0;i<10;++i) {
-            require(slam.addImages(timeAt(0.5+i*0.05),{{0,blank},{1,blank}}),"enqueue image");
+            require(slam.addImages(timeAt(2.5+i*0.05),{{0,blank},{1,blank}}),"enqueue image");
             require(slam.processFrame(),"stage native state");
             require(!slam.hasPendingImages(),"consumed input does not wait for backend completion");
             if (drainEachFrame) slam.processFrame();
         }
         slam.stopThreading(); require(count.load()==10 && latest.load()==10,"window eviction does not suppress trajectory output");
+        require(visualization->frame==10 && visualization->stamp==timeAt(2.95)
+            && visualization->points && visualization->points==latestPoints && !visualization->desktopData,
+            "a headless visualization sink receives the accepted timestamp and map without desktop image data");
         debug::recordError(drainEachFrame?"stationary_speed_drained":"stationary_speed_async",maximumSpeed,0.05);
         require(!slam.hasPendingWork(),"successful stop drains worker and prepared frame");
     }
@@ -910,9 +960,148 @@ void historicalLoopClosesMetricDrift() {
     require(closed,"historical ORB/GP3P candidate must pass temporal consistency and close a loop");
     require(graph.estimates().back().T_WB.r().norm()<0.1,"independent pose graph corrects the injected metric drift");
 }
+void okvisBackendKeepsChosenSupportPolicy() {
+    auto p=parameters();ThreadedSlam slam(p,"");
+    require(ThreadedSlamRegressionAccess::okvisUsesFrontendSupportPolicy(slam),
+        "OKVIS tracking must use its own certified frontend support policy, retaining the legacy gate for legacy tracking");
+}
+void optimizedDepthKeepsFrontendDomain() {
+    auto p=parameters();ViSlamBackend estimator;std::string error;
+    require(estimator.initializeRig(p.nCameraSystem,kinematics::Transformation(),error),"depth domain rig");
+    backend::StateEstimate s;s.id=StateId(1);s.timestamp=timeAt(1);s.keyframe=true;s.visual=backend::SensorHealth::Valid;
+    MultiFrame frame(p.nCameraSystem,s.timestamp,1);
+    frame.resetKeypoints(0,{cv::KeyPoint(80,80,8)});frame.resetDescriptors(0,cv::Mat::zeros(1,32,CV_8UC1));
+    require(estimator.addStates(frame,s,samples(2),error),"depth domain frame");
+    require(!estimator.addLandmark(LandmarkId(1),KeypointIdentifier(1,0,0),10000,error),"sub-millimeter initialization must be rejected");
+    require(estimator.addLandmark(LandmarkId(1),KeypointIdentifier(1,0,0),5,error),"valid depth initialization");
+    const auto& block=estimator.window().graph().blocks.at({backend::BlockKind::Landmark,1});
+    require(block.upper.size()==1&&block.upper[0]<=20,"ongoing optimization must enforce the frontend 5cm minimum range");
+    auto graph=estimator.window().graph();auto target=block;target.lower.resize(0);target.upper.resize(0);target.value[0]=1000;
+    auto prior=backend::makeParameterPrior(target,Eigen::Matrix<double,1,1>::Identity());prior.id=999;prior.lifecycle=backend::FactorLifecycle::Active;
+    graph.factors.emplace(prior.id,prior);backend::BackendOptions options;options.maxIterations=20;options.maxSolverTimeSeconds=1;
+    const auto solved=backend::BackendOptimizer(options).optimize(graph);
+    if(!solved.accepted)throw std::runtime_error("bounded depth optimization: "+solved.message);
+    const double optimized=graph.blocks.at(block.key).value[0];
+    require(optimized<=20&&optimized>=19.9,"a cost pulling toward a millimeter point must stop at the minimum valid range");
+}
+void runtimeImuOnlyStationarity() {
+#ifdef CGMLI_HAS_RUNTIME_ZUPT
+    auto p=parameters();p.imu.zupt.enabled=true;auto imu=samples(3.0);const auto now=timeAt(2.5);
+    require(pipeline::detectRuntimeStationarity(imu,p.imu,now,nullptr,{}).stationary,
+        "quiet IMU must confirm zero velocity without visual history or mature map points");
+    pipeline::RuntimeVisualFrame old,current;old.timestamp=timeAt(1.5);old.cameraCount=2;
+    for(size_t camera=0;camera<2;++camera)for(uint64_t id=1;id<=25;++id)
+        old.tracks[{camera,id}]=Eigen::Vector2d(id*3,30);
+    current=old;current.timestamp=now;
+    for(auto& item:current.tracks)item.second.x()+=20;
+    require(pipeline::detectRuntimeStationarity(imu,p.imu,now,&current,{old}).stationary,
+        "visual ID displacement must not veto the default IMU-only decision");
+    p.imu.zupt.maximum_pixel_motion=0;p.imu.zupt.minimum_visual_tracks=0;
+    require(pipeline::detectRuntimeStationarity(imu,p.imu,now,nullptr,{}).stationary,
+        "unused visual thresholds must not invalidate IMU-only stationarity");
+    auto turning=imu;for(auto& m:turning)m.measurement.gyroscopes.x()=.2;
+    require(!pipeline::detectRuntimeStationarity(turning,p.imu,now,nullptr,{}).stationary,
+        "IMU-only detection must continue rejecting sustained rotation");
+    auto gapped=imu;gapped.erase(std::remove_if(gapped.begin(),gapped.end(),[](const auto& m){return m.timeStamp>timeAt(2.1)&&m.timeStamp<timeAt(2.2);}),gapped.end());
+    require(!pipeline::detectRuntimeStationarity(gapped,p.imu,now,nullptr,{}).stationary,
+        "IMU-only detection must continue rejecting uncovered intervals");
+#else
+    require(false,"runtime IMU-only stationary detector is not implemented");
+#endif
+}
+void runtimeStationarityAndMotionGuards() {
+#ifdef CGMLI_HAS_RUNTIME_ZUPT
+    auto p=parameters();p.imu.zupt.enabled=true;p.imu.zupt.require_visual_confirmation=true;auto imu=samples(3.0);
+    pipeline::RuntimeVisualFrame old,current;old.timestamp=timeAt(1.5);old.cameraCount=2;
+    for(size_t camera=0;camera<2;++camera) for(uint64_t id=1;id<=25;++id)
+        old.tracks[{camera,id}]=Eigen::Vector2d(20+id*3,30+id*2);
+    current=old;current.timestamp=timeAt(2.5);
+    for(auto& item:current.tracks) item.second+=Eigen::Vector2d(.2,-.1);
+    std::deque<pipeline::RuntimeVisualFrame> history{old};
+    auto result=pipeline::detectRuntimeStationarity(imu,p.imu,current.timestamp,&current,history);
+    require(result.stationary,"quiet IMU and stable raw multi-camera tracks confirm zero velocity");
+    auto moving=current;for(auto& item:moving.tracks)item.second.x()+=8;
+    require(!pipeline::detectRuntimeStationarity(imu,p.imu,moving.timestamp,&moving,history).stationary,
+        "steady IMU cannot certify zero velocity when raw images translate");
+    auto mixedOld=old;mixedOld.cameraCount=4;auto mixed=current;mixed.cameraCount=4;
+    for(size_t camera=2;camera<4;++camera)for(uint64_t id=1;id<=100;++id) {
+        mixedOld.tracks[{camera,id}]=Eigen::Vector2d(id*2,30);
+        mixed.tracks[{camera,id}]=Eigen::Vector2d(id*2+8,30);
+    }
+    require(!pipeline::detectRuntimeStationarity(imu,p.imu,mixed.timestamp,&mixed,{mixedOld}).stationary,
+        "two quiet views must not discard moving evidence in better-supported cameras");
+    auto monoOld=old;monoOld.cameraCount=4;monoOld.activeCameraCount=1;monoOld.tracks.clear();
+    for(uint64_t id=1;id<=40;++id)monoOld.tracks[{2,id}]=Eigen::Vector2d(id*2,30);
+    auto mono=monoOld;mono.timestamp=current.timestamp;
+    require(pipeline::detectRuntimeStationarity(imu,p.imu,mono.timestamp,&mono,{monoOld}).stationary,
+        "inactive camera slots must not prevent supported monocular stationary detection");
+    auto turning=imu;for(auto& m:turning)m.measurement.gyroscopes.x()=.2;
+    require(!pipeline::detectRuntimeStationarity(turning,p.imu,current.timestamp,&current,history).stationary,
+        "constant angular motion fails even with zero gyro variance");
+    auto gapped=imu;gapped.erase(std::remove_if(gapped.begin(),gapped.end(),[](const auto& m){return m.timeStamp>timeAt(2.1)&&m.timeStamp<timeAt(2.2);}),gapped.end());
+    require(!pipeline::detectRuntimeStationarity(gapped,p.imu,current.timestamp,&current,history).stationary,
+        "IMU gaps invalidate runtime stationary evidence");
+    auto unsupported=current;unsupported.tracks.clear();
+    require(!pipeline::detectRuntimeStationarity(imu,p.imu,current.timestamp,&unsupported,history).stationary,
+        "missing visual evidence fails closed with default confirmation enabled");
+    auto recent=old;recent.timestamp=timeAt(2.4);
+    require(!pipeline::detectRuntimeStationarity(imu,p.imu,current.timestamp,&current,{recent}).stationary,
+        "a short visual baseline cannot replace continuous stationary support");
+#else
+    require(false,"runtime stationary detector with visual confirmation is not implemented");
+#endif
+}
+void runtimeZuptCorrectsDriftAndSurvivesEviction() {
+    auto p=parameters();backend::BackendOptions options;options.windowSize=2;
+    options.maxIterations=12;options.maxSolverTimeSeconds=std::numeric_limits<double>::max();
+    ViSlamBackend estimator(options);std::string error;
+    require(estimator.initializeRig(p.nCameraSystem,kinematics::Transformation(),error),"ZUPT graph rig");
+    auto imu=samples(2.0);
+    for(uint64_t i=1;i<=5;++i) {
+        backend::StateEstimate s;s.id=StateId(i);s.timestamp=timeAt(1+.1*(i-1));s.keyframe=true;
+        s.T_WB.set(Eigen::Vector3d(.03*(i-1),0,0),Eigen::Quaterniond::Identity());s.speedBias[0]=.3;
+        const auto previous=i>1?estimator.window().estimate(estimator.currentStateId()):std::optional<backend::StateEstimate>();
+        require(estimator.addState(s,error),"ZUPT graph state");
+        if(i==1) {
+            const auto& graph=estimator.window().graph();
+            require(estimator.addFactor(backend::makeParameterPrior(graph.blocks.at(backend::BlockKey::pose(s.id)),Eigen::Matrix<double,6,6>::Identity()*1e4)).accepted(),"ZUPT pose anchor");
+            Eigen::Matrix<double,9,9> S=Eigen::Matrix<double,9,9>::Identity()*10;S.topLeftCorner<3,3>()=Eigen::Matrix3d::Identity()*2;
+            require(estimator.addFactor(backend::makeParameterPrior(graph.blocks.at(backend::BlockKey::speedBias(s.id)),S)).accepted(),"initial uncertain false speed");
+        } else require(estimator.addFactor(factor::makeBodyImuRecord(imu,p.imu,*previous,s)).accepted(),"ZUPT graph real IMU edge");
+        if(i==2||i==3) require(estimator.addFactor(backend::makeVelocityZupt(s.id,Eigen::Matrix3d::Identity()/.03)).accepted(),"whitened static zero-speed observation");
+        const auto result=estimator.optimize(backend::MarginalizationPolicy::MARGIN_OLD);
+        require(result.accepted,"ZUPT graph solve and marginalization");
+        if(i>1) require(estimator.window().estimate(s.id)->speedBias.head<3>().norm()<.02,
+            "zero-speed information corrects false velocity and survives after constrained states leave the window");
+    }
+}
+
+void runtimeZuptRetainsImuHistory() {
+#ifdef CGMLI_HAS_RUNTIME_ZUPT
+    auto p=parameters();p.imu.zupt.enabled=true;ThreadedSlam slam(p,"");slam.setBlocking(true);
+    for(const auto& m:samples(3.0))require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"runtime history input");
+    const cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128));
+    for(double t:{2.5,2.6}) {
+        require(slam.addImages(timeAt(t),{{0,blank},{1,blank}})&&slam.processFrame(),"runtime history stage");
+        require(ThreadedSlamRegressionAccess::finish(slam),"runtime history acceptance");
+        require(ThreadedSlamRegressionAccess::imuHistorySeconds(slam)>=p.imu.zupt.duration_s,
+            "runtime pruning must retain the complete stationary detector interval");
+    }
+    slam.stopThreading();
+#else
+    require(false,"runtime stationary IMU history retention is not implemented");
+#endif
+}
+
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerPipelineCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"backend","okvisBackendKeepsChosenSupportPolicy",[]() { okvisBackendKeepsChosenSupportPolicy(); }});
+    cases.push_back({"backend","runtimeZuptRetainsImuHistory",[]() { runtimeZuptRetainsImuHistory(); }});
+    cases.push_back({"backend","optimizedDepthKeepsFrontendDomain",[]() { optimizedDepthKeepsFrontendDomain(); }});
+    cases.push_back({"backend","runtimeImuOnlyStationarity",[]() { runtimeImuOnlyStationarity(); }});
+    cases.push_back({"backend","runtimeStationarityAndMotionGuards",[]() { runtimeStationarityAndMotionGuards(); }});
+    cases.push_back({"backend","runtimeZuptCorrectsDriftAndSurvivesEviction",[]() { runtimeZuptCorrectsDriftAndSurvivesEviction(); }});
     cases.push_back({"initialization","averagedImageInputPreservesTimes",[]() { averagedImageInputPreservesTimes(); }});
     cases.push_back({"backend","calibrationRetryFreezesOnlyRejectedBlocks",[]() { calibrationRetryFreezesOnlyRejectedBlocks(); }});
     cases.push_back({"backend","motionCalibrationRespectsTrackSupport",[]() { motionCalibrationRespectsTrackSupport(); }});
@@ -945,6 +1134,8 @@ int main() {
         longImuIntervalsAreStorageOnly(); fractionalIncrementalImuMatchesFullReplay();
         dynamicBodyImuJacobiansAndIntervals(); imuNoiseDensityUnits();
         eucmBackProjectionJacobian(); stationaryInitializationAndAtomicFailure(); stationaryPoseEntryRejectsMotion(); bodyImuJacobianAndFrozenCost(); nativePipelineImuWindowAndHistory(); historicalSphericalImuBundleAdjustment(); historicalLoopClosesMetricDrift();
+        optimizedDepthKeepsFrontendDomain(); runtimeImuOnlyStationarity(); runtimeStationarityAndMotionGuards(); runtimeZuptCorrectsDriftAndSurvivesEviction();
+        runtimeZuptRetainsImuHistory();
         std::cout<<"native SLAM regressions passed\n"; return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

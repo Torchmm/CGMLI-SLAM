@@ -29,11 +29,14 @@ namespace cgmli {
     }
     bool ViSlamBackend::addState(const StateEstimate& prediction, std::string& error) { return backend_.append(prediction, error); }
     FactorSubmission ViSlamBackend::addImuFactor(StateId from, StateId to, std::shared_ptr<::ceres::CostFunction> cost) {
-        if (!cost || cost->num_residuals() != 15 || cost->parameter_block_sizes() != std::vector<int32_t>{7, 9, 7, 9}) {
-            FactorSubmission rejected; rejected.message = "IMU cost must have 15 residuals and block sizes [7,9,7,9]"; return rejected;
+        const bool gravity=cost && cost->parameter_block_sizes()==std::vector<int32_t>{7,9,7,9,3};
+        if (!cost || cost->num_residuals()!=15 || (!gravity && cost->parameter_block_sizes()!=std::vector<int32_t>{7,9,7,9})
+            || (gravity && !window().graph().blocks.count(BlockKey::gravityDirection()))) {
+            FactorSubmission rejected; rejected.message = "IMU cost requires [7,9,7,9], optionally followed by an initialized gravity direction"; return rejected;
         }
         FactorRecord factor; factor.kind = FactorKind::Imu; factor.epochs = { from,to };
         factor.keys = { BlockKey::pose(from),BlockKey::speedBias(from),BlockKey::pose(to),BlockKey::speedBias(to) };
+        if(gravity) factor.keys.push_back(BlockKey::gravityDirection());
         factor.cost = std::move(cost); return backend_.addFactor(std::move(factor));
     }
     bool ViSlamBackend::addLandmark(LandmarkId id, const KeypointIdentifier& anchor, std::optional<double> rho,

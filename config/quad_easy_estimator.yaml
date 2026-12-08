@@ -1,0 +1,218 @@
+%YAML:1.0
+---
+slam_mode: "vio" # vio | lio | lvio
+# Oxford Newer College Multi-Cam, Collection 1 Quad-Easy.
+# S and B are the Alphasense IMU. T_SC is the inverse of Kalibr T_cam_imu.
+# The reader's Hilti topic aliases refer to slots, not physical directions.
+# Camera calibration: Collection 1 cam0-1, cam3, cam4 Kalibr camchains.
+# LiDAR calibration: official os_imu_lidar_transforms.yaml, os_sensor_to_as_imu.
+# Group delay is the mean of the four Kalibr timeshift_cam_imu values.
+# IMU noise settings below are engineering defaults for BMI085, not rig measurements.
+# Camera and LiDAR online calibration are fixed for this baseline.
+
+cameras:
+
+  - camera_label: "front_right"
+    source_camera: "cam0"
+    rostopic: "/oak_cam_front/left/image_raw"
+    frame_id: "cam0_sensor_frame"
+    cam_model: "pinhole"
+    distortion_type: "equidistant"
+    image_dimension: [ 720, 540 ]
+    focal_length: [ 352.779, 354.609 ]
+    principal_point: [ 359.035, 260.546 ]
+    distortion_coefficients: [ -0.04217, -0.00413, 0.00179, -0.00063 ]
+    T_SC: [ 0.003439155075787843, -0.00100544741082597, 0.9999935806233301, 0.04922168002308409, 0.9999759880188566, 0.006019768145553833, -0.003433041972554871, 0.04723672068895839, -0.006016277759232101, 0.9999813755600538, 0.001026126184214555, -0.009399568563035594, 0, 0, 0, 1 ]
+    camera_type: "gray"
+    slam_use: "cgmli"
+
+  - camera_label: "front_left"
+    source_camera: "cam1"
+    rostopic: "/oak_cam_left/left/image_raw"
+    frame_id: "cam1_sensor_frame"
+    cam_model: "pinhole"
+    distortion_type: "equidistant"
+    image_dimension: [ 720, 540 ]
+    focal_length: [ 352.538, 354.508 ]
+    principal_point: [ 363.856, 287.494 ]
+    distortion_coefficients: [ -0.04314, 0.001, -0.00286, 0.00069 ]
+    T_SC: [ 0.0107360479773426, -0.0003038143371723382, 0.9999423208218946, 0.04846979816922031, 0.9999382813329954, -0.002855363566493944, -0.01073687215712338, -0.06343414110028579, 0.002858460887167974, 0.9999958772893773, 0.0002731402659137608, -0.009931328151526697, 0, 0, 0, 1 ]
+    camera_type: "gray"
+    slam_use: "cgmli"
+
+  - camera_label: "side_right"
+    source_camera: "cam3"
+    rostopic: "/oak_cam_rear/left/image_raw"
+    frame_id: "cam3_sensor_frame"
+    cam_model: "pinhole"
+    distortion_type: "equidistant"
+    image_dimension: [ 720, 540 ]
+    focal_length: [ 353.4771977455599, 352.4930989217065 ]
+    principal_point: [ 359.3820102818009, 246.0762257814033 ]
+    distortion_coefficients: [ -0.03932015398330179, -0.004740697084133104, 0.001535222923218155, -0.0004047224742092007 ]
+    T_SC: [ -0.9999743144465649, 0.005684125220267675, 0.004365909710851801, -0.008740902973298969, 0.004318832408330452, -0.008268338990343661, 0.9999564901819329, 0.05844015547283114, 0.005719976726504024, 0.9999496613784223, 0.008243577829266411, -0.008680157972600444, 0, 0, 0, 1 ]
+    camera_type: "gray"
+    slam_use: "cgmli"
+
+  - camera_label: "side_left"
+    source_camera: "cam4"
+    rostopic: "/oak_cam_right/left/image_raw"
+    frame_id: "cam4_sensor_frame"
+    cam_model: "pinhole"
+    distortion_type: "equidistant"
+    image_dimension: [ 720, 540 ]
+    focal_length: [ 351.3873118634877, 350.7642336259401 ]
+    principal_point: [ 342.7571148078969, 287.284844843618 ]
+    distortion_coefficients: [ -0.03691139827164534, -0.008792737141233907, 0.005972994670065676, -0.00192185262700387 ]
+    T_SC: [ 0.9999610215303222, 0.004911420342163839, -0.007337122750546054, -0.007004579485690842, -0.007327003715155781, -0.00207513972626296, -0.9999710039854528, -0.07162565002980309, -0.004926503485444276, 0.9999857857716471, -0.002039072845398485, -0.01111942353182856, 0, 0, 0, 1 ]
+    camera_type: "gray"
+    slam_use: "cgmli"
+
+camera_parameters:
+  timestamp_tolerance: 0.0
+  image_delay: 0.001784931766968698
+  online_calibration:
+    do_extrinsics: false
+    estimate_camera_rig_translation: false
+    estimate_td_camera: false
+    td_camera_initial_s: 0.0
+    sigma_td_camera_s: 0.005
+    max_td_change_s: 0.025
+    max_rig_translation_change_m: 0.10
+    max_rig_rotation_change_rad: 0.15
+    do_extrinsics_final_ba: false
+    sigma_r: 0.01
+    sigma_alpha: 0.01
+    sigma_r_final_ba: 0.01
+    sigma_alpha_final_ba: 0.01
+
+imu_parameters:
+  zupt:
+    enabled: true
+    require_visual_confirmation: false
+    duration_s: 1.0
+    maximum_accel_std: 0.5
+    maximum_gyro_std: 0.05
+    maximum_mean_angular_speed: 0.05
+    maximum_gravity_error: 0.7
+    velocity_sigma_mps: 0.03
+  use: true
+  T_BS: [ 1.0, 0.0, 0.0, 0.0,
+          0.0, 1.0, 0.0, 0.0,
+          0.0, 0.0, 1.0, 0.0,
+          0.0, 0.0, 0.0, 1.0 ]
+  a_max: 160.0
+  g_max: 35.0
+  sigma_g_c: 0.00024435
+  sigma_a_c: 0.00171675
+  sigma_gw_c: 2e-05
+  sigma_aw_c: 0.0002
+  sigma_bg: 0.01
+  sigma_ba: 0.1
+  g0: [ 0.0, 0.0, 0.0 ]
+  a0: [ 0.0, 0.0, 0.0 ]
+  # Diagnostic trial: startup mean acceleration magnitude; not measured local gravity.
+  g: 9.622
+  estimate_gravity_direction: true
+  sigma_gravity_direction_rad: 0.1
+  s_a: [ 1.0, 1.0, 1.0 ]
+  max_sample_gap: 0.05
+
+frontend_parameters:
+  max_num_keypoints: 300
+  keyframe_parallax: 0.015
+  keyframe_translation: 0.10
+  keyframe_rotation: 0.10
+  keyframe_min_shared_tracks: 20
+  keyframe_low_motion_translation: 0.015
+  keyframe_low_motion_rotation: 0.015
+  parallelise_detection: true
+  num_matching_threads: 4
+  orb_pyramid_levels: 8
+  orb_scale_factor: 1.2
+  orb_fast_threshold: 20
+  max_promotions_per_frame: 100
+  max_active_initialized: 600
+  orb_layer_fast: true
+  orb_boundary_fast: false
+  orb_adaptive_geometry: true
+  orb_grouped_balancing: true
+  orb_batch_descriptor_coordinates: true
+  pose_analytic_absolute_jacobians: true
+  pose_adaptive_ransac: true
+  orb_staged_matching: true
+  orb_cuda_matcher: false
+  orb_cuda_early_integral: false
+  require_keyframe_anchor_for_promotion: true
+  max_tracking_seeds: 1000
+  seed_max_untracked_seconds: 0.5
+  orb_min_fast_threshold: 7
+  orb_virtual_focal_length: 0.0
+  orb_matching_threshold: 64
+
+estimator_parameters:
+  vins_landmark_migration: true
+  window_size: 10
+  do_loop_closures: false
+  do_final_ba: false
+  enforce_realtime: false
+  realtime_min_iterations: 2
+  realtime_max_iterations: 12
+  realtime_time_limit: 0.04
+  realtime_num_threads: 4
+  full_graph_iterations: 30
+  full_graph_num_threads: 4
+  p_dbow: 0.6
+  backend_max_retries: 1
+  visual_nis_threshold: 9.210340371976184
+  skip_pre_nis_when_tracking_healthy: true
+  lightweight_non_keyframes: true
+  lvio_force_margin_old: false
+  lightweight_new_imu_nis_gate: false
+  max_consecutive_lightweight_frames: 10
+  parallel_marginalization_accumulation: true
+  max_imu_interval_seconds: 10.0
+  incremental_imu: true
+  preserve_oldest_visual_information: true
+  preserve_lidar_information: true
+  backend_dense_schur: true
+  cache_visual_pairs: true
+  backend_visual_batch: "cpu"
+  max_visual_imu_rotation_error: 0.2
+  max_visual_imu_position_error: 0.5
+  max_visual_imu_position_error_rate: 2.0
+
+output_parameters:
+  display_matches: false
+  display_overhead: true
+  display_lidar: false
+
+lidar:
+  rostopic: "/rslidar_points"
+  frame_id: "os_sensor"
+  T_SL: [ 1, 0, 0, -0.037, 0, -1, 0, -0.008, 0, 0, -1, -0.026, 0, 0, 0, 1 ]
+  point_timestamp: "float64_absolute_seconds"
+  header_timestamp: "last_point"
+  td_lidar_s: 0.0
+  voxel_size_m: 0.6
+  voxel_initial_capacity: 4096 # Initial allocation only; grows with the map.
+  plane_min_points: 6
+  plane_max_eigenvalue_m2: 0.0025
+  plane_max_eigenvalue_ratio: 0.25
+  bootstrap_static_duration_s: 0.5 # Continuous stationary full clouds before matching.
+  map_radius_m: 100.0 # 3D radius around the map-update body position; no time expiry.
+  plane_search_radius_min_m: 0.3
+  plane_search_range_ratio: 0.024
+  plane_search_radius_max_m: 1.5
+  point_plane_sigma_m: 0.06
+  nis_threshold: 6.634896601
+  max_plane_points: 160
+  point_ring_capacity: 2000000
+  online_calibration:
+    do_extrinsics: false
+    estimate_translation: false
+    estimate_td_lidar: false
+    sigma_rotation_rad: 0.05
+    sigma_translation_m: 0.05
+    sigma_td_lidar_s: 0.005
+    max_td_deviation_s: 0.015

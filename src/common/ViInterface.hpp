@@ -154,6 +154,7 @@ struct State {
   Eigen::Vector3d v_W; ///< Velocity in frame W [m/s].
   Eigen::Vector3d b_g; ///< Gyro bias [rad/s].
   Eigen::Vector3d b_a; ///< Accelerometer bias [m/s^2].
+  Eigen::Vector3d gravityDirection = Eigen::Vector3d::UnitZ(); ///< Unit vector subtracted in the dynamics, in this state's world frame.
   Eigen::Vector3d omega_S; ///< Rotational velocity in frame S [rad/s].
   Time timestamp; ///< Timestamp corresponding to this state.
   StateId id; ///< Frame Id.
@@ -416,15 +417,11 @@ class ViInterface
   virtual void setOptimisedGraphCallback(const OptimisedGraphCallback & optimisedGraphCallback);
 
   /**
-   * \brief Set the blocking variable that indicates whether the addMeasurement() functions
-   *        should return immediately (blocking=false), or only when the processing is complete.
+   * \brief Set the blocking variable that indicates whether addMeasurement() calls
+   *        return immediately or wait for processing.
    */
   virtual void setBlocking(bool blocking) = 0;
   /// \}
-  
-
-  /// @brief Display some visualisation.
-  virtual void display(std::map<std::string, cv::Mat> & images) = 0;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
  protected:

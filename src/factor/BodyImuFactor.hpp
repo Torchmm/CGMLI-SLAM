@@ -5,7 +5,7 @@
 #include <common/Parameters.hpp>
 #include <common/Measurements.hpp>
 
-namespace cgmli { namespace factor {
+namespace cgmli { namespace ceres { struct ImuStationarityStatistics; } namespace factor {
 struct BodyImuDiagnostics {
     Eigen::Matrix<double,15,1> physical=Eigen::Matrix<double,15,1>::Zero();
     double nis=0,deltaGyroBias=0,deltaAccelBias=0,duration=0;
@@ -23,22 +23,32 @@ struct BodyImuJacobianCheck {
 };
 /// Central differences of the SAME immutable factor at actual accepted values.
 /// Poses use the backend left-SE3 tangent, SB uses [v,bg,ba]. This validates
-/// derivatives, not IMU noise calibration or the physical measurement model.
+/// Gravity uses its 2D sphere tangent when enabled. This validates derivatives,
+/// not IMU noise calibration or the physical measurement model.
 bool checkBodyImuJacobians(const ::ceres::CostFunction&,double const* const*,BodyImuJacobianCheck&);
 /// Physical samples must bracket the interval, increase strictly and have no gap
 /// exceeding the configured bound inside that interval. Earlier cached gaps do not
 /// invalidate an unrelated later integration interval.
 bool validImuInterval(const ImuMeasurementDeque&,const Time&,const Time&,std::string&,double maximumGapSeconds=0.05);
 Eigen::Vector3d gyroAt(const ImuMeasurementDeque&,const Time&);
-/// Stationary startup: gravity alignment, zero velocity and observed gyro bias.
-/// Failure leaves outputs unchanged; moving startup waits for a stationary interval.
+/// Retain the stationary interval plus an IMU endpoint margin while waiting to start.
+double startupImuHistorySeconds(const ImuParameters&);
+/// IMU-only stationary candidate: gravity alignment, zero velocity and mean gyro
+/// bias. Requires two seconds plus overlapping subwindow consistency by default.
+/// Constant acceleration/velocity can still pass these IMU-only statistics;
+/// the caller is responsible for using a genuinely stationary startup segment.
+/// Failure leaves pose and speed/bias unchanged.
 bool initializeImu(const ImuMeasurementDeque&,const ImuParameters&,const Time&,
-    kinematics::Transformation&,SpeedAndBias&,std::string&);
-/// Safe public sensor-S wrapper around the existing IMU integration implementation.
+    kinematics::Transformation&,SpeedAndBias&,std::string&,ceres::ImuStationarityStatistics* statistics=nullptr);
+/// Safe sensor-S prediction in the fixed estimator/map frame. The 15D covariance
+/// and transition are conditional on the supplied direction; the backend's joint
+/// IMU factors carry the additional gravity-state cross information.
 bool propagateImu(const ImuMeasurementDeque&,const ImuParameters&,
     kinematics::Transformation&,SpeedAndBias&,const Time&,const Time&,
-    Eigen::Matrix<double,15,15>* covariance=nullptr,Eigen::Matrix<double,15,15>* jacobian=nullptr);
-/// Native body-B cost with [pose(7), SB(9), pose(7), SB(9)] layout. The existing
+    Eigen::Matrix<double,15,15>* covariance=nullptr,Eigen::Matrix<double,15,15>* jacobian=nullptr,
+    const Eigen::Vector3d& gravityDirection=Eigen::Vector3d::UnitZ());
+/// Native body-B cost with [pose(7), SB(9), pose(7), SB(9)] layout, followed by
+/// one unit direction(3 ambient, 2 tangent) if estimate_gravity_direction is on. The existing
 /// sensor-S IMU equations are reused with pose, velocity lever arm and bias chain
 /// derivatives. Preintegration/whitening are fixed before sharing the cost.
 std::shared_ptr<::ceres::CostFunction> makeBodyImuFactor(const ImuMeasurementDeque&,

@@ -148,6 +148,96 @@ bool checkReanchorInformation(const WindowLandmark& oldLandmark,const WindowObse
         && report.informationError<=1e-6 && report.gradientError<=1e-6;
     return true;
 }
+bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>& saved,
+    MarginalizationReport& report,BackendGraph& graph,LandmarkStore& store,const FrameStore& frames,std::string& error) {
+    for(const auto& source:saved) {
+        const auto id=source.metadata.id;const BlockKey rho{BlockKind::Landmark,id.value()};
+        auto found=store.landmarks_.find(id);
+        if(found==store.landmarks_.end()||!source.pointWorld||source.observations.size()<2)continue;
+        // The old coordinate must have disappeared from BOTH the nonlinear graph
+        // and the frozen prior before the same track ID receives a fresh range.
+        if(graph.blocks.count(rho)||(graph.prior&&std::find(graph.prior->keys().begin(),graph.prior->keys().end(),rho)!=graph.prior->keys().end())) {
+            error="VINS migration requires complete elimination of the old depth coordinate";return false;
+        }
+        const auto td=graph.blocks.find({BlockKind::CameraTimeOffset,0});
+        const WindowObservation* anchor=nullptr;double newRho=0;Eigen::Vector3d newWorld;
+        auto coordinate=ParameterBlock::euclidean(rho,Eigen::VectorXd::Constant(1,options_.minInverseDepth),
+            StateId(source.metadata.anchor.frameId));
+        coordinate.lower=Eigen::VectorXd::Constant(1,options_.minInverseDepth);
+        coordinate.upper=Eigen::VectorXd::Constant(1,options_.maxInverseDepth);
+        graph.blocks.emplace(rho,std::move(coordinate));
+        std::vector<std::pair<KeypointIdentifier,FactorRecord>> rebuilt;
+        // Mature depths use keyframe anchors. Non-keyframe views still constrain
+        // the depth, but cannot become its reference during OLD migration.
+        for(const auto& view:source.observations) {
+            if(!frames.epochs_.at(StateId(view.key.frameId)).keyframe)continue;
+            kinematics::Transformation camera;
+            if(!frames.cameraPose(graph,StateId(view.key.frameId),view.key.cameraIndex,camera,error))return false;
+            const auto direction=timeBearing(view.bearing,view.bearingVelocity,
+                view.referenceTimeOffset-(td==graph.blocks.end()?view.referenceTimeOffset:td->second.value[0]));
+            const Eigen::Vector3d local=camera.C().transpose()*(source.pointWorld.value()-camera.r());
+            // Generalized cameras use unit bearings and inverse RANGE, not 1/Z.
+            // Project onto the measured ray; no exact world-point/Jacobian equality is claimed.
+            const double range=local.dot(direction);
+            if(!std::isfinite(range)||range<=0)continue;
+            const double candidate=1.0/range;
+            if(candidate<options_.minInverseDepth||candidate>options_.maxInverseDepth)continue;
+            auto replacement=source.metadata;replacement.anchor=view.key;replacement.anchorBearing=view.bearing;
+            auto& block=graph.blocks.at(rho);block.owner=StateId(view.key.frameId);block.value[0]=candidate;
+            rebuilt.clear();bool valid=true;
+            for(const auto& observer:source.observations)if(!(observer.key==view.key)) {
+                FactorRecord cost;Eigen::VectorXd residual;
+                if(!makeWindowVisualFactor(replacement,view,observer,frames,graph,options_,cost,error)
+                    ||!evaluate(cost,graph,rho,candidate,residual)) {valid=false;break;}
+                rebuilt.emplace_back(observer.key,std::move(cost));
+            }
+            // Projection can move a point onto another camera's center or into
+            // a singular spherical residual. Try another ray before publishing it.
+            if(!valid) {error.clear();continue;}
+            anchor=&view;newRho=candidate;newWorld=camera.C()*(direction*range)+camera.r();break;
+        }
+        if(!anchor) {
+            graph.blocks.erase(rho);
+            for(auto& detail:report.retirements)if(detail.id==id)detail.reason="vins_no_evaluable_surviving_anchor";
+            continue;
+        }
+        auto& point=found->second;
+        MarginalizationReport::TrackTransition event;
+        event.id=id;event.oldAnchor=point.anchor;event.newAnchor=anchor->key;
+        event.action="vins_migrate";event.reason="old_depth_eliminated_value_migrated";
+        event.previousTransitionFrame=point.lastTransitionFrame;event.survivingViews=source.observations.size();
+        event.pointShift=(newWorld-source.pointWorld.value()).norm();
+        point.anchor=anchor->key;point.anchorBearing=anchor->bearing;point.initialized=true;
+        ++point.resetCount;point.lastResetFrame=order_.back().value();point.lastTransitionFrame=point.lastResetFrame;
+        event.initializations=point.initializationCount;event.resets=point.resetCount;event.demotions=point.demotionCount;
+        if(point.resetCount>1)++report.repeatedResets;
+        for(const auto& view:source.observations) {
+            auto current=store.observations_.find(view.key);
+            if(current==store.observations_.end()||current->second.landmark!=id) {
+                error="VINS migration lost a surviving observation";return false;
+            }
+            // Deliberate VINS-style reuse after eliminating the old chart, not
+            // independent fresh evidence or an exact transport of its joint density.
+            // This exception is confined to these captured surviving observations.
+            store.byFactor_.erase(current->second.factorId);store.absorbedKeys_.erase(view.key);
+            current->second.factorId=0;current->second.use=ObservationUse::TrackingOnly;
+        }
+        for(auto& item:rebuilt) {
+            auto& cost=item.second;
+            if(!nextFactorId_) {error="factor ID exhausted during VINS depth migration";return false;}
+            cost.id=nextFactorId_++;cost.lifecycle=FactorLifecycle::Active;
+            const auto factor=cost.id;graph.factors.emplace(factor,std::move(cost));store.bind(item.first,factor);
+        }
+        report.resetLandmarks.push_back(id);report.trackTransitions.push_back(std::move(event));
+        report.retirements.erase(std::remove_if(report.retirements.begin(),report.retirements.end(),[&](const auto& detail) {
+            if(detail.id!=id)return false;
+            if(detail.initialized) {--report.retiredMature;if(detail.survivingLive)--report.retiredMatureWithLiveViews;}
+            else --report.retiredSeeds;
+            return true;
+        }),report.retirements.end());
+    }
+    return true;
+}
 bool SlidingWindowManager::reanchorOutgoing(StateId outgoing,BackendGraph& graph,LandmarkStore& store,
     std::vector<LandmarkId>& changed,std::string& error,std::map<LandmarkId,std::string>* reasons) {
     // Opt-in candidates must also pass the physical tangent / normal-equation
@@ -187,7 +277,10 @@ bool SlidingWindowManager::reanchorOutgoing(StateId outgoing,BackendGraph& graph
             kinematics::Transformation camera;
             if(!frames_.cameraPose(graph,observer,key.cameraIndex,camera,error)) return false;
             const Eigen::Vector3d ray=point-camera.r(); const double depth=ray.norm();
-            if(depth<1e-6 || 1.0/depth<options_.minInverseDepth) continue;
+            if(depth<1e-6 || 1.0/depth<options_.minInverseDepth || 1.0/depth>options_.maxInverseDepth) continue;
+            const auto& coordinate=graph.blocks.at(rho);
+            if((coordinate.lower.size() && 1.0/depth<coordinate.lower[0])
+                || (coordinate.upper.size() && 1.0/depth>coordinate.upper[0])) continue;
             const Eigen::Vector3d predicted=camera.C().transpose()*(ray/depth);
             const double angularError=std::atan2(predicted.cross(observation->bearing).norm(),predicted.dot(observation->bearing));
             const double parallax=std::atan2(oldRay.cross(ray/depth).norm(),oldRay.dot(ray/depth));

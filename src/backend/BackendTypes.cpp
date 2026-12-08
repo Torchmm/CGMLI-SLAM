@@ -1,4 +1,6 @@
 #include "BackendTypes.hpp"
+#include "GravityDirection.hpp"
+#include <common/Parameters.hpp>
 #include "MarginalizationPrior.hpp"
 #include <cmath>
 #include <stdexcept>
@@ -34,6 +36,9 @@ bool ParameterBlock::valid(std::string* why) const {
         || std::abs(value.tail<4>().squaredNorm()-1.0) > 1e-6)) return fail(why,"pose must use unit xyzw quaternion and LeftSE3Manifold");
     if (key.isState() && (!owner || owner->value() != key.id)) return fail(why,"state owner mismatch");
     if (key.kind == BlockKind::SpeedBias && (value.size() != 9 || manifold)) return fail(why,"speed/bias must be Euclidean 9D");
+    if (key.kind == BlockKind::GravityDirection && (key.id!=0 || owner || value.size()!=3
+        || !dynamic_cast<GravityDirectionManifold*>(manifold.get()) || !validGravityDirection(value)))
+        return fail(why,"gravity direction must be one global unit-S2 block");
     if (dynamic_cast<LeftSO3Manifold*>(manifold.get()) && std::abs(value.squaredNorm()-1.0)>1e-6)
         return fail(why,"SO3 block must contain a unit xyzw quaternion");
     if (key.kind == BlockKind::Landmark && !key.id) return fail(why,"landmark ID must be initialized");
@@ -56,6 +61,10 @@ ParameterBlock ParameterBlock::pose(BlockKey k, const kinematics::Transformation
 ParameterBlock ParameterBlock::euclidean(BlockKey k, const Eigen::VectorXd& v, std::optional<StateId> owner) {
     ParameterBlock p; p.key=k; p.value=v; p.owner=owner; return p;
 }
+ParameterBlock ParameterBlock::gravityDirection(const Eigen::Vector3d& direction) {
+    ParameterBlock p;p.key=BlockKey::gravityDirection();p.value=direction;
+    p.manifold=std::make_shared<GravityDirectionManifold>();return p;
+}
 kinematics::Transformation blockPose(const ParameterBlock& p) {
     // Eigen's Quaternion constructor takes (w,x,y,z), whereas the buffer stores (x,y,z,w).
     if (p.value.size()!=7) throw std::invalid_argument("pose block size must be seven");
@@ -75,9 +84,13 @@ bool BackendGraph::valid(std::string* why) const {
             return fail(why,"invalid factor metadata");
         if(f.imuReplay && (f.kind!=FactorKind::Imu || !f.imuReplay->parameters || f.imuReplay->samples.size()<2
             || f.imuReplay->end<=f.imuReplay->start
-            || f.cost->num_residuals()!=15 || f.cost->parameter_block_sizes()!=std::vector<int32_t>{7,9,7,9}))
+            || f.cost->num_residuals()!=15
+            || f.cost->parameter_block_sizes()!=(f.imuReplay->parameters->estimate_gravity_direction?
+                std::vector<int32_t>{7,9,7,9,3}:std::vector<int32_t>{7,9,7,9})))
             return fail(why,"invalid native IMU replay metadata");
         if(!f.solveEnabled && !f.imuReplay) return fail(why,"only native IMU intervals may be suppressed");
+        if(f.imuReplay && f.imuReplay->parameters->estimate_gravity_direction && f.keys.back()!=BlockKey::gravityDirection())
+            return fail(why,"native IMU must reference the persistent gravity direction");
         if(f.imuReplay && !f.imuReplay->completeSamples && f.solveEnabled)
             return fail(why,"incomplete IMU interval may not enter numerical computation");
         for (size_t i=0;i<f.keys.size();++i) {
@@ -105,7 +118,9 @@ bool BackendGraph::valid(std::string* why) const {
 void BackendOptions::validate() const {
     // Invalid thresholds/budgets would otherwise surface inside eigensolvers or Ceres.
     if (windowSize<2 || !maxPendingFactors || !historySize || !maxLandmarks || !maxObservations || maxImuSamplesPerEpoch<4
+        || (vinsLandmarkMigration && (autoReanchorLandmarks || !preserveOldestVisualInformation))
         || !std::isfinite(minInverseDepth) || minInverseDepth<=0
+        || !std::isfinite(maxInverseDepth) || maxInverseDepth<=minInverseDepth
         || !std::isfinite(maxImuIntervalSeconds) || maxImuIntervalSeconds<=0
         || !std::isfinite(minReanchorParallax) || minReanchorParallax<=0
         || !std::isfinite(maxReanchorAngularError) || maxReanchorAngularError<=0 || maxReanchorAngularError>=1

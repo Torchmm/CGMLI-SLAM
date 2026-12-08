@@ -1,0 +1,14 @@
+# parking01 stereo images and FLU calibration
+
+User requests original stereo images in HILTBIN1 and camera configuration in wuhan_parking01_estimator.yaml, keeping the existing FLU IMU convention. Work in the existing modified workspace, retaining its current code and creating backups of touched production files; a clean worktree would omit the ongoing SLAM changes this data must run against.
+
+- [x] Add original left/right compressed images to the completed FLU data, atomically publishing new topic files/index/manifest after source counts are checked. Original compressed image bytes and timestamps are unchanged.
+- [x] Add a failing reader regression for a real two-camera rig and integer mean timestamps. Generalize only the offline reader's configured camera count (1..4), topic mapping and packet grouping; retain four-camera behavior and tests.
+- [x] Configure both original 1600x1200 pinhole cameras with all five distortion coefficients (radialtangential8 with zero denominator terms). T_S_C0=converted FLU left-camera matrix; T_S_C1=T_S_C0*inverse(T_right_left). Keep IMU/LiDAR untouched. Keep current LIO default; users can select vio or lvio with the same config.
+- [x] Build and run reader regressions, build the current application, validate image records and run a bounded real stereo VIO smoke test. Store original production EXE before replacing it. Do not claim full-sequence accuracy from this check.
+
+No duplicate cameras, fabricated camera geometry, image resizing or rectification. Camera exposure timestamps remain the source start-of-exposure times; image_delay=0 and online time-offset estimation is configured explicitly. Existing unrelated configuration and source changes are preserved.
+
+Regression was first observed failing on the former four-camera requirement, then passed with stereo and original four-camera fixtures. Added stereo-only missing-frame recovery, half-ns integer mean rounding, invalid counts and duplicate-topic checks. Main EXE could not be overwritten (LNK1104); built CGMLI-SLAM-stereo.exe beside it and updated only the Wuhan launcher. No user process stopped. Real20s VIO smoke passes:400 images,90 successful tracking updates, no unmatched/uncovered epochs. Remaining checks: LVIO smoke and all image header/bounds validation.
+
+Final: LVIO20s smoke also passes,400 images+200 scans,85 successful tracking updates and75 LiDAR factor updates. Full22628 image record bounds, JPEG headers/tails, dimensions1600x1200x3/8bit and increasing timestamps checked;11314 complete stereo pairs, unmatched0, max span137806ns. Original compressed bytes retained, no full-sequence pixel decode/accuracy claim. Added receipts and complete stereo estimator config to the FLU data directory. IMU/LiDAR receipt fields match the pre-image snapshot. Refreshed the old four-camera-specific static checks to the configured-count expressions.
