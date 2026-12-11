@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * ORB Hamming 匹配实现。标准 OpenCV BF 接口保留原语义，SLAM 专用 matchFiltered/matchGuided 再施加比值、互检、几何及唯一性门限。
+ * 有有限深度预测时访问目标像素网格；无深度种子可按 octave 遍历球面候选，不能凭纯旋转伪造有限点投影。
+ * 同 landmark 的多份代表描述子按 identity 分组，第二近邻必须来自不同身份；既有轨迹的 ownership 优先级影响反向竞争。
+ * 一次距离遍历维护双向 top-two，CPU/CUDA 的最终比值和占用选择仍遵循同一前端语义；输出按 queryIdx 排序。
+ */
+
 #include <visual/features/OrbMatcher.hpp>
 #include <visual/Frame.hpp>
 #include <visual/MultiFrame.hpp>
@@ -49,12 +57,14 @@ namespace cgmli {
                 if (!std::isfinite(norm) || norm < 1e-12) return false;
                 bearing /= norm; return true;
             }
+            // 严格 best<ratio*second，零距离的重复描述子也不会凭 0/0 歧义通过；邻居不足时遵循 allowSingleCandidate。
             bool ratioPass(const std::vector<cv::DMatch>& neighbors, const OrbMatcherOptions& o) {
                 if (neighbors.empty() || neighbors[0].distance > o.maxHammingDistance) return false;
                 if (neighbors.size() < 2) return o.allowSingleCandidate;
                 // Strict comparison also rejects equal zero-distance duplicate descriptors.
                 return neighbors[0].distance < o.ratioThreshold * neighbors[1].distance;
             }
+            // 只保留两个不同 index 的最近候选，以距离再索引确定平局；同一代表重复更新不能冒充次近邻。
             struct TopTwo {
                 int index[2]{-1,-1}, distance[2]{257,257};
                 void add(int other,int value) {
@@ -128,6 +138,7 @@ namespace cgmli {
             for (const auto& descriptors : utrainDescCollection) validateDescriptors(descriptors.getMat(cv::ACCESS_READ));
             cv::BFMatcher::radiusMatchImpl(queryDescriptors, matches, maxDistance, masks, compactResult);
         }
+        // 常规全描述子匹配先做前/反向 KNN，再比值、互检和目标唯一性裁剪；最终仍按 query 行号输出。
         void OrbMatcher::matchFiltered(const cv::Mat& query, const cv::Mat& train,
             std::vector<cv::DMatch>& matches, const cv::Mat& allowedPairs) const {
             matches.clear(); validateDescriptors(query); validateDescriptors(train);
@@ -164,6 +175,8 @@ namespace cgmli {
             std::sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {return a.queryIdx < b.queryIdx; });
         }
 
+        // 一次建立目标像素网格与 octave 桶，保留原始 keypoint 指针用于匹配复用校验。
+        // 该索引不拥有关键点数组，调用期间不能让数组扩容或析构。
         OrbTrainIndex OrbMatcher::prepareTrainIndex(const std::vector<cv::KeyPoint>& points,
             const cameras::CameraBase* camera,float radius) {
             OrbTrainIndex index; index.count=points.size(); index.keypoints=points.data(); index.camera=camera;
@@ -181,6 +194,8 @@ namespace cgmli {
             }
             return index;
         }
+        // 入口严格验证描述子与每种索引/掩膜长度，预先形成合法射线与逐点开关。
+        // 后续所有正向和反向近邻必须使用同一候选集合，才可比较 ratio 与互检。
         void OrbMatcher::matchGuided(const cv::Mat& query, const cv::Mat& train,
             const std::vector<cv::KeyPoint>& queryPoints, const std::vector<cv::KeyPoint>& trainPoints,
             const OrbMatchGuidance& guidance, std::vector<cv::DMatch>& matches, OrbMatchStatistics* statistics) const {
@@ -235,6 +250,7 @@ namespace cgmli {
             if(!guidance.trainWords) { localT.resize(train.rows); for(int j=0;j<train.rows;++j) std::memcpy(localT[j].data(),train.ptr(j),32); }
             const auto& wordsQ=guidance.queryWords?*guidance.queryWords:localQ;
             const auto& wordsT=guidance.trainWords?*guidance.trainWords:localT;
+            // queryIdentities 把同地图点的多个代表行合并为一组，第二候选按不同身份竞争。
             std::vector<int> groups(query.rows); int groupCount=query.rows;
             if(guidance.queryIdentities) {
                 std::map<uint64_t,int> identities; groupCount=0;
@@ -251,6 +267,7 @@ namespace cgmli {
                     throw std::invalid_argument("One descriptor identity must have one ownership priority");
                 priorities[groups[i]]=tier;
             }
+            // forward 按身份组存，reverse 按 train 行存；ownedReverse 仅让既有轨迹竞争反向唯一性。
             std::vector<TopTwo> forward(groupCount),reverse(train.rows),ownedReverse(guidance.queryPriorities?train.rows:0);
             std::vector<int> representatives(groupCount,-1);
             const double baseline=guidance.T_train_query.r().stableNorm();
@@ -399,6 +416,8 @@ namespace cgmli {
                 }
             }
 #endif
+            // 设备不可用/不支持/执行失败时遍历完整 CPU 候选池；不接纳不完整 GPU 暂存结果。
+            // 有预测走圆形像素窗口，无预测走 octave/球面候选，两者都再施加相同点级开关与配对门。
             if(!usedCuda) for (int i = 0; i < query.rows; ++i) {
                 if (!validQ[i]) continue;
                 const bool predicted=!guidance.predictedTrainPixels.empty()
@@ -412,6 +431,8 @@ namespace cgmli {
                     rotated=guidance.T_train_query.C()*bearingsQ[i];
                     if(!rotationOnly) { normal=translation.cross(rotated); queryPlaneNorm=normal.norm(); if(queryPlaneNorm<1e-12) continue; }
                 }
+                // 单候选先筛 mask、octave、像素半径及球面几何，最后才算 Hamming。
+                // 平移基线非零时用对称极平面角约束，近零基线改用旋转后 bearing 的点积角约束。
                 const auto consider=[&](int j) {
                     if(statistics) ++statistics->candidatePairs;
                     if (!validT[j] || (!guidance.allowedPairs.empty() && guidance.allowedPairs.at<uchar>(i, j) == 0)) return;
@@ -444,6 +465,7 @@ namespace cgmli {
                         if(priorities[group]) ownedReverse[j].add(group,distance);
                     }
                 };
+                // 网格只加速像素窗口的候选访问，最终仍做精确圆半径检查；网格方盒内不保证候选一定有效。
                 if(predicted && !grid.empty()) {
                     const auto p=guidance.predictedTrainPixels[i]; const double radius=guidance.searchRadiusPixels;
                     const auto cell=[&](double coordinate,int limit) { return int(std::clamp(std::floor(coordinate/cellSize),0.0,double(limit-1))); };
@@ -462,6 +484,7 @@ namespace cgmli {
             const auto selectionStarted=std::chrono::steady_clock::now();
             // One distance pass supplies BOTH directions, including each direction's
             // second neighbor. Preserve strict ratio, mutual and uniqueness semantics.
+            // 先确认距离/比值与互检，再按 ownership 遍历接纳，保证每个目标关键点最多匹配一个身份。
             std::vector<uint8_t> claimedTrain(train.rows,0);
             for(int tier=1;tier>=0;--tier) for(int group=0;group<groupCount;++group)
                 if(priorities[group]==tier && forward[group].passes(options_)) {
@@ -476,6 +499,7 @@ namespace cgmli {
                 }
                 matches.emplace_back(representatives[group],j,float(forward[group].distance[0]));
             }
+            // 关闭互检也必须维持目标行唯一性：先既有身份，再最小距离与稳定索引排序，最后去除重复 train 行。
             if(!options_.mutualCheck) {
                 std::sort(matches.begin(),matches.end(),[&](const auto& a,const auto& b) {
                     if(priorities[groups[a.queryIdx]]!=priorities[groups[b.queryIdx]])
@@ -520,6 +544,7 @@ namespace cgmli {
             matchGuided(previous.descriptors(queryCamera), current.descriptors(trainCamera),
                 previous.keypoints(queryCamera), current.keypoints(trainCamera), guidance, matches);
         }
+        // 同一采集束的相机相对变换由固定 T_SC 消去共同机体运动；必须同时有两个方向的 FOV 重叠。
         void OrbMatcher::matchCrossCamera(const MultiFrame& frame, std::size_t queryCamera,
             std::size_t trainCamera, std::vector<cv::DMatch>& matches) const {
             matches.clear(); validateCameraIndex(frame, queryCamera); validateCameraIndex(frame, trainCamera);

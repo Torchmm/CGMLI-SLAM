@@ -1,3 +1,8 @@
+/**
+ * 【中文阅读导航】
+ * 模块调试程序的命令行与日志入口。
+ * Windows 先将宽字符路径转换为 UTF-8；实际用例调度在 ModuleDebug.cpp。
+ */
 #include "ModuleDebug.hpp"
 #include <glog/logging.h>
 #include <filesystem>

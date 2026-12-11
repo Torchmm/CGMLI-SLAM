@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：MarginalizationPrior.hpp
+ * 冻结历史信息的平方根先验，保存参考值、局部维度和 A/r0，而不再持有被消去的原始测量。
+ * 残差 r=r0+A*boxminus(x,x_ref)，A^T A 与 A^T r0 对应保留子空间的信息矩阵和梯度。
+ * 历史线性化不随新状态重做；当前流形 boxminus 的导数仍须计算，再转换为 Ceres 要求的环境 Jacobian。
+ */
 #pragma once
 #include "BackendTypes.hpp"
 

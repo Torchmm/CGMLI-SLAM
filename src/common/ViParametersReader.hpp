@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * OpenCV FileStorage 配置解析接口。
+ * 解析器负责读取/构造模型和标定，ThreadedSlam::initialize 还会执行运行时组合检查。
+ * 新增或理解参数时要同时检查 Parameters.hpp 的缺省值、解析规则和最终调用路径。
+ */
 
 #ifndef INCLUDE_CGMLI_VIPARAMETERSREADER_HPP_
 #define INCLUDE_CGMLI_VIPARAMETERSREADER_HPP_

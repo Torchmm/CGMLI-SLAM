@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 跨模块使用的身份与观测键、地图点和调试匹配类型。
+ * StateId/LandmarkId 用类型隔离不同身份，0 表示未初始化；关键点键由帧/相机/行号组成。
+ * 冻结关键点后不能重排行号，否则描述子行、射线缓存和权威观测索引会失配。
+ */
 
 #ifndef INCLUDE_CGMLI_FRAMETYPEDEFS_HPP_
 #define INCLUDE_CGMLI_FRAMETYPEDEFS_HPP_
@@ -163,6 +169,7 @@ typedef std::vector<Match> Matches;
 /// Diagnostic copy of an actual guided matcher output. Retained means both
 /// endpoints belong to the same surviving frontend track, not an individual
 /// RANSAC-inlier certificate or an accepted backend optimization result.
+// 仅作展示的匹配副本。retained 表示两端最终属于同一轨迹，不保证是 RANSAC 内点或后验因子。
 struct FeatureMatchDebug {
   KeypointIdentifier first, second;
   float distance = 0;

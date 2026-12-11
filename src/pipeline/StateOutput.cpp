@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 后端 Body 状态到外部 IMU 状态及轨迹/地图格式的转换。
+ * T_WS = T_WB * T_BS；若 B 与 S 原点不同，还必须补偿角速度引起的杆臂速度。
+ * rotateWorld 是显式坐标变换工具，不意味着运行时每帧都按新重力重定义世界系。
+ */
 #include "StateOutput.hpp"
 #include <factor/BodyImuFactor.hpp>
 #include <algorithm>
@@ -15,6 +21,8 @@ backend::StateEstimate bodyPrediction(const State& sensor,const kinematics::Tran
     body.speedBias.head<3>()-=(sensor.T_WS.C()*sensor.omega_S).cross(body.T_WB.C()*T_BS.r());
     body.visual=backend::SensorHealth::Degraded; body.keyframe=sensor.isKeyframe; return body;
 }
+// Body→IMU：位姿右乘固定 T_BS；速度需加世界角速度与 B→S 杆臂的叉乘项。
+// bias/传感器角速度仍按 S 表达，输出速度与位置在 W。
 State sensorState(const backend::StateEstimate& body,const kinematics::Transformation& T_BS,
     const ImuMeasurementDeque& samples,const Eigen::Vector3d& fallbackOmega) {
     State state{}; state.id=body.id; state.timestamp=body.timestamp; state.T_WS=body.T_WB*T_BS;
@@ -24,6 +32,8 @@ State sensorState(const backend::StateEstimate& body,const kinematics::Transform
     state.v_W=body.speedBias.head<3>()+(state.T_WS.C()*state.omega_S).cross(body.T_WB.C()*T_BS.r());
     state.previousImuMeasurements=samples; state.isKeyframe=body.keyframe; state.stateChanged=true; return state;
 }
+// 参考相机 rig 外参在后端按 Body 存储；先乘 T_BS 的逆得到 rig R→IMU S 的 T_SR，
+// 再组合各相机相对于参考相机的固定基线，恢复每个 T_SC。
 AlignedVector<kinematics::Transformation> cameraExtrinsics(const backend::BackendSnapshot& snapshot,
     const cameras::NCameraSystem& rig,const kinematics::Transformation& T_BS) {
     const auto it=snapshot.calibration.find({backend::BlockKind::CameraExtrinsic,0});
@@ -58,6 +68,8 @@ std::shared_ptr<MapPointVector> mapPoints(const backend::BackendSnapshot& snapsh
     }
     return result;
 }
+// 把各相机分成 8×6 网格：分母是存在检测点的格子，分子是有有效跟踪观测的格子。
+// 这不是像素面积比、关键点匹配率或几何信息矩阵的秩。
 static double gridTrackingCoverage(const MultiFrame& frame,const std::set<KeypointIdentifier>& tracked) {
     size_t total=0,matched=0;
     for(size_t c=0;c<frame.numFrames();++c) {
@@ -87,6 +99,7 @@ double trackingCoverage(const MultiFrame& frame,const backend::LandmarkStore& la
     }
     return gridTrackingCoverage(frame,tracked);
 }
+// 两种输出格式的时间和四元数顺序不同：RPG 使用秒与 xyzw，CSV 使用纳秒与 wxyz。
 bool writeTrajectory(const std::string& path,const StateHistory& history,bool rpg) {
     std::ofstream file(std::filesystem::u8path(path)); if(!file) return false; file<<std::setprecision(17);
     file<<(rpg?"# timestamp tx ty tz qx qy qz qw\n":"timestamp,px,py,pz,qw,qx,qy,qz,vx,vy,vz,bgx,bgy,bgz,bax,bay,baz\n");

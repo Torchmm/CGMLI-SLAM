@@ -1,8 +1,17 @@
+/*
+ * 中文阅读导引：LandmarkReanchoring.cpp
+ * 滑窗退出时的逆距离坐标处理：严格重锚信息等价审计，以及显式启用的 VINS 风格深度迁移。
+ * 单位 anchor bearing 配合 rho 表示相机射线距离的倒数，不是通用相机的 1/Z；世界点由 T_WC*(bearing/rho) 得到。
+ * 严格重锚还要比较世界点导数及传输后的 H/b，名义三维点相同不足以证明一维坐标变换等价。
+ * VINS 迁移先完整消去旧 rho，再将旧点投影到存活测量射线并重建新坐标；这是受控测量复用，不宣称完整联合先验精确搬运。
+ */
 #include "SlidingWindowManager.hpp"
 #include "WindowVisualFactor.hpp"
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <cstdlib>
+#include <cstring>
 #include <glog/logging.h>
 
 namespace cgmli { namespace backend {
@@ -15,6 +24,8 @@ bool evaluate(const FactorRecord& factor,const BackendGraph& graph,BlockKey chan
     return factor.cost->Evaluate(parameters.data(),residual.data(),nullptr) && residual.allFinite();
 }
 }
+// 等价性验证分三层：名义世界点、世界点切向导数、传输后的信息矩阵/梯度。
+// 按块比较避免强无关先验掩盖弱方向的信息变化；返回 true 表示审计可计算，equivalent 才表示候选通过。
 bool checkReanchorInformation(const WindowLandmark& oldLandmark,const WindowObservation& oldAnchor,
     const WindowLandmark& newLandmark,const WindowObservation& newAnchor,const FrameStore& frames,
     const BackendGraph& before,const BackendGraph& after,const BackendOptions& options,
@@ -148,6 +159,8 @@ bool checkReanchorInformation(const WindowLandmark& oldLandmark,const WindowObse
         && report.informationError<=1e-6 && report.gradientError<=1e-6;
     return true;
 }
+// 迁移前必须确认旧深度键已从图和先验完全消失；随后同一轨迹身份才可分配新 rho。
+// 存活观测的 consumed 标记只在此显式迁移例外中解除，并重建相对新锚的视觉残差。
 bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>& saved,
     MarginalizationReport& report,BackendGraph& graph,LandmarkStore& store,const FrameStore& frames,std::string& error) {
     for(const auto& source:saved) {
@@ -169,7 +182,19 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
         std::vector<std::pair<KeypointIdentifier,FactorRecord>> rebuilt;
         // Mature depths use keyframe anchors. Non-keyframe views still constrain
         // the depth, but cannot become its reference during OLD migration.
-        for(const auto& view:source.observations) {
+        // 按存活视图寻找可评估的新锚；成熟深度迁移只允许关键帧作参考。
+        // 把旧世界点投影到测量单位射线得到 range，再取倒数；投影可造成点位变化，不能称为精确坐标搬运。
+        std::vector<const WindowObservation*> anchorCandidates;
+        for(const auto& view:source.observations)anchorCandidates.push_back(&view);
+        // 诊断消融：仅改变候选顺序，消元、投影和观测重建规则不变；缺省保持原策略。
+        const char* newest=std::getenv("CGMLI_ABLATION_NEWEST_MIGRATION_ANCHOR");
+        if(newest&&std::strcmp(newest,"1")==0)
+            std::stable_sort(anchorCandidates.begin(),anchorCandidates.end(),[](const auto* a,const auto* b) {
+                if(a->key.frameId!=b->key.frameId)return a->key.frameId>b->key.frameId;
+                return a->key<b->key;
+            });
+        for(const auto* candidateView:anchorCandidates) {
+            const auto& view=*candidateView;
             if(!frames.epochs_.at(StateId(view.key.frameId)).keyframe)continue;
             kinematics::Transformation camera;
             if(!frames.cameraPose(graph,StateId(view.key.frameId),view.key.cameraIndex,camera,error))return false;
@@ -184,6 +209,8 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
             if(candidate<options_.minInverseDepth||candidate>options_.maxInverseDepth)continue;
             auto replacement=source.metadata;replacement.anchor=view.key;replacement.anchorBearing=view.bearing;
             auto& block=graph.blocks.at(rho);block.owner=StateId(view.key.frameId);block.value[0]=candidate;
+            // 对候选新锚重建每条其余存活视图的残差，并在候选 rho 上实际评估。
+            // 若任一视图落入球面奇异几何或无法计算，则尝试下一锚，避免只检查正深度就发布。
             rebuilt.clear();bool valid=true;
             for(const auto& observer:source.observations)if(!(observer.key==view.key)) {
                 FactorRecord cost;Eigen::VectorXd residual;
@@ -196,6 +223,8 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
             if(!valid) {error.clear();continue;}
             anchor=&view;newRho=candidate;newWorld=camera.C()*(direction*range)+camera.r();break;
         }
+        // 所有候选均无有效新锚时删除刚创建的临时 rho，保留退役报告。
+        // 此前对旧坐标的 Schur 已完成，其对分隔状态的历史信息仍在新先验中。
         if(!anchor) {
             graph.blocks.erase(rho);
             for(auto& detail:report.retirements)if(detail.id==id)detail.reason="vins_no_evaluable_surviving_anchor";
@@ -219,6 +248,8 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
             // Deliberate VINS-style reuse after eliminating the old chart, not
             // independent fresh evidence or an exact transport of its joint density.
             // This exception is confined to these captured surviving observations.
+            // 这组保存的存活视图是 VINS 风格复用的限定例外：解除原消费标记并回到 TrackingOnly，
+            // 再由下面的新因子绑定为 LiveFactor。它们并非统计上独立的新传感器测量。
             store.byFactor_.erase(current->second.factorId);store.absorbedKeys_.erase(view.key);
             current->second.factorId=0;current->second.use=ObservationUse::TrackingOnly;
         }
@@ -228,6 +259,8 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
             cost.id=nextFactorId_++;cost.lifecycle=FactorLifecycle::Active;
             const auto factor=cost.id;graph.factors.emplace(factor,std::move(cost));store.bind(item.first,factor);
         }
+        // 成功迁移保留路标身份并登记 reset/点位变化；从真退役计数中扣除该身份。
+        // 因此生命周期日志中的 reset、demotion、retirement 应分别解释，不能把每次旧 rho 消除都算作物理点丢失。
         report.resetLandmarks.push_back(id);report.trackTransitions.push_back(std::move(event));
         report.retirements.erase(std::remove_if(report.retirements.begin(),report.retirements.end(),[&](const auto& detail) {
             if(detail.id!=id)return false;
@@ -238,6 +271,8 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
     }
     return true;
 }
+// 严格重锚是可选策略；有历史 rho 先验、已吸收观测、时间变化锚或未知外部因子时无法保证搬运，
+// 因此保留普通 Schur 退出路径；候选也必须通过上述信息等价审计。
 bool SlidingWindowManager::reanchorOutgoing(StateId outgoing,BackendGraph& graph,LandmarkStore& store,
     std::vector<LandmarkId>& changed,std::string& error,std::map<LandmarkId,std::string>* reasons) {
     // Opt-in candidates must also pass the physical tangent / normal-equation

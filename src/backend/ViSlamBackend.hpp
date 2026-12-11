@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：ViSlamBackend.hpp
+ * 工程管线调用固定窗口核心的门面：汇集相机标定、前端关联与优化参数，提供状态/路标查询和后端步骤。
+ * 底层窗口保持唯一状态源，导出的 MultiFrame/估计为接受版本的副本；与全局历史图的职责分开。
+ */
 #pragma once
 
 #include "FixedLagBackend.hpp"

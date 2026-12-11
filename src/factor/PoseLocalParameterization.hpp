@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：PoseLocalParameterization.hpp
+ * 既有工程因子的位姿流形：七维 [p,q_xyzw] 与六维局部增量，以及固定 roll/pitch 的四自由度变体。
+ * 这里平移按世界系直接相加，旋转左乘 deltaQ；它与后端 LeftSE3Manifold 的完整 Exp(delta)*T 有不同平移耦合。
+ * Jacobian 适配必须使用各自对应的 Plus/Minus，不能仅凭同为 7/6 维而互换。
+ */
 
 #ifndef INCLUDE_CGMLI_CERES_POSELOCALPARAMETERIZATION_HPP_
 #define INCLUDE_CGMLI_CERES_POSELOCALPARAMETERIZATION_HPP_

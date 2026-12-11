@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：
+ * CPU/CUDA 匹配数据边界与 proposal 会话接口。OrbCudaDescriptorRows 用共享所有者保活设备字节及有效行索引。
+ * query.group 是 landmark 身份分组号，forward/reverse/owned 分别服务前向、反向及既有身份优先竞争，距离仍是 Hamming 整数。
+ * 会话在 proposal 开始时换代，独立任务使用私有流和 scratch，固定描述子可在有界缓存跨 proposal 复用。
+ */
+
 #pragma once
 
 #include <array>

@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：ProjectBackendAdapter.hpp
+ * 工程对象与通用后端的边界适配：从相机 rig/IMU/LiDAR 标定构造共享参数，从 MultiFrame 构造 epoch。
+ * 坐标组合应按变量名 T_AB（B 到 A）阅读；像素反投影统一归一化为单位 bearing，支持非针孔相机。
+ */
 #pragma once
 #include "BackendTypes.hpp"
 

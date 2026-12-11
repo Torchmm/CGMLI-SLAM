@@ -32,6 +32,12 @@
 *  POSSIBILITY OF SUCH DAMAGE.
 *********************************************************************/
 /** Authors: Ethan Rublee, Vincent Rabaud, Gary Bradski */
+/*
+ * 中文阅读导引：
+ * ORB 的固定 256 对 BRIEF 采样坐标表。每行依次为第一个采样点 x/y 与第二个采样点 x/y，位序由描述实现按表顺序打包。
+ * 本文件是描述子兼容性的常量基础，CPU、CUDA 和稀疏去重布局共同引用；改变数值会改变整张地图及词袋的描述子语义。
+ */
+
 #pragma once
 namespace cgmli {
     namespace features {

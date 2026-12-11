@@ -1,3 +1,5 @@
+// 阅读导引：steady_clock作用域耗时和按tag汇总统计，供性能观测使用，不参与传感器时间或估计状态。
+// 时间样本为秒；Timer对象保存单次起点，Timing单例累计总和/均值/方差/极值及最近50次滚动均值。
 
 #ifndef INCLUDE_CGMLI_TIMING_TIMER_HPP_
 #define INCLUDE_CGMLI_TIMING_TIMER_HPP_
@@ -57,6 +59,8 @@ namespace timing {
   };
   
   /// \brief Timer class to get timings.
+// 构造默认立即start，析构若仍运行则stop并记一次样本；constructStopped允许延迟开始。
+// discardTiming只取消本次记录；同一Timer不应由多线程并发操作。
   class Timer {
   public:
     Timer(size_t handle, bool constructStopped = false);
@@ -74,6 +78,8 @@ namespace timing {
   };
   
   /// \brief Timing class.
+// 全局tag→handle与累加器；仅新增handle路径带锁，读取、记录和reset未统一加锁，
+// 因此不能把该工具视为任意并发读写安全统计器，调用方需安排初始化/汇总时机或外部同步。
   class Timing{
   public:
     friend class Timer;
@@ -122,6 +128,8 @@ namespace timing {
     
   }; // end class timer
   
+// DebugTimer在Release变成内联空实现；TimerSwitchable另由DEACTIVATE_TIMERS控制，
+// 这两个开关作用不同，不能由DebugTimer别名推断全部计时已关闭。
 #ifdef NDEBUG
   typedef DummyTimer DebugTimer;
 #else

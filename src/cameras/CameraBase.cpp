@@ -1,4 +1,10 @@
 
+/*
+ * 中文阅读导引：
+ * 相机基类的随机几何样本辅助：先在图内随机取像素，再反投影并按给定距离区间缩放方向。
+ * 这些函数用于生成可投影样本，不参与主前端关联或状态优化；实际返回尺度还受具体反投影方向长度约定影响。
+ */
+
 #include <cameras/CameraBase.hpp>
 
 /// \brief cgmli Main namespace of this package.

@@ -119,6 +119,9 @@ imu_parameters:
   max_sample_gap: 0.05
 
 frontend_parameters:
+  # imu / constant_velocity / none，仅切换匹配引导，后端 IMU 不变。
+  # 常速历史不足时退化为 none；无预测仍保留固定双目几何。
+  matching_prediction: "imu"
   max_num_keypoints: 300
   keyframe_parallax: 0.015
   keyframe_translation: 0.10

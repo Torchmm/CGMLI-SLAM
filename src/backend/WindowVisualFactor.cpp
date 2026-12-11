@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：WindowVisualFactor.cpp
+ * 锚定逆距离球面视觉因子和每次求解的评估缓存；把 anchor 射线经世界系转到 observer 相机系。
+ * 残差是预测方向在测量方向处的球面对数映射，经二维切基投影并乘 sqrtInformation；NIS 在白化单位下定义。
+ * 参数位姿均以左 SE(3) 参与，缓存按当前评估点更新相机组合/成对变换，解析或参考数值导数共享几何语义。
+ */
 #include "WindowVisualFactor.hpp"
 #include "VisualSphereBatchMath.hpp"
 #include <algorithm>
@@ -142,6 +148,8 @@ bool VisualEvaluationCache::schurTrialCost(double& cost) {
 }
 
 namespace {
+// 时差只通过 td_ref-td 修正测量 bearing，保持 epoch 时刻和图结构固定。
+// 切向速度经球面更新保持单位长度，相应导数与残差几何必须采用同一修正。
 VisualTimedBearing evaluateTimedBearing(const Eigen::Vector3d& bearing,const Eigen::Vector3d& velocity,
     double reference,double td,bool derivative) {
     VisualTimedBearing result;
@@ -208,6 +216,8 @@ const VisualPairCacheValue* VisualEvaluationCache::bindPair(const double* a,cons
     pair.Rca=ca.C(); pair.Rcb=cb.C(); pair.tca=ca.r(); pair.tcb=cb.r();
     return &pair;
 }
+// Ceres 新评估点到达时刷新共享姿态/相机/成对链及批量结果；同一点的重复 residual/Jacobian 请求复用缓存。
+// 缓存只属于当前借用求解工作区，不可跨图数值版本当成测量或持久状态。
 void VisualEvaluationCache::PrepareForEvaluation(bool evaluateJacobians,bool newPoint) {
     const auto ms=[](auto start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
     if(!ready_ || newPoint) {
@@ -321,6 +331,8 @@ void VisualEvaluationCache::PrepareForEvaluation(bool evaluateJacobians,bool new
         [](const auto& r){return !r.valid;}));
     batchMs+=ms(start);
 }
+// 围绕单位观测方向建立两个正交切向基，把三维方向误差压到二维可观测角误差。
+// 此基与观测噪声白化矩阵配合使用，不能当作针孔归一化像素残差解释。
 Eigen::Matrix<double,3,2> sphereBasis(const Eigen::Vector3d& b) {
     const Eigen::Vector3d axis=std::abs(b.x())<0.8?Eigen::Vector3d::UnitX():Eigen::Vector3d::UnitY();
     Eigen::Matrix<double,3,2> basis;
@@ -345,6 +357,8 @@ public:
     virtual const VisualTimedBearing* bindTimedAnchor(const std::vector<const double*>&,VisualEvaluationCache&,bool) const=0;
     virtual std::optional<VisualTimedObserver> fixedObserver(const std::vector<const double*>&) const=0;
 };
+// 以锚定单位射线和逆距离构造点，经过锚相机→世界→观测相机变换后归一化预测方向。
+// 二维球面切平面误差再白化；解析导数须包括归一化、左位姿耦合、共享外参和时差 bearing 修正。
 class InverseDepthSphereCost final : public CacheableSphereCost {
 public:
     bool packBatch(detail::VisualBatchInput& in,unsigned derivativeMask) const override {
@@ -421,6 +435,8 @@ public:
         const Eigen::Vector3d predicted=pC.normalized();
         const double c=std::clamp(bb.dot(predicted),-1.0,1.0),s=bb.cross(predicted).norm();
         if(c<-1.0+1e-8 || observation_.bearing.dot(bb)<-1.0+1e-8) return false;
+        // 球面对数将预测单位方向映到当前测量方向的切空间，误差长度为夹角。
+        // 投影前还要把原始测量切基运输到时间补偿后的方向，保持噪声白化坐标一致。
         const Eigen::Vector3d logarithm=s<1e-8?Eigen::Vector3d(predicted-c*bb)
             :Eigen::Vector3d((std::atan2(s,c)/s)*(predicted-c*bb));
         // Parallel-transport the raw measurement's basis to its time-corrected bearing.
@@ -466,6 +482,8 @@ public:
         const Eigen::Vector3d local=Rca_*(ba/rho)+tca_;
         Eigen::Matrix3d Ra,Rb,Re,W,cameraRotation;
         Eigen::Vector3d body,observer,rotatedBody,relativeWorld,te,pc;
+        // 同帧不同相机观测中，共用的 T_WB 和 T_BR 抵消，只保留 rig 内相机几何。
+        // 跨帧路径则显式组合两端位姿和共享 rig 标定；两种情况参数布局不同但残差定义相同。
         if(observerPose_==0) {
             // Rig-only stereo: common T_WB and T_BR cancel algebraically. Avoid
             // constructing seven normalized/cached SE3 objects per observation.
@@ -505,6 +523,8 @@ public:
         // cutoff the omitted d^4 term is below double rounding precision.
         const double theta=useSmallAngleSeries?0:std::atan2(s,c);
         const double f=s<1e-8?1.0:(useSmallAngleSeries?1+d/3+2*d*d/15+2*d*d*d/35:theta/s);
+        // 解析路径与参考路径使用同一球面对数残差；小角度系数和其导数共同展开。
+        // 因此这里并非简单三维方向差的二维投影，较大夹角时 theta/sin(theta) 不可省略。
         const Eigen::Vector3d logarithm=f*u;
         // Shortest-arc transport R(b0 -> b). The raw measurement basis is
         // fixed, but its transport MUST also be differentiated for time offset.

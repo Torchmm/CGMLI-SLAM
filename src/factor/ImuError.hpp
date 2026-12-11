@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：ImuError.hpp
+ * 传感器坐标系 S 上的 IMU 预积分、传播、初始化与 15 维误差评估。
+ * 相邻样本积分累积旋转、加速度一次/二次积分、偏置敏感度和协方差，再由平方根信息同时白化残差与导数。
+ * 输入 T_WS 为 S 到 W，速度在 W、bg/ba 在 S；重力向量在 W，并按本实现运动方程中的 -g 项使用。
+ * 后端通过 BodyImuFactor 完成机体坐标/杠杆臂适配和冻结线性化，不应把这里的局部位姿约定直接当成后端左 SE(3)。
+ */
 
 #ifndef INCLUDE_CGMLI_CERES_IMUERROR_HPP_
 #define INCLUDE_CGMLI_CERES_IMUERROR_HPP_

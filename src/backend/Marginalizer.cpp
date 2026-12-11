@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：Marginalizer.cpp
+ * 固定窗口边缘化的线性化与 Schur 消元器：只吸收关联待消变量的活动因子，并把旧先验合入一次。
+ * Ceres 评估已返回局部 Jacobian 和一致鲁棒化结果；H=J^T J、b=J^T r 不应再次乘 PlusJacobian 或再次施加损失。
+ * 分割待消 m 与保留 r 后，以 PSD 伪逆形成 Hrr-Hrm*Hmm†*Hmr 和 br-Hrm*Hmm†*bm；
+ * 弱/零特征方向丢弃，不把 LM 阻尼固化进历史先验。保留参考值是数值副本，允许原帧与深度缓冲区随后删除。
+ */
 #include "Marginalizer.hpp"
 #include "BackendProblem.hpp"
 #include "VisualCudaBatch.hpp"
@@ -131,6 +138,8 @@ Marginalizer::Marginalizer(const BackendOptions& o) : options_(o) {
     }
 #endif
 }
+// 先确定稳定键顺序与切空间列布局，再评估选定活动因子和可选旧先验。
+// 即使标定/历史状态本轮 constant，也注册成可微块以保留其与待消变量的交叉信息。
 bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& factors,
     bool includePrior, bool applyLoss, LinearizedSystem& out, std::string& error) const {
     out=LinearizedSystem();
@@ -281,6 +290,8 @@ bool Marginalizer::psdSolve(const Eigen::MatrixXd& H, const Eigen::MatrixXd& rhs
     x=eig.eigenvectors()*projected;
     return x.allFinite();
 }
+// 仅消费与 eliminate 相交的活动因子；未相交测量继续留作非线性残差，避免既进先验又留在图中。
+// 旧先验总计合入一次；若退出变量完全不接触因子/先验，则可原样复用先验而不迁移其参考。
 MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<BlockKey>& eliminate) const {
     // Global calibration remains a separator variable even when its sensor is frozen.
     MarginalizationResult out;
@@ -370,6 +381,8 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
         H.noalias()-=coupling.transpose()*solution.leftCols(coupling.cols());
         gradient.noalias()-=coupling.transpose()*solution.rightCols(1);
     };
+    // 先消独立标量 rho 可缩小后续状态 Schur 的稠密规模；仅当路标子块确实对角时走此路径。
+    // 历史先验若已耦合多个深度，则保留联合 PSD 消元，不假设路标之间仍然独立。
     if(options_.landmarkFirstMarginalization) {
         std::vector<int> ranges,states;
         for(size_t k=0;k<lin.keys.size();++k) if(eliminate.count(lin.keys[k])) {
@@ -449,6 +462,8 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     }
     formation.droppedGradientNorm=std::sqrt(droppedGradientSquared);
     // Rank zero means no observable retained information, not an identity/diagonal prior.
+    // 从正特征对重建平方根先验：A 的每行为 sqrt(lambda)*u^T，r0 为 u^T*b/sqrt(lambda)。
+    // 零秩表示没有可保留信息，不人为添加单位先验；舍弃的目标常数项不改变后续最优增量。
     if (out.priorRank) {
         Eigen::MatrixXd A(out.priorRank,nr);
         Eigen::VectorXd r0(out.priorRank);

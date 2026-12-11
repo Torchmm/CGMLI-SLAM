@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：FixedLagBackend.hpp
+ * 固定滞后后端的事务协调层：接收前端帧与观测，调度优化、健康/标定决策、窗口裁剪，最后发布一致快照。
+ * 修改先发生在候选窗口；失败时保留上一接受版本，成功后才更新窗口与可供读线程使用的不可变快照。
+ * 前端 refine 仅放开最新且尚未发布状态的 pose 与 speedBias，历史位姿、深度、标定和重力均冻结；
+ * 它使用独立 DenseQR 局部求解和显式像素外点处理，不等同于后端窗口优化或两帧轻量求解。
+ */
 #pragma once
 #include "BackendOptimizer.hpp"
 #include "SlidingWindowManager.hpp"

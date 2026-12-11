@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * YAML 到运行时相机系统及传感器/估计器参数的适配。
+ * 通过 UTF-8 文件路径读取文本后交给 FileStorage，依照 camera_model/畸变类型构造几何。
+ * T_SC/T_SL 的方向在解析层保持原约定；不要根据数据集名字额外交换轴或修改时间。
+ */
 
 #include <algorithm>
 #include <cctype>
@@ -46,6 +52,7 @@ ViParametersReader::ViParametersReader(const std::string& filename) {
 }
 
 // Read and parse a config file.
+// 按模式读取传感器与估计器设置并构造相机系统。读取成功不等于传感器数据/标定已验证正确。
 void ViParametersReader::readConfigFile(const std::string& filename) {
   // A failed reload must not expose a previous rig or append a second copy of it.
   readConfigFile_ = false;
@@ -62,6 +69,7 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                     "Could not open config file: " << filename)
   LOG(INFO) << "Opened configuration file: " << filename;
 
+  // 首先选择 VIO/LIO/LVIO，后续相机是否必需、LiDAR 是否启用都由这一模式控制。
   const auto mode=file["slam_mode"];
   if(!mode.empty()) {
     const std::string value=mode.isString()?std::string(mode):std::string();
@@ -293,6 +301,7 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.imu.s_a);
   if (!file["imu_parameters"]["max_sample_gap"].empty())
     parseEntry(file["imu_parameters"], "max_sample_gap", viParameters_.imu.max_sample_gap);
+  // 可选运行期零速门控；不在这里通过数据估计静止噪声，未提供字段保留结构体默认值。
   const auto zuptNode=file["imu_parameters"]["zupt"];
   if(!zuptNode.empty()) {
     auto& z=viParameters_.imu.zupt;
@@ -319,7 +328,12 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
     parseEntry(file["frontend_parameters"], "num_matching_threads",
                viParameters_.frontend.num_matching_threads);
     // Optional native ORB controls retain their explicit defaults when omitted.
+    // 读取特征/关联策略选项。最终主路径是否覆盖这些值，要继续追踪 initialize 与 Frontend。
     const auto frontendNode=file["frontend_parameters"];
+    if(!frontendNode["matching_prediction"].empty()) {
+      std::string mode;parseEntry(frontendNode,"matching_prediction",mode);
+      viParameters_.frontend.matching_prediction=parseMatchingPredictionMode(mode);
+    }
     if(!frontendNode["require_keyframe_anchor_for_promotion"].empty())
       parseEntry(frontendNode,"require_keyframe_anchor_for_promotion",viParameters_.frontend.require_keyframe_anchor_for_promotion);
     if(!frontendNode["max_tracking_seeds"].empty()) parseEntry(frontendNode,"max_tracking_seeds",viParameters_.frontend.max_tracking_seeds);
@@ -377,6 +391,7 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
   }
 
   // Parameters regarding the estimator.
+  // 窗口和地标信息保留政策相互关联，但图像状态配额不随 IMU/LiDAR 样本数增加。
   const auto windowNode=file["estimator_parameters"];
   if(!windowNode["max_imu_interval_seconds"].empty())
     parseEntry(windowNode,"max_imu_interval_seconds",viParameters_.estimator.max_imu_interval_seconds);
@@ -425,6 +440,7 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.estimator.p_dbow);
 
   // Some options for how and what to output.
+  // 补充求解器、NIS 与物理一致性选项。NIS 门限作用于白化残差平方，不是原始像素误差。
   const auto estimatorNode = file["estimator_parameters"];
   if (!estimatorNode["backend_max_retries"].empty())
     parseEntry(estimatorNode, "backend_max_retries", viParameters_.estimator.backend_max_retries);
@@ -546,6 +562,8 @@ bool ViParametersReader::getCameraCalibration(
 }
 
 // Get the camera calibration via the configuration file.
+// 逐相机检查尺寸、畸变模型、内参及齐次外参，保持 C→S 方向。
+// 配置合法性并不能单独证明外参/时延数值与真实数据集一致。
 bool ViParametersReader::getCalibrationViaConfig(
     std::vector<CameraCalibration,Eigen::aligned_allocator<CameraCalibration>> & calibrations,
     cv::FileNode cameraNode) const {
@@ -715,6 +733,7 @@ bool ViParametersReader::getCalibrationViaConfig(
   return gotCalibration;
 }
 
+// 读取 LiDAR 到 IMU 的 T_SL 及时间/地图参数；不会自动根据 FLU/FRD 字样重复转换轴。
 bool ViParametersReader::getLiDARCalibration(const cv::FileNode& calibrationNode, cgmli::LidarParameters& lidarParameters){
   cv::FileNode T_SL_node = calibrationNode["T_SL"];
   if(!T_SL_node.isSeq() || T_SL_node.size()!=16) return false;

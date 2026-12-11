@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：GravityDirection.hpp
+ * 全局重力方向变量的球面约束与弱方向先验；方向是单位三向量，实际可优化自由度为二维。
+ * 重力模长留在 IMU 参数中，方向快照供状态/全局输出使用；这里的符号应结合 ImuError 中 -g 的运动残差阅读。
+ */
 #pragma once
 #include <ceres/sphere_manifold.h>
 #include <ceres/sized_cost_function.h>

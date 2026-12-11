@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：ImuError.cpp
+ * 传感器坐标系 S 上的 IMU 预积分、传播、初始化与 15 维误差评估。
+ * 相邻样本积分累积旋转、加速度一次/二次积分、偏置敏感度和协方差，再由平方根信息同时白化残差与导数。
+ * 输入 T_WS 为 S 到 W，速度在 W、bg/ba 在 S；重力向量在 W，并按本实现运动方程中的 -g 项使用。
+ * 后端通过 BodyImuFactor 完成机体坐标/杠杆臂适配和冻结线性化，不应把这里的局部位姿约定直接当成后端左 SE(3)。
+ */
 
 #include <glog/logging.h>
 
@@ -56,6 +63,8 @@ ImuError::ImuError(const cgmli::ImuMeasurementDeque & imuMeasurements,
   }
 }
 
+// 在已有预积分终点之后追加样本，维护与完整重积分一致的积分量、偏置导数和协方差。
+// 时间边界插值及噪声离散化需要与 redoPreintegration 对齐，不能只累加原始角速度/加速度。
 int ImuError::append(const cgmli::kinematics::Transformation& /*T_WS*/,
                      const cgmli::SpeedAndBias & speedAndBiases,
                      const cgmli::ImuMeasurementDeque & imuMeasurements, const cgmli::Time& t_1)
@@ -238,6 +247,8 @@ int ImuError::append(const cgmli::kinematics::Transformation& /*T_WS*/,
   for(size_t j=0; j<4; ++j) {
     dPdsigma_.at(j) = 0.5 * dPdsigma_.at(j) + 0.5 * dPdsigma_.at(j).transpose().eval();
   }
+  // 协方差由四类连续时间噪声强度的平方加权组成：陀螺/加计白噪声及两种偏置随机游走。
+  // 随后求逆平方根形成白化矩阵；残差平方范数才对应完整相关协方差下的马氏距离。
   P_delta_ = dPdsigma_.at(0)*imuParameters_.sigma_g_c*imuParameters_.sigma_g_c;
   P_delta_ += dPdsigma_.at(1)*imuParameters_.sigma_a_c*imuParameters_.sigma_a_c;
   P_delta_ += dPdsigma_.at(2)*imuParameters_.sigma_gw_c*imuParameters_.sigma_gw_c;
@@ -251,6 +262,8 @@ int ImuError::append(const cgmli::kinematics::Transformation& /*T_WS*/,
 }
 
 // Propagates pose, speeds and biases with given IMU measurements.
+// 从参考偏置重新积分整段 IMU；同时传播姿态、速度/位置积分、偏置敏感度与误差协方差。
+// 积分缓存受互斥锁保护；冻结后端因子在构造时完成此步骤，一次求解内不因 Evaluate 隐式改变参考。
 int ImuError::redoPreintegration(const cgmli::kinematics::Transformation& /*T_WS*/,
                                  const cgmli::SpeedAndBias & speedAndBiases) const {
 
@@ -532,6 +545,8 @@ std::shared_ptr<ImuErrorBase> ImuError::clone() const
 }
 
 // Propagates pose, speeds and biases with given IMU measurements.
+// 独立状态预测入口：用原始 IMU 将 T_WS 和世界速度/传感器偏置推进到目标时间，
+// 可同时输出协方差和状态转移 Jacobian；它是传播，不是把 15 维因子残差反向用于更新。
 int ImuError::propagation(const cgmli::ImuMeasurementDeque & imuMeasurements,
                           const cgmli::ImuParameters & imuParams,
                           cgmli::kinematics::Transformation& T_WS,
@@ -874,6 +889,8 @@ bool ImuError::EvaluateWithMinimalJacobians(double const* const * parameters,
                                   Eigen::Vector3d(0,0,imuParameters_.g),nullptr);
 }
 
+// 残差评估先读取两端传感器姿态/速度偏置，再相对参考偏置修正缓存积分量。
+// 重力向量是 W 中的约定向量，位置与速度项分别含 -0.5*g*dt²、-g*dt；勿额外按直觉翻转符号。
 bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double* residuals,
                                         double** jacobians,double** jacobiansMinimal,
                                         const Eigen::Vector3d& gravityVector,double* gravityJacobian) const {
@@ -980,6 +997,8 @@ bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double*
     F1.block<3,3>(6,6) = -C_S0_W;
 
     // the overall error vector
+    // 未白化物理误差按 [位置,旋转,速度,bg,ba] 排列；位置/速度转回起始 S0 系与预积分比较。
+    // 旋转采用 2*四元数向量部的局部误差，偏置项为起点减终点；后续统一左乘平方根信息。
     Eigen::Matrix<double, 15, 1> error;
     error.segment<3>(0) =  C_S0_W * delta_p_est_W + acc_doubleintegral_
         + F0.block<3,6>(0,9)*Delta_b;
@@ -991,8 +1010,12 @@ bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double*
     }
 
     // error weighting
+    // 统一白化整个 15 维误差，保留位置、姿态、速度和偏置之间的相关性；
+    // 后续每个 Jacobian 同乘相同矩阵，因此 NIS 与正规方程使用一致统计尺度。
     weighted_error = squareRootInformation_ * error;
 
+    // 重力导数先在物理位置/速度误差中按 dt²/2 与 dt 建立，再由同一平方根信息白化。
+    // BodyImuFactor 若输入单位方向，还会补乘固定重力模长的链式导数。
     if(gravityJacobian) {
       Eigen::Matrix<double,15,3> physical=Eigen::Matrix<double,15,3>::Zero();
       physical.topRows<3>()=-0.5*Delta_t*Delta_t*C_S0_W;

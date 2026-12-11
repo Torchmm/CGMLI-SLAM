@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 传感器输入、接受状态、轨迹传播器与输出回调的公共接口。
+ * State 的姿态是 T_WS，速度为世界系，bias 属于 IMU 测量坐标；后端的 Body 表示通过适配转换。
+ * 轨迹插值/惯性传播是查询工具，不应与滑窗图优化或一次新测量验收混淆。
+ */
 
 #ifndef INCLUDE_CGMLI_VIINTERFACE_HPP_
 #define INCLUDE_CGMLI_VIINTERFACE_HPP_
@@ -148,6 +154,8 @@ private:
 
 
 /// @brief Struct to hold all estimated states at a certain time instant.
+// 对外接受状态的载体：T_WS 是 IMU→世界，v_W 是 IMU 原点世界速度，bias 属于测量系。
+// previousImuMeasurements 用于后续查询传播；它不是每条传感器测量的全局历史。
 struct State {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   kinematics::Transformation T_WS; ///< Transformation between World W and Sensor S.
@@ -168,6 +176,7 @@ struct State {
 };
 
 /// @brief Simple enum to denote the tracking quality.
+// 输出跟踪质量标签；具体阈值由发布路径计算，标签本身不保证位置误差或信息矩阵秩。
 enum class TrackingQuality {
   Good, ///< Good quality for at least 30% of the image containing tracks.
   Marginal, ///< Marginal quality below that 30% level.
@@ -216,6 +225,7 @@ private:
 /// Trajectory::stateIds() from different threads. Using references returned by
 /// member functions (e.g. by Trajectory::stateIds()) must also be synchronized
 /// with non-const member function calls (e.g. Trajectory::update()).
+// 缓存接受状态并提供按身份/时间查询；精确节点与时间插值需区别对待。
 class Trajectory {
  public:
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW

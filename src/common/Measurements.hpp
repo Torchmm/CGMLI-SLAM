@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 传感器测量类型与时间戳容器。
+ * 这里保存输入量本身，不代表测量已经同步、去畸变或通过后端验收。
+ * 加速度/角速度的轴向与单位由数据适配及配置保证，不能在多个模块重复变换。
+ */
 
 #ifndef INCLUDE_CGMLI_MEASUREMENTS_HPP_
 #define INCLUDE_CGMLI_MEASUREMENTS_HPP_
@@ -71,6 +77,8 @@ struct Measurement {
 };
 
 /// \brief IMU measurements. For now assume they are synchronized:
+// 构造顺序是角速度 gyro、加速度 accel；ThreadedSlam 的输入函数参数次序需另看接口，
+// 适配时不能因为都是 Vector3 而交换。单位分别 rad/s、m/s²。
 struct ImuSensorReadings {
   /// \brief Default constructor.
   ImuSensorReadings()
@@ -118,6 +126,8 @@ struct LidarSensorReadings {
 };
 
 /// \brief Camera measurement.
+// timeStamp 属于共同 epoch；originalImageTimestamp/imageTimeOffsetNs 保存每相机来源。
+// 保存时间偏移与在因子中启用补偿是两件事，不能因字段存在就再次改时间。
 struct CameraData {
   
   struct DeepLearningImageData{

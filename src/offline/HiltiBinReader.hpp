@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 离线二进制读取的数据契约。RecordIndex 是位置索引，Sample/Scan 才拥有解码数据。
+ * sensorNs 用于估计时序，bagNs 仅用于诊断；点云仍在 LiDAR L 系，尚未去畸变或乘外参。
+ * 相机数组的有效前缀必须与配置相机顺序一致，组包不重复使用图像。
+ */
 #pragma once
 
 #include <array>

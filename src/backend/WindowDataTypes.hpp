@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：WindowDataTypes.hpp
+ * 滑窗视觉数据模型：将测量、路标身份、深度初始化和批量前端更新分开表示。
+ * WindowLandmark 仅存锚点与生命周期元信息，rho 属于图；LandmarkEstimate 是单次接受版本导出的值。
+ * 时间补偿使用 td_ref-td 作用于单位 bearing 的切向速度，epoch 的身份和拓扑不随 td 优化而改变。
+ */
 #pragma once
 
 #include <cstdint>
@@ -11,6 +17,8 @@ namespace cgmli { namespace backend {
 /// The observation table owns measurements; frame/landmark indices contain keys only.
 /// Absorbed measurements may help appearance association, but must never be resubmitted
 /// as independent evidence after their original factor has entered a marginal prior.
+// 观测用途不是简单有效/无效标志：TrackingOnly 可用于关联，LiveFactor 参与当前求解，
+// Absorbed 的信息已进入先验；隐式锚即使没有独立残差 ID，也可能属于已消费证据。
 enum class ObservationUse { TrackingOnly, LiveFactor, Absorbed };
 struct ObservationOptions {
     double pixelSigma = 1.0; // Standard deviation in the original image, not ORB patch diameter.

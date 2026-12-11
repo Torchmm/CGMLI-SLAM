@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：ErrorInterface.hpp
+ * 工程因子诊断接口，统一暴露残差维度、参数维度以及最小 Jacobian 的可选评估方式。
+ * 数值检查通过 Ceres 参数块和局部流形比较 Jacobian，用于验证导数约定，不参与正常状态更新。
+ */
 
 #ifndef INCLUDE_CGMLI_CERES_ERRORINTERFACE_HPP_
 #define INCLUDE_CGMLI_CERES_ERRORINTERFACE_HPP_

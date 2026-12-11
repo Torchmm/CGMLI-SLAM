@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 配置在内存中的参数模型；实际缺省值/读取规则还应结合 ViParametersReader。
+ * T_SC 将相机 C 坐标变到 IMU S，T_BS 将 IMU S 变到后端 Body B；长度米、角度弧度。
+ * 注意：参数字段存在不代表当前主流程一定使用它，例如 OKVIS 路径会覆盖部分匹配策略。
+ */
 
 #ifndef INCLUDE_CGMLI_PARAMETERS_HPP_
 #define INCLUDE_CGMLI_PARAMETERS_HPP_
@@ -12,6 +18,7 @@
 #include <kinematics/Transformation.hpp>
 #include <optional>
 #include <string>
+#include <stdexcept>
 
 /// \brief cgmli Main namespace of this package.
 namespace cgmli {
@@ -74,6 +81,8 @@ struct CameraParameters{
  * A simple struct to specify properties of an IMU.
  *
  */
+// 运行时零速约束的检测和噪声设置，不等同于首次静止初始化的选项。
+// require_visual_confirmation 决定是否强制要求原始图像的静止证据。
 struct ZuptParameters {
   bool enabled=true,require_visual_confirmation=false;
   double duration_s=1.0;
@@ -108,7 +117,26 @@ struct ImuParameters{
 /**
  * @brief Parameters for detection etc.
  */
+// 特征/关联/关键帧参数入口。需要继续查 Frontend.cpp 的最终赋值，
+// 特别是当前 OKVIS 主流程会覆盖 stagedMatching、promotion 预算与 RANSAC 次数。
+// 只选择匹配搜索的运动引导，不关闭后端 IMU 或改变测量时间。
+enum class MatchingPredictionMode { Imu, ConstantVelocity, None };
+inline const char* matchingPredictionName(MatchingPredictionMode mode) {
+  switch(mode) {
+  case MatchingPredictionMode::Imu:return "imu";
+  case MatchingPredictionMode::ConstantVelocity:return "constant_velocity";
+  case MatchingPredictionMode::None:return "none";
+  }
+  return "invalid";
+}
+inline MatchingPredictionMode parseMatchingPredictionMode(const std::string& value) {
+  if(value=="imu")return MatchingPredictionMode::Imu;
+  if(value=="constant_velocity")return MatchingPredictionMode::ConstantVelocity;
+  if(value=="none")return MatchingPredictionMode::None;
+  throw std::invalid_argument("matching_prediction must be imu, constant_velocity, or none");
+}
 struct FrontendParameters {
+  MatchingPredictionMode matching_prediction=MatchingPredictionMode::Imu;
   int max_num_keypoints; ///< Restrict to a maximum of this many keypoints per img (strongest ones).
   double keyframe_parallax = 0.015; ///< Rotation-compensated S2 parallax [rad], not normalized pinhole pixels.
   double keyframe_translation = 0.10; ///< Accumulated displacement from retained reference keyframe [m].
@@ -145,6 +173,8 @@ struct FrontendParameters {
 /**
  * @brief Parameters regarding the estimator.
  */
+// 后端数值选项与窗口政策。realtime_time_limit 只累计 Ceres 时间；
+// window_size 是保留的图像/虚拟图像状态数量，IMU 采样不独立占一个窗口槽。
 struct EstimatorParameters {
   // Health checks use explicit physical units. Pose envelopes are engineering
   // bounds, not covariance-derived probabilities or extra optimization factors.
@@ -191,6 +221,8 @@ struct OutputParameters {
 
 
 /// @brief  Struct to specify the parameters of a LiDAR sensor
+// 点云时间、局部地图和点面残差参数。td_lidar_s 是 LiDAR 总时差的初值，在线优化同一个总偏移；
+// 点面因子只补当前总偏移相对于关联参考值的差，不能将初值与在线值重复相加。
 struct LidarParameters {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     cgmli::kinematics::Transformation T_SL;   ///< Transformation from LiDAR to sensor (IMU) frame.

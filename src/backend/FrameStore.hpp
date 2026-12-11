@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：FrameStore.hpp
+ * 滑窗帧测量的拥有式存储：复制 MultiFrame 的特征、描述子和可选图像，并保存按 epoch 归属的 IMU 样本。
+ * 从帧提取像素/单位 bearing 及噪声，供 LandmarkStore 与视觉因子使用；相机位姿通过图中 T_WB 和标定组合。
+ * 帧身份和原始测量在滑窗内稳定，输出/关联用副本避免外部可写对象绕开窗口事务。
+ */
 #pragma once
 #include "BackendTypes.hpp"
 #include <common/Measurements.hpp>

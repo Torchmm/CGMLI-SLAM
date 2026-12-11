@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：
+ * Frame 与 ORB 的配置/重力适配声明。configureOrb 创建实例，bindOrb 复用已标定实例，二者都把同一 Feature2D 同时装入 detector/extractor 槽。
+ * 每帧描述前需更新相机坐标重力；相机位姿入口 T_WC 和相机组入口 T_WS 不能混用，否则会重复或漏乘外参。
+ */
+
 #pragma once
 #include <visual/features/OrbFeatureExtractor.hpp>
 #include <kinematics/Transformation.hpp>

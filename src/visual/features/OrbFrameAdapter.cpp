@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：
+ * 将 ORB 提取器绑定到 Frame/MultiFrame 并更新重力方向的轻量适配。
+ * 整组构造/绑定先验证全部相机再发布，避免中途失败留下半配置组；绑定使用几何对象身份保证 LUT 与相机一致。
+ * 重力只作为方向旋转：单相机入口使用 T_WC 的逆旋转，多相机入口按 T_SC 与 T_WS 的逆旋转依次进入 C。
+ */
+
 #include <visual/features/OrbFrameAdapter.hpp>
 #include <visual/Frame.hpp>
 #include <visual/MultiFrame.hpp>

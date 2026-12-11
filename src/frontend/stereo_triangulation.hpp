@@ -1,4 +1,10 @@
 
+/*
+ * 中文阅读导引：
+ * 双射线三角化声明。中心和方向必须在同一参考系，方向的尺度约定由调用者保证；返回齐次坐标及有效/近似平行标记。
+ * 这是独立几何工具，阅读当前窗口种子升级流程时应转到 FrontendAssociation::triangulate。
+ */
+
 #ifndef INCLUDE_CGMLI_TRIANGULATION_STEREO_TRIANGULATION_HPP_
 #define INCLUDE_CGMLI_TRIANGULATION_STEREO_TRIANGULATION_HPP_
 

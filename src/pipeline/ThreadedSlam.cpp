@@ -1,3 +1,11 @@
+/**
+ * 【中文阅读导航】
+ * 运行时编排主干，建议先读 initialize → processFrame → stage → optimizeAndPublish → publishStep。
+ * 控制线程只在上一轮写事务结束后做关联/插入；当前帧特征提取可与上一帧优化重叠。
+ * 成功快照、输出回调、绘图数据分层发布；未验收预测不得当作已接受轨迹输出。
+ * T_AB 表示 B 到 A；后端使用 Body B，外部 State 主要使用 IMU S，转换见 StateOutput。
+ * 本文件的异常、重试、回滚与队列关闭是算法时序的一部分，阅读时不要只跟踪数值求解。
+ */
 #include <pipeline/ThreadedSlam.hpp>
 #include <backend/BackendFactors.hpp>
 #include <backend/FrameStore.hpp>
@@ -92,6 +100,8 @@ namespace cgmli {
     }
 
 
+    // 把参数转成后端选项、相机/IMU/LiDAR 模型和线程资源。先校验单位/范围与模式组合，
+    // 再初始化标定/重力、预热 ORB，最后启动发布和可视化消费者；此时尚无接受轨迹。
     void ThreadedSlam::initialize() {
         const bool visual=usesVision(parameters_.mode);
         if (visual && !parameters_.nCameraSystem.numCameras()) throw Exception("A calibrated camera rig is required");
@@ -158,6 +168,7 @@ namespace cgmli {
                     metricBaseline = metricBaseline || (parameters_.nCameraSystem.T_SC(a)->r() - parameters_.nCameraSystem.T_SC(b)->r()).norm() > 1e-6;
             if (!metricBaseline) throw Exception("Metric visual SLAM requires a nonzero calibrated rig baseline or enabled IMU");
         }
+        // 将配置转换成实际提取器选项；CPU/CUDA 描述子 profile 仍须在各历史帧间保持兼容。
         features::OrbExtractorOptions orbOptions;
         orbOptions.maxFeatures = parameters_.frontend.max_num_keypoints; orbOptions.pyramidLevels = parameters_.frontend.orb_pyramid_levels;
         orbOptions.scaleFactor = float(parameters_.frontend.orb_scale_factor); orbOptions.initialFastThreshold = parameters_.frontend.orb_fast_threshold;
@@ -172,17 +183,22 @@ namespace cgmli {
         if(visual) frontend_->setOrbOptions(orbOptions);
         frontend_pose::Options poseOptions;
         poseOptions.solver.analyticAbsoluteJacobians=parameters_.frontend.pose_analytic_absolute_jacobians;
+        // 当前主路径固定绝对位姿 RANSAC 预算，覆盖结构体中的自适应缺省值。
+        // 因此修改 pose_adaptive_ransac 字段不应被直接理解为这条路径已改变。
         poseOptions.adaptiveAbsoluteBudget=false;
         poseOptions.solver.ransac.max_iterations=50;poseOptions.solver.ransac.min_iterations=50;
         if(visual) frontend_->setPoseSolverOptions(poseOptions);
         LOG(INFO)<<"[LandmarkBudget] policy=okvis promotions_per_frame=0 active_initialized_soft_limit=0"
             <<" max_tracking_seeds="<<parameters_.frontend.max_tracking_seeds;
         LOG(INFO)<<"[Pose] analytic_absolute_jacobians="<<poseOptions.solver.analyticAbsoluteJacobians
-            <<" policy=okvis absolute_ransac_max_iterations=50 normal_relative_ransac=0 wide_appearance_recovery=0";
+            <<" policy=okvis absolute_ransac_max_iterations=50 normal_relative_ransac=0 wide_appearance_recovery=0"
+            <<" matching_prediction="<<matchingPredictionName(parameters_.frontend.matching_prediction);
         if(visual) frontend_->setOrbMatchingThreshold(parameters_.frontend.orb_matching_threshold);
         std::string error;
+        // 把 IMU 相机标定转换为后端 Body 参数与固定 rig 基线；只有参考 rig 是共享优化块。
         if (!estimator_.initializeRig(parameters_.nCameraSystem, parameters_.lidar ? parameters_.lidar->T_SL : kinematics::Transformation(),
             error, calibration.td_camera_initial_s, parameters_.lidar ? parameters_.lidar->td_lidar_s : 0, imu.T_BS)) throw Exception(error);
+        // 重力是固定模长的方向变量，从 +Z 参考开始并带方向先验；不是额外三个任意加速度偏置。
         if(imu.estimate_gravity_direction && !estimator_.initializeGravityDirection(
             Eigen::Vector3d::UnitZ(),imu.sigma_gravity_direction_rad,error)) throw Exception(error);
         if (calibration.estimate_td_camera && !estimator_.setCameraTimeOffsetBounds(
@@ -282,6 +298,8 @@ namespace cgmli {
     bool ThreadedSlam::addImages(const Time& stamp, const std::map<size_t, cv::Mat>& images, const std::map<size_t, cv::Mat>& depths) {
         return addImagesWithTimestamps(stamp,images,{},depths);
     }
+    // 完整相机组入队：保留各相机原始时间，image_delay 只在这里校正一次。
+    // 图像组参考时刻用于建状态，各相机偏移仍保留给诊断和 bearing 时间补偿。
     bool ThreadedSlam::addImagesWithTimestamps(const Time& stamp,const std::map<size_t,cv::Mat>& images,
         const std::map<size_t,Time>& originalTimes,const std::map<size_t,cv::Mat>& depths) {
         if (shutdown_ || stopping_ || faulted_ || !usesVision(parameters_.mode)) return false;
@@ -317,6 +335,7 @@ namespace cgmli {
         }
         return !dropped;
     }
+    // 输入线程只验证并排队原始 IMU；真正积分和图更新在控制线程/优化事务中进行。
     bool ThreadedSlam::addImuMeasurement(const Time& stamp, const Eigen::Vector3d& acceleration, const Eigen::Vector3d& gyro) {
         if (shutdown_ || stopping_ || faulted_ || !parameters_.imu.use || !acceleration.allFinite() || !gyro.allFinite()) return false;
         ImuMeasurement m; m.timeStamp = stamp; m.measurement.accelerometers = parameters_.imu.s_a.cwiseProduct(acceleration); m.measurement.gyroscopes = gyro;
@@ -330,6 +349,7 @@ namespace cgmli {
         return !dropped;
     }
     bool ThreadedSlam::addLidarMeasurement(const Time&, const Eigen::Vector3d&) { return false; }
+    // 扫描批量入队，scanEndNs 与点时间约定要匹配；此接口不把整扫描当成同时刻点云。
     bool ThreadedSlam::addLidarScan(int64_t scanEndNs,std::vector<lidar::Point> points) {
         if(!lidarFrontend_ || shutdown_ || stopping_ || faulted_ || scanEndNs<0 || scanEndNs>4294967295999999999LL) return false;
         const int64_t corrected=scanEndNs+std::llround(parameters_.lidar->td_lidar_s*1e9);
@@ -348,6 +368,8 @@ namespace cgmli {
     }
     bool ThreadedSlam::addDepthMeasurement(const Time&, const cv::Mat&, const std::optional<cv::Mat>&) { return false; }
     void ThreadedSlam::writeDebugStatisticsCsv(const std::string&) { setError("LiDAR debug statistics are unavailable while submapping is deferred"); }
+    // 将 IMU 输入队列并入控制线程缓冲，保证当前图像时刻之后还有积分包围样本。
+    // 返回 false 表示暂时缺少覆盖，不代表已经得到一个可发布的 IMU-only 状态。
     bool ThreadedSlam::collectImu(const Time& time) {
         if (!parameters_.imu.use) return true;
         ImuMeasurement m;
@@ -359,6 +381,8 @@ namespace cgmli {
         }
         return true;
     }
+    // 已有接受状态时由 IMU（或无 IMU 的运动模型）预测当前帧；首次则检查静止 IMU 初始化。
+    // 预测只用于提取/匹配初值，不能跳过后续联合求解与质量验收。
     bool ThreadedSlam::predict(const MultiFrame& frame, State& state) {
         state = State{}; state.id = StateId(frame.id()); state.timestamp = frame.timestamp(); state.omega_S.setZero();
         if (!latestLocal_.id.isInitialised()) {
@@ -419,6 +443,8 @@ namespace cgmli {
         if (parameters_.imu.use) state.omega_S = factor::gyroAt(imuBuffer_, frame.timestamp()) - state.b_g;
         return state.T_WS.T().allFinite() && state.v_W.allFinite() && state.b_g.allFinite() && state.b_a.allFinite();
     }
+    // 在每个相机独立提取器上生成关键点、描述子与反投影缓存。
+    // 描述子使用重力对齐后的相机姿态；不修改真实估计世界系，也不把该旋转写回位姿。
     void ThreadedSlam::extract(const MultiFramePtr& frame, const State& state) {
         const auto started=std::chrono::steady_clock::now();
         // This cache belongs to the control thread. In particular, do not fetch
@@ -485,6 +511,8 @@ namespace cgmli {
         auto data=std::make_shared<ViVisualizer::VisualizationData>(); data->featureDebug=std::move(debug);
         visualizationQueue_.PushNonBlockingDroppingIfFull(data,2);
     }
+    // 构造当前帧的私有候选估计器，插入图像/IMU并调用视觉前端，必要时加入 ZUPT/LiDAR。
+    // 候选成功后交给联合后端；stagedCheckpoint_ 保留插入前恢复点，最终失败时使用，未接受前不能发布。
     bool ThreadedSlam::stage(const MultiFramePtr& frame, const State& sensor) {
         const auto state = pipeline::bodyPrediction(sensor, parameters_.imu.T_BS); auto candidate = estimator_; std::string error;
         const bool visualMode=usesVision(parameters_.mode);
@@ -506,6 +534,8 @@ namespace cgmli {
             currentImu=added.id;
         }
         const double predictedImuNis=imuNis();
+        // 第一状态没有上一条 IMU 边可固定参考，因此添加初始 pose/speed/bias 先验和启用的标定先验。
+        // 这里矩阵按因子接口解释为平方根信息，不能把数值直接当作协方差或信息矩阵。
         if (first) {
             const auto& graph = candidate.window().graph();
             const auto submit = [&](backend::FactorRecord prior) { const auto result = candidate.addFactor(std::move(prior)); if (!result.accepted()) throw Exception(result.message); };
@@ -553,6 +583,8 @@ namespace cgmli {
         }
         const bool frontendWasInitialized=frontend_&&frontend_->isInitialized();
         bool keyframe = false;
+        // 前端在候选图中处理成熟地图、种子和双目，不直接发布；返回值首先表示关联事务能否完成。
+        // 是否 trackingAccepted 还需读取 lastAssociationReport，不能仅凭 associated 判断几何强度。
         const bool associated = visualMode && frontend_->dataAssociationAndInitialization(candidate, parameters_, frame, false, &keyframe);
         pendingAssociation_ = visualMode?frontend_->lastAssociationReport():FrontendAssociationReport{};
         if(currentImu && sampleImu) {
@@ -566,6 +598,8 @@ namespace cgmli {
         if (parameters_.output.display_matches && visualizationOutput_ && visualizationOutput_->wantsFeatureDebug())
             try { prepareFeatureDebug(frame,pendingAssociation_); }
         catch (const std::exception& e) { LOG(WARNING) << "[Debug] Match snapshot skipped: " << e.what(); }
+        // 关联事务失败时，有 IMU 才允许把当前帧作为视觉 Invalid 的惯性候选继续送后端。
+        // 视觉-only 情况缺少独立约束，必须拒绝，不能发布运动预测伪装定位。
         if (!associated) {
             LOG_IF(WARNING,visualMode)<<"[VIO] Visual ingestion failed; frame="<<frame->id()
                 <<" imu_only="<<parameters_.imu.use<<" reason="<<pendingAssociation_.message;
@@ -583,6 +617,7 @@ namespace cgmli {
             if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
             return false;
         }
+        // 运行时零速因子也属于本轮候选图；静止检测失败只是不加 ZUPT，不代表整个估计事务失败。
         if(pipeline::runtimeZuptActive(parameters_)) {
             std::optional<pipeline::RuntimeVisualFrame> visual;
             if(visualMode&&parameters_.imu.zupt.require_visual_confirmation) {
@@ -612,6 +647,8 @@ namespace cgmli {
                     <<" speed_before_mps="<<candidate.window().estimate(state.id)->speedBias.head<3>().norm();
         }
         frontendWasInitialized_=frontendWasInitialized;
+        // 写权限交接前保存插入前完整旧估计器，供最终失败回滚。求解/标定重试则依赖后端
+        // 的求解前检查点，保留已经 stage 的当前帧，不能直接替换成这个插入前窗口。
         stagedCheckpoint_.emplace(std::move(estimator_));
         estimator_ = std::move(candidate); pendingFrame_ = frame; pendingImu_ = imuBuffer_; staged_ = true;
         optimizationAttempts_=0; pendingPrediction_=state;
@@ -628,6 +665,8 @@ namespace cgmli {
         return true;
     }
 
+    // 在当前候选窗口上构建虚拟扫描与点面因子。
+    // 观测使用所绑定锚状态和真实点时间；地图是关联参考，只有后验验收后才允许更新地图。
     bool ThreadedSlam::stageLidar(ViSlamBackend& candidate,const std::optional<backend::StateEstimate>& previous,
         const State& next) {
         using backend::SensorHealth;
@@ -700,6 +739,8 @@ namespace cgmli {
         return true;
     }
 
+    // 根据成功联合优化结果重新检查 LiDAR 匹配并更新地图/锚状态。
+    // 这一步跟在数值验收之后，避免失败预测污染后续扫描使用的局部地图。
     void ThreadedSlam::commitLidar(const backend::StepReport& step) {
         if(!lidarMap_) return;
         const auto calibration=parameters_.lidar->online_calibration.enabled()?std::optional<lidar::Calibration>(lidarCalibration()):std::nullopt;
@@ -820,6 +861,9 @@ namespace cgmli {
     }
 
 
+    // 控制线程的推进状态机，不等同于一次完整同步优化。
+    // 顺序为准备输入/IMU预测→提取可重叠→等待上一写事务→重预测→关联插入→启动异步求解。
+    // 调用者应结合 hasPendingImages/hasPendingWork 排空工作，不能把一次 true 当成已发布一帧。
     bool ThreadedSlam::processFrame() {
         if (shutdown_) return false;
         const auto processStarted=std::chrono::steady_clock::now();
@@ -859,7 +903,8 @@ namespace cgmli {
                     setError("Dropped non-increasing epoch timestamp");
                     return true;
                 }
-                if (parameters_.imu.use && imuBuffer_.empty()) {
+                if (parameters_.imu.use && imuBuffer_.empty())
+                {
                     ImuMeasurement earliest;
                     if (imuQueue_.getCopyOfFront(&earliest) && earliest.timeStamp > before(time, overlap)) {
                         epochQueue_.PopFrontIf(&epoch, [&](const auto& p) {return p.timestamp == time; });
@@ -884,14 +929,16 @@ namespace cgmli {
                 if (nextId_ == std::numeric_limits<uint64_t>::max()) throw Exception("State IDs exhausted");
                 auto frame = std::make_shared<MultiFrame>(parameters_.nCameraSystem, time, nextId_++);
                 const auto& packet=epoch.cameras;
-                for (size_t c = 0; c < packet.size(); ++c) {
+                for (size_t c = 0; c < packet.size(); ++c)
+                {
                     frame->setImage(c, packet[c].measurement.image);
                     frame->setDepthImage(c, packet[c].measurement.depthImage);
                     if (packet[c].measurement.originalImageTimestamp)
                         frame->setImageTiming(c,*packet[c].measurement.originalImageTimestamp,packet[c].measurement.imageTimeOffsetNs);
                 }
                 State prediction{};
-                if (!predict(*frame, prediction)){
+                if (!predict(*frame, prediction))
+                {
                     if (faulted_) return false;
                     // Startup can discard old stationary-test samples. Once a
                     // state exists, keep the IMU interval needed from that state.
@@ -902,6 +949,7 @@ namespace cgmli {
                 // The backend may still be solving frame N-1. Extraction of N
                 // touches only its own images, per-camera extractors and cached
                 // accepted state/calibration, never mutable estimator contents.
+                // 这里允许当前帧提取与上一帧联合优化重叠：提取只读已接受缓存，尚不访问关联图。
                 if(usesVision(parameters_.mode)) extract(frame,prediction);
                 preparedFrame_ = frame;
                 preparedPrediction_ = prediction;
@@ -923,6 +971,8 @@ namespace cgmli {
             // Matching and IMU insertion use the newest accepted seed. The ORB
             // gravity direction remains the predicted direction used at extraction;
             // descriptor rows are not regenerated when a newer solve completes.
+            // 等待后可能出现更新的接受状态，因此重新计算匹配初值；描述子不重新提取，
+            // 其重力参考仍是提取时采用的预测，这是异步流水线的明确时序约定。
             if (preparedFromState_ != latestLocal_.id) {
                 if (!predict(*frame, preparedPrediction_)) return false;
                 preparedFromState_ = latestLocal_.id;
@@ -947,6 +997,7 @@ namespace cgmli {
             pendingBudget_.collectCameraLandmarkCounts = parameters_.output.display_matches;
             // The configured allowance belongs to Ceres, shared across its refits.
             // Frontend staging and backend bookkeeping have separate wall timers.
+            // timeSeconds 是联合后端的 Ceres 累积额度，不是 processFrame 或整个 stage 的截止时间。
             pendingBudget_.timeSeconds = options_.maxSolverTimeSeconds;
             launchOptimization(); 
             const double totalMs=milliseconds(processStarted);
@@ -960,6 +1011,8 @@ namespace cgmli {
     }
 
 
+    // 转移本轮估计器写权限给优化工作线程；控制线程此后仅能做不触碰图的准备工作。
+    // 异常在工作线程内捕获，由 finishOptimization 在控制线程统一处理。
     void ThreadedSlam::launchOptimization() {
         if (!staged_ || !pendingFrame_ || !stagedCheckpoint_ || optimizationThread_.joinable()) throw Exception("Invalid native optimization launch order");
         accepted_ = false; optimizationRetryable_=true;
@@ -973,6 +1026,8 @@ namespace cgmli {
             throw;
         }
     }
+    // 等待上一优化工作线程结束，再由控制线程执行接受/重试/回滚处理。
+    // 等待耗时是仍未被当前帧特征提取掩盖的部分，不能等同于后端总耗时。
     bool ThreadedSlam::waitForOptimization() {
         // This is the only normal processing barrier. No worker-written fields
         // (including accepted_, histories or estimator state) are read before join.
@@ -980,6 +1035,8 @@ namespace cgmli {
         optimizationThread_.join();
         return finishOptimization();
     }
+    // 收回写权限，区分已接受、可重试和不可重试失败。
+    // 只有成功才推进 latestLocal_；重试保留本次已 stage 输入，最终失败则恢复插入前窗口。
     bool ThreadedSlam::finishOptimization() {
         if (optimizationError_) {
             try { std::rethrow_exception(optimizationError_); }
@@ -1006,6 +1063,10 @@ namespace cgmli {
         }
         latestLocal_ = localHistory_.at(id); previousLocal_ = State{};
         const auto it = localHistory_.lower_bound(id); if (it != localHistory_.begin()) previousLocal_ = std::prev(it)->second;
+        // 从接受回执推进运动历史，即使当前帧无视觉/后续次新帧被删除也不能遗漏它。
+        if(frontend_ && snapshot && !snapshot->states.empty()) {
+            const auto& accepted=snapshot->states.back();frontend_->observeAcceptedPose(accepted.timestamp,accepted.T_WB);
+        }
         extractionSnapshot_ = snapshot;
         if(pipeline::runtimeZuptActive(parameters_)) {
             if(parameters_.imu.zupt.require_visual_confirmation&&usesVision(parameters_.mode)) {
@@ -1028,6 +1089,8 @@ namespace cgmli {
         pendingFrame_.reset(); pendingImu_.clear(); staged_ = false;
         stagedCheckpoint_.reset(); optimizationAttempts_=0; return true;
     }
+    // 恢复 staging 前的估计器副本，移除失败帧的临时状态并重置前端跟踪缓存。
+    // 保留 IMU 缓冲以便下一图像从最后接受状态重新跨接；失败预测不进入输出历史。
     void ThreadedSlam::rollbackPendingFrame() {
         if (optimizationThread_.joinable() || !stagedCheckpoint_ || !pendingFrame_)
             throw Exception("Invalid failed-frame rollback order");
@@ -1043,6 +1106,8 @@ namespace cgmli {
         setError(std::string(optimizationRetryable_?"Backend retries exhausted; rolled back and dropped frame ":
             "Backend failure is not retryable; rolled back and dropped frame ")+std::to_string(failed.value())+": "+cause);
     }
+    // 检查在线相机 rig 相对初始标定的绝对位移/旋转范围。
+    // 这是标定工程边界，不是新的残差因子或传感器可观性证明。
     std::string ThreadedSlam::cameraCalibrationViolation(const backend::ParameterBlock& block) const {
         if (block.key.kind != backend::BlockKind::CameraExtrinsic) return {};
         const auto& calibration = parameters_.camera.online_calibration;
@@ -1055,6 +1120,8 @@ namespace cgmli {
         return "Camera rig outside absolute range translation_m=" + std::to_string(translation)
             + " rotation_rad=" + std::to_string(rotation);
     }
+    // 应用层后验验收回调。注意两个视觉/惯性检查分支显式要求 !okvisTracking；
+    // 读当前路径时必须结合这一条件，不能假定函数里所有检查都对每种前端生效。
     bool ThreadedSlam::validateSolution(const backend::BackendGraph& graph,std::string& reason) const {
         const StateId id(pendingFrame_->id());
         const auto& speed=graph.blocks.at(backend::BlockKey::speedBias(id)).value;
@@ -1083,6 +1150,8 @@ namespace cgmli {
         }
         return true;
     }
+    // 从同一当前窗口计算激励程度与运动范围，用于决定标定参数是否可放开。
+    // 旋转、加速度、速度及平移跨度为不同物理量；足够运动只是门控条件，并非完整可观性证明。
     ThreadedSlam::CalibrationMotion ThreadedSlam::calibrationMotion(bool checkLeverArm) const {
         CalibrationMotion decision;
         const auto& window=estimator_.window();
@@ -1156,6 +1225,8 @@ namespace cgmli {
         return decision;
     }
 
+    // 组合窗口健康度、运动激励与有效时域轨迹，决定 rig/平移/时间差参数的变量状态。
+    // 未通过门控时冻结参数，不会把所有在线标定字段永久移出图。
     ThreadedSlam::CameraCalibrationDecision ThreadedSlam::cameraCalibrationDecision() {
         CameraCalibrationDecision decision;
         const auto& config = parameters_.camera.online_calibration;
@@ -1222,6 +1293,8 @@ namespace cgmli {
         return decision;
     }
 
+    // 标定范围违例时生成更保守的下一次决策；恢复原始事务后再求解。
+    // 不能直接在已接受状态上裁剪一个标定量而保留其余解不变。
     ThreadedSlam::CameraCalibrationDecision ThreadedSlam::calibrationRetryDecision(CameraCalibrationDecision decision,
         const std::vector<backend::BlockKey>& rejected) {
         for (const auto key : rejected) {
@@ -1238,6 +1311,7 @@ namespace cgmli {
         return decision;
     }
 
+    // 把本轮门控与接受后的相机标定写入日志，供核对 td 符号、变量状态和冻结原因。
     void ThreadedSlam::recordCameraCalibration(const CameraCalibrationDecision& decision, const backend::StepReport& step) {
         const auto& config = parameters_.camera.online_calibration;
         if (!config.do_extrinsics && !config.estimate_td_camera) return;
@@ -1274,6 +1348,7 @@ namespace cgmli {
             blocks.at({backend::BlockKind::LidarTimeOffset,0}).value[0]};
     }
 
+    // 独立决定 LiDAR 外参与残余时间差是否可估计，结合当前运动及点面观测支持。
     ThreadedSlam::LidarCalibrationDecision ThreadedSlam::lidarCalibrationDecision() const {
         LidarCalibrationDecision decision;
         if(!lidarMap_ || !parameters_.lidar->online_calibration.enabled()) return decision;
@@ -1314,6 +1389,7 @@ namespace cgmli {
         return decision;
     }
 
+    // 记录 LiDAR 在线标定门控和最终结果；诊断不等于增加标定观测。
     void ThreadedSlam::recordLidarCalibration(const LidarCalibrationDecision& decision,const backend::StepReport& step) {
         if(!lidarMap_ || !parameters_.lidar->online_calibration.enabled()) return;
         const auto& blocks=estimator_.window().graph().blocks;
@@ -1333,6 +1409,9 @@ namespace cgmli {
             <<" q_BL_xyzw="<<estimate.T_BL.q().coeffs().transpose();
     }
 
+    // 优化工作线程主体：选轻量/完整预算，门控标定，运行联合优化与边缘化。
+    // 只有成功 StepReport 才提交 LiDAR 并生成 Publication；失败返回控制线程重试/回滚。
+    // Ceres 时间预算不包含本函数的门控、建图、边缘化和输出准备等开销。
     void ThreadedSlam::optimizeAndPublish() {
         try {
             const auto started=std::chrono::steady_clock::now();
@@ -1590,6 +1669,8 @@ namespace cgmli {
         }
         catch (...) { optimizationError_ = std::current_exception(); }
     }
+    // 把接受快照转换到外部 State、维护历史并计算跟踪质量，随后生成不可变输出副本。
+    // 联合估计的重力方向仍是物理状态，输出使用固定估计世界；不逐帧旋转旧轨迹掩盖高度变化。
     void ThreadedSlam::publishStep(const backend::StepReport& step) {
         const auto& snapshot = *step.snapshot; const StateId current(pendingFrame_->id());
         const auto convert = [&](const backend::StateEstimate& value) {
@@ -1629,6 +1710,7 @@ namespace cgmli {
             };
         if (global_ && global_->lastLoopClosed()) for (const auto& value : global_->estimates()) output(value);
         else { if (step.retiredState) output(*step.retiredState); for (const auto& value : snapshot.states) output(value); }
+        // 重力方向随联合状态一起发布，只赋给接受快照对应输出，不重新定义历史坐标系。
         if(snapshot.estimatesGravityDirection) {
             // Gravity remains a joint physical state. Output uses the fixed estimator world.
             for(auto& item:*updates) item.second.gravityDirection=snapshot.gravityDirection;
@@ -1670,6 +1752,7 @@ namespace cgmli {
         }
         auto& tracking = publication.tracking; tracking.id = current; tracking.isKeyframe = publication.state.isKeyframe;
         tracking.isLidarKeyframe = lidarRankThisStep_==6; tracking.recognisedPlace = global_ && global_->lastLoopClosed(); tracking.isFullGraphOptimising = false;
+        // 发布质量使用后验成熟 live 观测的网格覆盖；与前端把种子也计入的 quality 是两种口径。
         const double coverage = pipeline::trackingCoverage(*pendingFrame_, snapshot);
         tracking.trackingQuality = !pendingAssociation_.trackingAccepted || coverage < 0.01 ? TrackingQuality::Lost :
             (coverage < 0.3 ? TrackingQuality::Marginal : TrackingQuality::Good);
@@ -1697,10 +1780,13 @@ namespace cgmli {
         try { prepareVisualization(publication, snapshot, step.solve); }
         catch (const std::exception& e) { setError(std::string("Visualization failed: ") + e.what()); }
     }
+    // 把完整接受结果交给发布消费者；消费者不能再访问正在被下一轮修改的图。
     void ThreadedSlam::queuePublication(Publication publication) {
         if (blocking_) publicationQueue_.PushBlockingIfFull(publication, 1);
         else if (publicationQueue_.PushNonBlockingDroppingIfFull(publication, 3)) setError("Output queue overrun: oldest publication dropped");
     }
+    // 从接受快照与已有特征副本打包绘图数据，避免绘图线程持有优化器内部指针。
+    // 调试轨迹/匹配是显示材料，不能反过来成为本轮几何验收依据。
     void ThreadedSlam::prepareVisualization(const Publication& publication, const backend::BackendSnapshot& snapshot,
         const backend::SolveReport& solve) {
         if (!visualizationOutput_) return;
@@ -1759,6 +1845,7 @@ namespace cgmli {
         }
         visualizationQueue_.PushNonBlockingDroppingIfFull(data, 2);
     }
+    // 独立消费接受结果并调用用户回调；回调配置应在运行前完成，异常由流水线保存处理。
     void ThreadedSlam::publishingLoop() {
         const auto publish = [&](const Publication& p) {
             if (optimisedGraphCallback_) try { optimisedGraphCallback_(p.state, p.tracking, p.states, p.points); }
@@ -1768,6 +1855,7 @@ namespace cgmli {
         Publication p; while (publicationQueue_.PopBlocking(&p)) publish(p);
         while (publicationQueue_.PopNonBlocking(&p)) publish(p);
     }
+    // 独立消费绘图副本并调用输出后端；慢绘图通过有界队列与估计计算隔离。
     void ThreadedSlam::visualizationLoop() {
         const auto present = [this](ViVisualizer::Output* output, const ViVisualizer::VisualizationData& data) {
             if (!output) return;
@@ -1781,6 +1869,8 @@ namespace cgmli {
             present(visualizationOutput_.get(), *data);
         }
     }
+    // 关闭顺序必须同时考虑阻塞的生产者、优化工作线程和两个输出消费者。
+    // 先设 stopping_ 拒绝新增输入，排空并等待优化，再 Shutdown 各队列唤醒阻塞者，最后 join 输出消费者。
     void ThreadedSlam::stopThreading() {
         const auto self = std::this_thread::get_id();
         if ((publishingThread_.joinable() && publishingThread_.get_id() == self) || (optimizationThread_.joinable() && optimizationThread_.get_id() == self)
@@ -1818,11 +1908,13 @@ namespace cgmli {
             << " queue_dropped_images=" << droppedCameraPackets_.load(std::memory_order_relaxed)
             << " queue_dropped_IMU=" << droppedImuSamples_.load(std::memory_order_relaxed) << " startup_dropped_images=" << startupImageDrops_;
     }
+    // 在停线程后的稳定历史上导出轨迹；这是接受结果的文件表示，不是逐帧预测日志。
     void ThreadedSlam::writeFinalTrajectoryCsv() {
         stopThreading(); if (!trajectoryFile_.empty() && !pipeline::writeTrajectory(trajectoryFile_,
             outputHistory_,rpg_)) throw Exception("Trajectory CSV write failed");
         if (!trajectoryFile_.empty()) LOG(INFO) << "[Output] Trajectory saved; states=" << outputHistory_.size() << " path=" << trajectoryFile_;
     }
+    // 导出接受的视觉地图，包含当前窗口及保留历史；文件写出失败通过返回值交给应用处理。
     bool ThreadedSlam::saveMap() {
         stopThreading(); if (mapFile_.empty()) return false;
         MapPointVector points;
@@ -1832,6 +1924,7 @@ namespace cgmli {
         else LOG(ERROR) << "[Output] Map write failed; path=" << mapFile_;
         return saved;
     }
+    // 将 LiDAR 局部地图导出为文件；VIO 模式下没有相应地图支持。
     bool ThreadedSlam::saveLidarMap(const std::string& path) {
         stopThreading();
         if(!lidarMap_) return false;
@@ -1844,6 +1937,7 @@ namespace cgmli {
         }
         return bool(file);
     }
+    // 把独立全局图的校正结果合并进输出历史；不反向改写局部边缘化先验。
     void ThreadedSlam::updateGlobalHistory() {
         if (!global_) return;
         const auto extrinsics = global_->cameraExtrinsics();
@@ -1855,6 +1949,7 @@ namespace cgmli {
             outputHistory_[body.id] = std::move(state);
         }
     }
+    // 显式结束后的全局优化入口，不属于每图像帧的实时滑窗求解。
     void ThreadedSlam::doFinalBa() {
         stopThreading();
         if (!global_) throw Exception("Enable do_final_ba before collection to retain original historical measurements");

@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 转换后 HILTBIN1 记录的索引、解码与多相机组包。
+ * 索引保存文件偏移和传感器整数纳秒时间，不预加载整段图像/点云。
+ * CSV 索引快路径仍在读取记录时检查二进制元数据；记录不完整是错误，不是正常 EOF。
+ */
 #include "HiltiBinReader.hpp"
 #include <yaml-cpp/yaml.h>
 #include <opencv2/imgcodecs.hpp>
@@ -16,6 +22,7 @@
 namespace cgmli { namespace offline {
 namespace {
 [[noreturn]] void fail(const std::string& text) { throw std::runtime_error("HILTBIN1: "+text); }
+// 按元数据给定的字节序读取数值，先复制字节再解释，避免非对齐访问与指针别名问题。
 template<class T> T scalar(const uint8_t* data,bool bigEndian) {
     static_assert(std::is_arithmetic<T>::value,"scalar must be arithmetic");
     std::array<uint8_t,sizeof(T)> bytes;
@@ -25,6 +32,7 @@ template<class T> T scalar(const uint8_t* data,bool bigEndian) {
     else std::reverse_copy(data,data+sizeof(T),bytes.data());
     T value; std::memcpy(&value,bytes.data(),sizeof(T)); return value;
 }
+// 读取精确字节数，不足即抛错；不能用残缺记录继续构造一个看似有效的传感器测量。
 void readExact(std::ifstream& file,void* bytes,size_t count) {
     if(count>size_t(std::numeric_limits<std::streamsize>::max())) fail("read exceeds stream size");
     if(count && !file.read(static_cast<char*>(bytes),std::streamsize(count))) fail("truncated record");
@@ -132,6 +140,8 @@ HiltiBinReader::HiltiBinReader(const std::filesystem::path& path,const HiltiTopi
             fail("topic file differs from completed conversion receipt: "+fileTopics_[i]);
     }
 }
+// 尝试复用转换器已完成的 CSV 索引。必须核对布局、文件范围和时间等元数据；
+// 快路径只减少扫描 I/O，不取消实际读取时的 header 检验。
 bool HiltiBinReader::indexCsv() {
     if(!std::filesystem::is_directory(path_)) return false;
     const auto path=path_/"index.csv"; std::ifstream csv(path,std::ios::binary); if(!csv) return false;
@@ -182,6 +192,7 @@ bool HiltiBinReader::indexCsv() {
     LOG(INFO)<<"[Dataset] Reused converter index.csv; selected_records="<<records_.size()<<"; binary metadata validation deferred to record reads";
     return true;
 }
+// 无可用 CSV 时遍历记录头及元数据，跳过大 payload 建立轻量索引，并按传感器时间排序。
 void HiltiBinReader::index() {
     const auto started=std::chrono::steady_clock::now();
     LOG(INFO) << "[Dataset] Building sensor index; files=" << files_.size();
@@ -253,6 +264,7 @@ void HiltiBinReader::index() {
         << " source="<<(reused?"index.csv":"binary_scan")<<" elapsed_ms="
         <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
 }
+// 按索引 seek 后核对实际头和长度，受互斥保护的 seek/read 不能与另一线程共享文件游标竞争。
 HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
     const std::lock_guard<std::mutex> lock(inputMutex_);
     const auto& expected=records_.at(record); auto& input=inputs_.at(expected.fileId); seek(input,expected.offset);
@@ -279,6 +291,7 @@ HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
     if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); readExact(input,result.payload.data(),result.payload.size()); }
     return result;
 }
+// 按原始/压缩记录类型解码图像并统一支持的通道编码；不缩放、不去畸变、不改相机时间。
 ImageSample HiltiBinReader::readImage(size_t record) {
     auto raw=load(record); if(raw.index.camera<0) fail("record is not a selected image");
     ImageSample result; result.timestampNs=raw.index.sensorNs; result.bagNs=raw.index.bagNs;
@@ -311,6 +324,7 @@ ImageSample HiltiBinReader::readImage(size_t record) {
         || result.image.total()>limits_.maximumImagePixels) fail("invalid decoded image");
     return result;
 }
+// 保留原始 IMU 字段，并只抽取 gyro/acceleration 给估计器；测量中的姿态不作为真值先验。
 ImuSample HiltiBinReader::readImu(size_t record) {
     auto raw=load(record); if(raw.index.kind!=RecordKind::Imu || raw.payload.size()!=296) fail("invalid IMU payload");
     ImuSample result; result.timestampNs=raw.index.sensorNs; result.bagNs=raw.index.bagNs;
@@ -322,6 +336,8 @@ ImuSample HiltiBinReader::readImu(size_t record) {
     }
     return result;
 }
+// 根据 PointCloud2 字段与字节序读取点，decodePoints=false 时仅保留扫描元信息。
+// 读出的点仍在原始 L 系，物理点时间转换由字段解释，去畸变在 LiDAR 模块。
 LidarScan HiltiBinReader::readLidar(size_t record,bool decodePoints) {
     auto raw=load(record,decodePoints); if(raw.index.kind!=RecordKind::PointCloud2) fail("record is not a point cloud");
     LidarScan result; result.timestampNs=raw.index.sensorNs; result.bagNs=raw.index.bagNs;
@@ -353,6 +369,8 @@ LidarScan HiltiBinReader::readLidar(size_t record,bool decodePoints) {
     result.originalData=std::move(raw.payload); return result;
 }
 
+// 按配置相机数构造完整且不复用图像的组包。容差约束组内最大跨度，
+// 参考时刻是整数均值；同步近似不意味着不同曝光真正同时发生。
 std::vector<ImagePacketIndex> makeImagePackets(const HiltiBinReader& reader,int64_t toleranceNs,
     ImageGroupingStatistics* statistics) {
     if(toleranceNs<0 || toleranceNs>50000000) fail("image bundle tolerance must be between 0 and 50 ms");

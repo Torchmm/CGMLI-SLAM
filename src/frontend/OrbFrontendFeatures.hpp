@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：
+ * 特征提取子系统接口，不依赖关联图或闭环 API。各相机实例禁止自身重入，不同相机通过独立锁并发。
+ * 在开始输入前设置选项并 prepare；更换采样 profile 或相机标定时应连同前端与地图一起清理。
+ * validateFrame 除检查每点一行 32 字节外，还核对几何对象身份及描述子 profile，避免把二进制长度相同的不同描述子混用。
+ */
+
 #pragma once
 
 #include <visual/features/OrbFrameAdapter.hpp>

@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：FrameStore.cpp
+ * 滑窗帧测量的拥有式存储：复制 MultiFrame 的特征、描述子和可选图像，并保存按 epoch 归属的 IMU 样本。
+ * 从帧提取像素/单位 bearing 及噪声，供 LandmarkStore 与视觉因子使用；相机位姿通过图中 T_WB 和标定组合。
+ * 帧身份和原始测量在滑窗内稳定，输出/关联用副本避免外部可写对象绕开窗口事务。
+ */
 #include "FrameStore.hpp"
 #include "WindowVisualFactor.hpp"
 #include <visual/MultiFrame.hpp>
@@ -31,6 +37,8 @@ std::shared_ptr<MultiFrame> FrameStore::copyMeasurements(const MultiFrame& sourc
     }
     return result;
 }
+// 复制输入帧并验证与 epoch 的身份和相机测量布局，窗口不借用前端可变特征容器。
+// 原始图像是否保留由选项决定，特征/描述子仍需拥有以支持后续关联与历史导出。
 bool FrameStore::attach(const MultiFrame& frame,bool keepImages,std::string& error) {
     const StateId id(frame.id()); auto epoch=epochs_.find(id);
     if (epoch==epochs_.end() || epoch->second.timestamp.toNSec()!=frame.timestamp().toNSec()) {
@@ -99,6 +107,8 @@ bool FrameStore::cameraPose(const BackendGraph& graph,StateId id,size_t camera,
     }
     T_WC=blockPose(pose->second)*blockPose(extrinsic->second)*record->T_RC[camera]; return true;
 }
+// 从相机模型反投影得到单位 bearing，并将像素不确定性转成二维切向噪声。
+// 用于后端的 sqrtInformation 必须与球面因子的切平面残差坐标相匹配。
 bool FrameStore::observation(const KeypointIdentifier& key,double sigma,WindowObservation& out,std::string& error) const {
     if(!contains(key) || !std::isfinite(sigma) || sigma<=0) { error="invalid observation key/pixel sigma"; return false; }
     auto frame=measurements(StateId(key.frameId)); auto camera=frame->geometry(key.cameraIndex);

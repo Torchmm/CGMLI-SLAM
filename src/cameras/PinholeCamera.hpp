@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 透视相机模板：先对相机坐标作 x/z,y/z，再应用 DISTORTION_T，最后按 fu/fv 与 cu/cv 转为像素。
+ * 内参向量前四项固定为 fu,fv,cu,cv，其后是具体畸变参数；外部参数投影用于不修改标定对象的求值。
+ * 反投影先去焦距主点、再逆畸变，输出 z=1 的方向而非单位向量；前端球面几何会再次归一化。
+ * 包含批量、齐次、校正图和相机感知图接口；批量输出容器尺寸/状态向量追加语义应按调用契约准备。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_PINHOLECAMERA_HPP_
 #define INCLUDE_CGMLI_CAMERAS_PINHOLECAMERA_HPP_
 
@@ -171,6 +179,7 @@ class PinholeCamera : public PinholeCameraBase
 
   /// \brief overwrite all intrinsics - use with caution !
   /// \param[in] intrinsics The intrinsics as a concatenated vector.
+  // 写入参数向量并同步焦距倒数等标量缓存。已有 ORB LUT、金字塔掩膜及描述 profile 并不会在这里自动重建，调用者需管理标定生命周期。
   inline bool setIntrinsics(const Eigen::VectorXd& intrinsics) override final
   {
       if (intrinsics.cols() != NumIntrinsics) {
@@ -382,6 +391,8 @@ class PinholeCamera : public PinholeCameraBase
   /// @param[out] imagePoint The image point.
   /// @return     Get information about the success of the projection. See
   ///             \ref ProjectionStatus for more information.
+  // 相机坐标到像素的无导数入口：先检查 z 奇异，再透视归一、畸变、焦距主点缩放。
+  // 状态按图内、掩膜、正负 z 依次判断，负 z 点可能先报告图外。
   inline ProjectionStatus project(
       const Eigen::Vector3d& point, Eigen::Vector2d* imagePoint) const override final
   {
@@ -428,6 +439,8 @@ class PinholeCamera : public PinholeCameraBase
   /// @param[out] intrinsicsJacobian The Jacobian of the projection function w.r.t. the intinsics.
   /// @return     Get information about the success of the projection. See
   ///             \ref ProjectionStatus for more information.
+  // 带雅可比入口：链式连接透视除法、畸变二维导数和焦距缩放，得像素对相机点的 2x3 导数。
+  // 若要求内参导数，前四列对应 fu/fv/cu/cv，后续畸变列需再乘像素尺度。
   inline ProjectionStatus project(
       const Eigen::Vector3d& point, Eigen::Vector2d* imagePoint,
       Eigen::Matrix<double, 2, 3>* pointJacobian,
@@ -519,6 +532,8 @@ class PinholeCamera : public PinholeCameraBase
   /// @param[out] intrinsicsJacobian The Jacobian of the projection function w.r.t. the intinsics.
   /// @return     Get information about the success of the projection. See
   ///             \ref ProjectionStatus for more information.
+  // 用参数向量替代对象内参求值，不修改相机标定及缓存；参数顺序与 getIntrinsics 完全一致。
+  // 像素边界与掩膜仍采用该相机对象的图像定义，外部标定与图像域需由调用者保持一致。
   inline ProjectionStatus projectWithExternalParameters(
       const Eigen::Vector3d& point, const Eigen::VectorXd& parameters,
       Eigen::Vector2d* imagePoint, Eigen::Matrix<double, 2, 3>* pointJacobian,
@@ -750,6 +765,8 @@ class PinholeCamera : public PinholeCameraBase
   /// @param[in]  imagePoint The image point.
   /// @param[out] direction  The Euclidean direction vector.
   /// @return     true on success.
+  // 像素先去主点/焦距，再迭代逆畸变；输出 (x_u,y_u,1)，尚未单位化。
+  // 返回值来自逆畸变，像素是否在图像和掩膜内应由调用层另外检查。
   inline bool backProject(const Eigen::Vector2d& imagePoint,
       Eigen::Vector3d* direction) const override final
   {
@@ -775,6 +792,8 @@ class PinholeCamera : public PinholeCameraBase
   /// @param[out] direction          The Euclidean direction vector.
   /// @param[out] pointJacobian      Jacobian of the back-projection function  w.r.t. the point.
   /// @return     true on success.
+  // 带导数反投影对逆畸变导数再右乘 1/fu、1/fv，第三分量 z 固定为 1，其导数为零。
+  // 返回的 3x2 是未归一方向对像素的导数，球面残差需再乘单位化投影导数。
   inline bool backProject(const Eigen::Vector2d& imagePoint,
       Eigen::Vector3d* direction,
       Eigen::Matrix<double, 3, 2>* pointJacobian) const override final

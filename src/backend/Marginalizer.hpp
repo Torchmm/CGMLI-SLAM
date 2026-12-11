@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：Marginalizer.hpp
+ * 固定窗口边缘化的线性化与 Schur 消元器：只吸收关联待消变量的活动因子，并把旧先验合入一次。
+ * Ceres 评估已返回局部 Jacobian 和一致鲁棒化结果；H=J^T J、b=J^T r 不应再次乘 PlusJacobian 或再次施加损失。
+ * 分割待消 m 与保留 r 后，以 PSD 伪逆形成 Hrr-Hrm*Hmm†*Hmr 和 br-Hrm*Hmm†*bm；
+ * 弱/零特征方向丢弃，不把 LM 阻尼固化进历史先验。保留参考值是数值副本，允许原帧与深度缓冲区随后删除。
+ */
 #pragma once
 #include "MarginalizationPrior.hpp"
 

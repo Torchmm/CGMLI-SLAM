@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：
+ * 广义射线构造实现：校验输入并归一 bearing，将相机中心送入参考系，方向只旋转而不平移。
+ * 三个重载分别接收显式 T_SC、相机组像素及 MultiFrame 关键点；失败时不发布未验证的射线。
+ */
+
 #include <visual/pose_solver/PoseSolverTypes.hpp>
 #include "PoseSolverInternal.hpp"
 #include <cameras/NCameraSystem.hpp>

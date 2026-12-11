@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 发布与导出的适配函数声明。
+ * 数值优化状态在 backend 中定义，这一层负责传感器原点、相机 rig 和持久化格式的解释。
+ * trackingCoverage 统计成熟有效视觉观测的网格覆盖，与前端二维轨迹覆盖验收口径不同。
+ */
 #pragma once
 #include <backend/ViSlamBackend.hpp>
 #include <common/ViInterface.hpp>

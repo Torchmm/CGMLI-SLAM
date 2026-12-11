@@ -1,3 +1,8 @@
+/**
+ * 【中文阅读导航】
+ * 独立模块回归/调试运行器：选择用例、隔离输出目录、捕获日志并汇总结果。
+ * HTML/CSV/status 是验证证据，不进入在线优化；caseDirectory 使用线程局部作用域控制产物。
+ */
 #include "ModuleDebug.hpp"
 #include "ModuleDebugArtifacts.hpp"
 #include <glog/logging.h>
@@ -12,6 +17,7 @@
 namespace cgmli { namespace debug {
 namespace {
 namespace fs=std::filesystem;
+// 对报告中的动态文字转义，避免文件名/错误内容被浏览器当作标签解释。
 std::string html(const std::string& value) {
     std::string result;
     for(char c:value) switch(c) {
@@ -53,6 +59,7 @@ fs::path createRun(const fs::path& root) {
     std::ostringstream name; name<<"run_"<<std::put_time(&calendar,"%Y%m%d_%H%M%S");
     for(size_t n=0;;++n) { const auto run=root/(name.str()+"_"+std::to_string(n)); if(fs::create_directory(run)) return run; }
 }
+// 从所有用例结果统一生成 CSV、HTML 和机器可读状态；失败也保留证据目录。
 void writeReport(const fs::path& run,const std::vector<Outcome>& outcomes,size_t selected) {
     std::ofstream csv(run/"cases.csv",std::ios::binary),page(run/"report.html",std::ios::binary);
     if(!csv || !page) throw std::runtime_error("Cannot create module report");
@@ -83,6 +90,7 @@ void writeReport(const fs::path& run,const std::vector<Outcome>& outcomes,size_t
     status.close(); if(!status) throw std::runtime_error("Module status write failed");
 }
 }
+// 按命令行筛选用例并创建独立 case 作用域，捕获异常后继续汇总，而不是修改在线状态。
 int runModuleDebug(int argc,char** argv) {
     std::vector<ModuleCase> cases;
     registerExtractionCases(cases); registerOrbCases(cases); registerPoseCases(cases);

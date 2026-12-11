@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：FixedLagBackend.cpp
+ * 固定滞后后端的事务协调层：接收前端帧与观测，调度优化、健康/标定决策、窗口裁剪，最后发布一致快照。
+ * 修改先发生在候选窗口；失败时保留上一接受版本，成功后才更新窗口与可供读线程使用的不可变快照。
+ * 前端 refine 仅放开最新且尚未发布状态的 pose 与 speedBias，历史位姿、深度、标定和重力均冻结；
+ * 它使用独立 DenseQR 局部求解和显式像素外点处理，不等同于后端窗口优化或两帧轻量求解。
+ */
 #include "FixedLagBackend.hpp"
 #include "GravityDirection.hpp"
 #include "BackendFactors.hpp"
@@ -24,6 +31,8 @@ SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int t
     if(const auto published=snapshot()) for(const auto& state:published->states) if(state.id==id) {
         report.message="frontend refinement cannot change published state";return report;
     }
+    // 局部 refine 在图副本上运行，只将最新 pose/speedBias 的被接受数值写回；
+    // 历史状态已发布时拒绝进入，避免前端覆盖读者已见到的估计。
     auto graph=window_.graph_;
     for(auto& item:graph.blocks) item.second.constant=
         item.first!=BlockKey::pose(id) && item.first!=BlockKey::speedBias(id);
@@ -38,6 +47,8 @@ SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int t
         auto prior=makeParameterPrior(reference,S);prior.lifecycle=FactorLifecycle::Active;
         prior.id=window_.nextFactorId_;graph.factors.emplace(prior.id,std::move(prior));
     }
+    // 此处是前端独立预算：关闭 NIS pre-gate/refit，固定 Host + DenseQR，
+    // 时间设为极大值；常见的后端 40 ms 选项不构成本次局部优化的墙钟上限。
     auto options=options_;options.maxIterations=iterations;options.maxOutlierRefits=0;
     options.preferLandmarkSchur=false;options.visualBatchMode=VisualBatchMode::Host;
     options.linearSolver=BackendLinearSolver::DenseQr;
@@ -209,6 +220,8 @@ std::shared_ptr<const BackendSnapshot> FixedLagBackend::makeSnapshot(uint64_t re
     }
     return snapshot;
 }
+// 主后端事务入口：求解、验收与可能的窗口裁剪属于同一次候选更新；
+// 调用者应以报告 accepted/快照版本判断是否提交，不能把 Ceres 返回视作提交完成。
 StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     const CalibrationUpdatePolicy& calibration, const SolutionValidator& validator, const MapCommitGates& gates,
     const LandmarkReanchorHook& reanchor, const SolveBudget& budget) {
@@ -218,6 +231,8 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     if(!window_.valid(out.message)) return out;
     const auto checkpointStarted=std::chrono::steady_clock::now();
     out.inputValidationMs=std::chrono::duration<double,std::milli>(checkpointStarted-inputValidationStarted).count();
+    // 检查点包括前端已经提交的帧/预测/测量；这里失败只撤销本次后端尝试，
+    // 不会把输入提交倒退掉，调用者可修复或补充测量后重试同一 epoch。
     auto checkpoint=window_;
     out.checkpointMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-checkpointStarted).count();
     // The checkpoint includes already-staged measurements/predictions. Failure rolls
@@ -242,9 +257,12 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     for (const auto& item:window_.graph_.factors) if (item.second.participates())
         for (auto k:item.second.keys) connected=connected || k==newestPose;
     if (window_.graph_.prior) for (auto k:window_.graph_.prior->keys()) connected=connected || k==newestPose;
+    // 最新 pose 必须有活动约束或先验连接；旧窗口仍有足够残差并不能证明最新预测已被观测约束。
     if (!connected) { out.message="latest epoch pose has no active constraint; awaiting measurements"; return out; }
     try {
         // Compute permission decisions from one immutable graph view, before changing any constant flags.
+        // 先在同一未修改视图上计算标定解冻许可，再统一设置 constant。
+        // 健康合格只是必要条件，还需调用者 calibration 策略允许；不同传感器依据各自测量归属判断。
         std::map<BlockKey,bool> allow;
         const auto& order=window_.order();
         const auto recent=order.end()-std::min<size_t>(4,order.size());
@@ -503,6 +521,8 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
             }
             const auto marginalizationStarted=std::chrono::steady_clock::now();
             out.outgoingMs=std::chrono::duration<double,std::milli>(marginalizationStarted-outgoingStarted).count();
+            // 边缘化仍在本次求解事务内：失败必须回滚已优化数值与拓扑，
+            // 仅在成功后才有资格生成退休状态/地图候选并发布新快照。
             out.marginalization=window_.marginalize(selected,reanchor);
             out.marginalizationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-marginalizationStarted).count();
             if (!out.marginalization->success) return rollback("marginalization failed: "+out.marginalization->message);
@@ -513,6 +533,8 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
                 && retired->lidar==SensorHealth::Valid && gates.passed()) out.mapCandidate=retired;
         }
         // Build the immutable result before publishing a revision; never expose a half-committed state.
+        // 最终发布边界：快照中的状态、标定和重力来自同一接受窗口版本。
+        // 先验更新、因子移除与窗口裁剪必须已完成，读者不会看到半个事务。
         if (revision_==std::numeric_limits<uint64_t>::max()) return rollback("snapshot revision exhausted");
         const auto snapshotStarted=std::chrono::steady_clock::now();
         auto published=makeSnapshot(revision_+1);

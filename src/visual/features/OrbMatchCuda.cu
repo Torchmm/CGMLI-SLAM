@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 引导匹配的 CUDA 加速：遍历网格或 octave 候选、执行几何门限和 256 bit Hamming，然后求不同身份的双向最近/次近邻。
+ * 每并行任务租用独立 Workspace/流，设备描述子缓存由会话互斥保护；本 proposal 触达的缓存项不能被其他任务覆盖。
+ * 候选暂存容量受限，溢出或设备失败返回 false，由 OrbMatcher 完整回退 CPU；最终 ratio/mutual 接纳仍在上层执行。
+ * 设备行索引可间接引用 ORB 描述有效行压缩结果，输入 shared_ptr 必须保持底层描述缓冲存活。
+ */
+
 #include "OrbMatchCuda.hpp"
 #include <common/CudaArray.hpp>
 #include <cub/block/block_reduce.cuh>
@@ -213,18 +221,21 @@ struct OrbCudaMatcherSession::Impl {
 };
 OrbCudaMatcherSession::OrbCudaMatcherSession():impl_(std::make_unique<Impl>()) {}
 OrbCudaMatcherSession::~OrbCudaMatcherSession()=default;
+// 清理本 proposal 的指针查找表并递增 generation；描述字节驻留缓存保留，但本代已触达项禁止覆盖。
 void OrbCudaMatcherSession::beginProposal() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->proposalWords.clear();
     ++impl_->generation;
 }
 
+// 设备路径是可失败的优化：不满足尺寸/容量或 CUDA 错误返回 false，调用者应执行完整 CPU 参考遍历。
 bool OrbCudaMatcherSession::match(const OrbCudaMatchInput& in,OrbCudaMatchOutput& out) {
     if(!in.queryWords || !in.trainWords || in.queries.empty() || in.train.empty() || in.groups<1 ||
         in.queries.size()>=kQueryMask || in.train.size()>=kQueryMask || in.groups>=int(kQueryMask) ||
         in.queries.size()*in.train.size()>64000000) return false;
     auto& state=*impl_;
     auto& w=*state.acquire();
+    // RAII 租约在提前返回时先同步未完成流再释放工作区，避免下一任务覆盖仍在被异步读取的 staging。
     struct Release {
         Impl& state;
         Workspace& worker;
@@ -234,6 +245,7 @@ bool OrbCudaMatcherSession::match(const OrbCudaMatchInput& in,OrbCudaMatchOutput
     if(!w.stream) return false;
     int device=-1;
     if((in.deviceQuery || in.deviceTrain) && cudaGetDevice(&device)!=cudaSuccess) return false;
+    // 复用设备描述需同时检查行数、CUDA 设备、stride 和 8 字节对齐；不符合则改从 CPU words 上传/缓存。
     const auto deviceRows=[&](const auto& view,std::size_t count)->const OrbCudaDescriptorRows* {
         return view && view->data && view->count==count && view->device==device &&
             view->stride>=sizeof(CudaOrbWords) && view->stride%8==0 &&
@@ -244,6 +256,7 @@ bool OrbCudaMatcherSession::match(const OrbCudaMatchInput& in,OrbCudaMatchOutput
     const CudaOrbWords *q=nullptr,*t=nullptr;
     if(!qRows && in.cacheQuery) q=state.resident(*in.queryWords,w.stream);
     if(!tRows && in.cacheTrain) t=state.resident(*in.trainWords,w.stream);
+    // 候选缓冲有固定上界；候选数超限时最终返回 false，不能用截断候选去做 ratio/互检。
     const auto capacity=static_cast<unsigned>(std::min({in.queries.size()*in.train.size(),
         std::max<std::size_t>(4096,32*in.queries.size()),std::size_t(262144)}));
     const int train=int(in.train.size());
@@ -275,6 +288,7 @@ bool OrbCudaMatcherSession::match(const OrbCudaMatchInput& in,OrbCudaMatchOutput
     if(cudaMemcpyAsync(w.input.data(),w.hostInput.data(),layout.size,cudaMemcpyHostToDevice,w.stream)!=cudaSuccess) return false;
     if(cudaMemsetAsync(w.ranked.data(),0xff,rankCount*sizeof(Ranked),w.stream)!=cudaSuccess ||
         cudaMemsetAsync(w.totals.data(),0,3*sizeof(unsigned),w.stream)!=cudaSuccess) return false;
+    // 先筛合法候选并写 Hamming 距离，再两轮 rank：第一轮找最佳身份，第二轮排除该身份找真正次近邻。
     candidateDistances<<<static_cast<unsigned>(in.queries.size()),kThreads,0,w.stream>>>(
         work,w.pairs.data(),capacity,w.totals.data());
     auto* reverse=in.reverse?w.ranked.data()+in.groups:nullptr;
@@ -291,6 +305,7 @@ bool OrbCudaMatcherSession::match(const OrbCudaMatchInput& in,OrbCudaMatchOutput
         !download(w.hostRanked,w.ranked,rankCount)) return false;
     if(cudaStreamSynchronize(w.stream)!=cudaSuccess) return false;
     release.completed=true;
+    // 同步后核对设备错误/溢出，只有完整结果才写 out；CPU 最终选择仍执行严格比值和身份唯一性。
     if(w.hostTotals.data()[2] || w.hostTotals.data()[1]>capacity) return false;
     out.candidatePairs=w.hostTotals.data()[0];
     out.descriptorComparisons=w.hostTotals.data()[1];

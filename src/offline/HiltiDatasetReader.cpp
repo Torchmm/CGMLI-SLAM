@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 数据生产线程：将索引记录按图像组/虚拟 LiDAR 时刻组织并经回调送入流水线。
+ * 首先裁去无 IMU 覆盖的边界帧；处理时预送足够 IMU，并预取下一组图像以重叠 I/O。
+ * 本线程不执行优化，也不直接访问后端图；异常经 failure_ 交回控制线程。
+ */
 #include "HiltiDatasetReader.hpp"
 #include <glog/logging.h>
 #include <algorithm>
@@ -22,6 +28,8 @@ HiltiTopics activeTopics(HiltiTopics topics,const ViParameters& parameters) {
     return topics;
 }
 }
+// 先建立完整组包与覆盖范围，再确定 IMU 起始游标；不满足左右积分支持的图像会在边界裁去。
+// LIO 模式使用扫描时刻构造虚拟图像 epoch，不要求真实相机图像。
 HiltiDatasetReader::HiltiDatasetReader(const std::filesystem::path& path,const ViParameters& parameters,
     const HiltiReaderOptions& options):binary_(path,activeTopics(options.topics,parameters)),parameters_(parameters),options_(options) {
     options_.topics=activeTopics(options.topics,parameters);
@@ -98,6 +106,7 @@ void HiltiDatasetReader::stopStreaming() {
     requestStop(); if(worker_.joinable()) worker_.join();
 }
 double HiltiDatasetReader::completion() const { return double(delivered_.load())/double(end_-first_); }
+// 只有工作线程结束后读取已保存异常；输入正常结束和工作线程错误必须由应用区分。
 void HiltiDatasetReader::rethrowIfFailed() const {
     // streaming_'s release/acquire ordering publishes failure_ after worker exit.
     if(!isStreaming() && failure_) std::rethrow_exception(failure_);
@@ -106,6 +115,8 @@ const HiltiReaderStatistics& HiltiDatasetReader::statistics() const {
     if(worker_.joinable()) throw std::logic_error("Join the dataset reader before reading statistics");
     return stats_;
 }
+// 生产者主循环：预取/读取图像，围绕当前 epoch 送扫描与 IMU；图像先入队，再补齐未来 IMU。
+// 回调可能因估计器队列满而阻塞；submit_block_ms 是反压，不是磁盘读取耗时。
 void HiltiDatasetReader::processing() {
     try {
         const auto& records=binary_.records(); const auto& imu=binary_.imu(); const auto& lidar=binary_.lidar();
@@ -180,6 +191,8 @@ void HiltiDatasetReader::processing() {
         };
         // One packet of look-ahead overlaps image decode with queue backpressure.
         // The future joins its reader on error/stop before the binary is closed.
+        // 只预取下一组，限制解码内存并把 I/O 与估计器反压重叠。
+        // image_read_ms 是预取任务自身耗时，image_wait_ms 是本轮等待剩余部分，不能相加解释总 I/O。
         auto nextImages=std::async(std::launch::async,readImages,first_);
         for(size_t p=first_;p<end_ && !stop_;++p) {
             const auto packetStarted=std::chrono::steady_clock::now();
@@ -201,11 +214,14 @@ void HiltiDatasetReader::processing() {
             // Submit the image before its future IMU support. With bounded input
             // queues the control thread must be able to consume this interval.
             if(decoded.images.size()!=binary_.cameraCount() || decoded.originalTimes.size()!=binary_.cameraCount()) throw std::runtime_error("Incomplete configured-camera bundle");
+            // 先送当前图像 epoch，再供应其所需未来 IMU，控制线程才有机会消费有界队列。
+            // 反过来一次塞满 IMU 并等待，会与尚无图像可处理的控制线程形成阻塞环。
             if(!imagesCallback_(projectTime(packet.timestampNs),decoded.images,decoded.originalTimes)) {
                 if(stop_) break;
                 throw std::runtime_error("Estimator rejected image input");
             }
             const double imageSubmitMs=milliseconds(submitStarted);
+            // 未来 20 ms 是积分右侧包围支持，不是图像到 IMU 的额外时间偏移。
             const auto required=corrected(packet)+Duration(0.02);
             while(!stop_ && (lastImu<0 || projectTime(lastImu)<required)) {
                 if(imuCursor_>=imu.size()) throw std::runtime_error("Unexpected IMU exhaustion");

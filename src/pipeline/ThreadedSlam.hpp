@@ -1,3 +1,10 @@
+/**
+ * 【中文阅读导航】
+ * 流水线所有者与跨线程状态清单。
+ * preparedFrame_ 是已提取但未插入的当前输入；pendingFrame_ 是待验收事务；latestLocal_ 是接受缓存。
+ * 估计图由控制线程和单个优化工作线程按阶段交接写权限，不允许同时关联和求解。
+ * Publication 与可视化副本经各自队列转移，消费者不应修改后端内部存储。
+ */
 #pragma once
 #include <pipeline/RuntimeStationarity.hpp>
 
@@ -74,10 +81,12 @@ private:
     // Standalone regression access permits deterministic failed-solve injection
     // without exposing a production callback that could mutate a running writer.
     friend struct ThreadedSlamRegressionAccess;
+    // 输入 epoch 只含同步参考时刻及配置顺序下的相机测量；LIO epoch 可以没有真实图像。
     struct EpochInput {
         Time timestamp;
         std::vector<CameraMeasurement> cameras;
     };
+    // 完整接受结果的输出所有权单元；states/points 用共享副本承载，不暴露求解参数地址。
     struct Publication {
         State state{};
         TrackingState tracking{};
@@ -97,6 +106,7 @@ private:
     bool waitForOptimization();
     bool finishOptimization();
     void optimizeAndPublish();
+    // 单次事务的相机标定变量权限及诊断。门控决策先于求解，失败重试可能冻结被拒参数。
     struct CameraCalibrationDecision {
         bool rotation=false, timeOffset=false, translation=false;
         double angularVariation=0, angularSecondAxis=0, accelerationVariation=0;
@@ -136,6 +146,7 @@ private:
     void setFatalError(std::string);
     void updateGlobalHistory();
     void queuePublication(Publication);
+    // 配置在实例内保存；后端选项由 initialize 转换，运行中不随外部配置对象任意变化。
     ViParameters parameters_;
     backend::BackendOptions options_;
     ViSlamBackend estimator_;
@@ -147,6 +158,7 @@ private:
     bool captureLidarDebug_=false;
     std::shared_ptr<ViVisualizer::LidarDebugData> lidarViewThisStep_;
     std::shared_ptr<const std::vector<Eigen::Vector3f>> lidarMapView_;
+    // 每个锚状态负责的 LiDAR 时间区间，保存原始 IMU、待提交地图更新与对应因子身份。
     struct LidarInterval {
         StateId id;
         Time begin,end;
@@ -160,21 +172,25 @@ private:
     StateId scheduledLidarAnchor_;
     size_t lidarMatchesThisStep_=0,lidarRankThisStep_=0,lidarFactorUpdates_=0,lidarMapCommits_=0,lidarExpired_=0;
     std::mutex lidarInputMutex_; // Serializes scan ordering with LIO epoch enqueue.
+    // 独立全局图用于输出校正/回环；局部窗口的边缘化先验不是此对象的持久化副本。
     std::unique_ptr<backend::GlobalSlamGraph> global_;
     std::atomic_bool blocking_{false},shutdown_{false},stopping_{false},faulted_{false};
     // Input callbacks may have independent producers. Keep diagnostic counters
     // per instance rather than using old glog macros with shared static counters.
     std::atomic<uint64_t> droppedCameraPackets_{0},droppedImuSamples_{0};
     uint64_t startupImageDrops_=0,imuCoverageWaits_=0; // Control-thread diagnostics only.
+    // 三个工作角色分离：优化独占图写权限，发布执行接受结果回调，可视化只消费绘图副本。
     std::thread optimizationThread_,publishingThread_,visualizationThread_;
     threadsafe::Queue<EpochInput> epochQueue_;
     threadsafe::Queue<ImuMeasurement,Eigen::aligned_allocator<ImuMeasurement>> imuQueue_;
     threadsafe::Queue<Publication> publicationQueue_;
     threadsafe::Queue<ViVisualizer::VisualizationData::ConstPtr> visualizationQueue_;
+    // 控制线程消费输入后保留的积分缓冲，需要同时覆盖当前积分和运行期静止检测窗口。
     ImuMeasurementDeque imuBuffer_;
     std::deque<pipeline::RuntimeVisualFrame> stationaryVisualHistory_;
     AlignedMap<StateId,ImuMeasurementDeque> imuByFrame_;
     AlignedMap<StateId,Eigen::Vector3d> gyroByFrame_;
+    // localHistory 保存局部接受状态；outputHistory 可含独立全局图校正，用于最终输出。
     pipeline::StateHistory localHistory_,outputHistory_;
     std::map<uint64_t,MapPoint> pointHistory_;
     State latestLocal_{},previousLocal_{};
@@ -187,16 +203,19 @@ private:
     std::shared_ptr<const ViVisualizer::FeatureDebugData> pendingFeatureDebug_;
     // One extracted next frame may wait here while the previous staged insertion
     // is retried. It is not yet visible to the estimator or the backend worker.
+    // 预提取的下一帧尚未插入图；等待前一帧重试时可以保留它，不必重复提取。
     MultiFramePtr preparedFrame_;
     State preparedPrediction_{};
     StateId preparedFromState_;
     // Worker input remains unchanged from launch until the corresponding join.
+    // 优化工作线程本轮输入，从 launch 到 join 保持稳定，不能在控制线程覆盖。
     MultiFramePtr pendingFrame_;
     ImuMeasurementDeque pendingImu_;
     FrontendAssociationReport pendingAssociation_;
     backend::SolveBudget pendingBudget_;
     // Exact pre-insertion checkpoint: includes numeric blocks, frozen prior and
     // managed observations. Rollback never tries to subtract a committed Schur prior.
+    // 回滚点包含数值和拓扑及先验；不能通过“逆向减去”已经形成的 Schur 信息来恢复。
     std::optional<ViSlamBackend> stagedCheckpoint_;
     backend::StateEstimate pendingPrediction_;
     double pendingPredictionSeconds_=0;

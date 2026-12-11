@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 公共轨迹查询、输入/输出辅助及传播器实现。
+ * Trajectory 保存接受状态与可查询缓存；Propagator/BatchedLidarPropagator 根据 IMU 推进，
+ * ConstantVelocityPropagator 提供无 IMU 情况下的运动近似。这些预测不替代后端优化。
+ */
 
 #include <fstream>
 #include <common/FrameTypedefs.hpp>
@@ -10,15 +16,18 @@
 /// \brief cgmli Main namespace of this package.
 namespace cgmli {
 
+// 把对数显示编码解回深度量；这是可视化/文件辅助函数，不用于 IMU/视觉状态更新。
 void expImageTransform(cv::Mat& frame) {
   cv::exp(-frame / 10.f * std::log(2), frame);  // equivalent to 2^(-frame/10)
 }
 
+// 把深度映射到便于图像保存的对数域，浮点值域及零值情况由调用端输入约定决定。
 void logImageTransform(cv::Mat& frame) {
   cv::log(frame, frame);
   frame = (-10.f / std::log(2)) * frame;
 }
 
+// 更新外部可查询轨迹和传播缓存；输入为已接受回调，不在这里执行滑窗联合优化。
 void Trajectory::update(const TrackingState & trackingState,
                         std::shared_ptr<const AlignedMap<StateId,State> > updatedStates,
                         std::set<StateId>& affectedStateIds) {
@@ -84,6 +93,7 @@ void Trajectory::update(const TrackingState & trackingState,
                             imuMeasurements_.back().timeStamp);
 }
 
+// 缓存新 IMU 并从最近接受状态做实时传播；若尚无起始状态则只存测量并返回 false。
 bool Trajectory::addImuMeasurement(const Time &stamp,
                                    const Eigen::Vector3d &alpha,
                                    const Eigen::Vector3d &omega,
@@ -128,6 +138,8 @@ bool Trajectory::addImuMeasurement(const Time &stamp,
   return true;
 }
 
+// 优先按精确纳秒索引查接受状态；区间查询使用两端状态及 IMU 传播/恒速近似。
+// 非精确时刻生成的查询结果 id 会置为未初始化，以免把插值点当作真实优化节点。
 bool Trajectory::getState(const Time & timestamp, State& state) {
   if(statesByTimestampNs_.count(timestamp.toNSec())) {
     const StateId stateId = statesByTimestampNs_.at(timestamp.toNSec());
@@ -211,6 +223,7 @@ bool Trajectory::getState(const Time & timestamp, State& state) {
   return true;
 }
 
+// 批量时间查询复用前一查询的传播关系；输出中间姿态不产生新的优化节点。
 bool Trajectory::getStatePoses(const std::vector<Time> & timestamps, 
                            std::vector<Eigen::Matrix4d, Eigen::aligned_allocator<Eigen::Matrix4d>>& statePoses) {
   // Use first timestamp to obtain closest timestamp
@@ -322,6 +335,7 @@ bool Trajectory::getStatePoses(const std::vector<Time> & timestamps,
 }
 
 
+// 按真实状态身份查询；与任意时间插值不同，合法 ID 可用于关联接受图中的实际节点。
 bool Trajectory::getState(const StateId & stateId, State& state) const {
   if((keyframeStates_.count(stateId))) {
     state = keyframeStates_.at(stateId);
@@ -348,6 +362,7 @@ const AlignedMap<StateId, State>& Trajectory::keyframeStates() const {
   return keyframeStates_;
 }
 
+// 接受关键帧状态更新后清理相关传播缓存，避免用旧线性化状态继续回答新轨迹查询。
 bool Trajectory::clearCache(const StateId& keyframeStateId)
 {
   auto iter = propagatorsByKeyframeIdAndEndTimeNs_.find(keyframeStateId);
@@ -374,11 +389,13 @@ ViInterface::~ViInterface() {
 }
 
 // Set the callback to be called every time states change.
+// 安装接受结果的消费者；调用线程由具体流水线决定，业务代码不应在回调中改后端图。
 void ViInterface::setOptimisedGraphCallback(const OptimisedGraphCallback & optimisedGraphCallback) {
   optimisedGraphCallback_ = optimisedGraphCallback;
 }
 
 // Write first line of IMU CSV file to describe columns.
+// 写输入 IMU CSV 的字段说明，列次序需要与对应测量写出代码保持一致。
 bool ViInterface::writeImuCsvDescription() {
   if (!csvImuFile_)
     return false;
@@ -392,6 +409,7 @@ bool ViInterface::writeImuCsvDescription() {
 }
 
 // Write first line of tracks (data associations) CSV file to describe columns.
+// 写指定相机轨迹文件的字段说明，cameraId 属于配置索引而非 ROS topic 的任意排序。
 bool ViInterface::writeTracksCsvDescription(size_t cameraId) {
   if (!csvTracksFiles_[cameraId])
     return false;
@@ -442,6 +460,7 @@ bool ViInterface::setTracksCsvFile(size_t cameraId,
 
 Propagator::Propagator(const Time & t_start) : t_start_(t_start), t_end_(t_start) {}
 
+// 从已有积分终点推进到要求时刻，保存运动增量供状态查询；测量必须覆盖积分区间。
 bool Propagator::appendTo(const ImuMeasurementDeque & imuMeasurements,
                           const kinematics::Transformation & ,
                           const SpeedAndBias & speedAndBiases,
@@ -548,6 +567,8 @@ bool Propagator::appendTo(const ImuMeasurementDeque & imuMeasurements,
   return true;
 }
 
+// 将积分区间中保存的相对旋转/位移/速度增量应用到给定起始状态。
+// 起始世界姿态和速度可以变化；这仍是传播，不是重新最小化图残差。
 bool Propagator::getState(
     const kinematics::Transformation & T_WS_0, const SpeedAndBias & sb_0,
     kinematics::Transformation & T_WS_1, SpeedAndBias & sb_1,
@@ -592,6 +613,7 @@ bool Propagator::getState(
   return true;
 }
 
+// 小角度使用稳定的 sin(x)/x 极限近似，避免归一化四元数增量时除零。
 double Propagator::sinc(double x) {
   if (fabs(x) > 1e-6) {
     return sin(x) / x;
@@ -611,6 +633,7 @@ BatchedLidarPropagator::BatchedLidarPropagator(const cgmli::Time &t_start,
                                                Propagator(t_start), imu_iterator_(imuMeasurements.begin()) {}
 
 
+// 为多个 LiDAR 查询时刻批量累计传播量，减少每点从同一起点重新积分的重复工作。
 bool BatchedLidarPropagator::appendTo(const ImuMeasurementDeque & imuMeasurements,
                           const kinematics::Transformation & ,
                           const SpeedAndBias & speedAndBiases,
@@ -733,6 +756,7 @@ bool BatchedLidarPropagator::appendTo(const ImuMeasurementDeque & imuMeasurement
   return true;
 }
 
+// 按已缓存的传播量取指定时间状态，供多个 LiDAR 点复用相同的区间积分结果。
 bool BatchedLidarPropagator::getState(
         const kinematics::Transformation & T_WS_0, const SpeedAndBias & sb_0,
         kinematics::Transformation & T_WS_1, SpeedAndBias & sb_1,
@@ -794,6 +818,7 @@ Eigen::Quaterniond ConstantVelocityPropagator::extrapolateAngle(const Time& time
 }
 
 
+// 根据最近两个接受状态做恒速/恒角运动近似；不提供新的测量约束或独立尺度信息。
 bool ConstantVelocityPropagator::getState(const Time& timestamp,
           kinematics::Transformation & T_WS_e, SpeedAndBias & sb_e,
           Eigen::Vector3d & omega_S) 
@@ -830,6 +855,7 @@ bool ConstantVelocityPropagator::getState(const Time& timestamp,
     return true;
   }
 
+// 把最新两接受状态窗口向前移动，同时更新用于外推的相对运动量。
 void ConstantVelocityPropagator::newState(const State & newState) {
     if(newState.timestamp > endState_.timestamp) {
       startState_ = endState_;

@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：GpuRetainedPacking.hpp
+ * 把后端因子转换为设备可识别的冻结布局；仅在类型、块数、局部坐标与损失模型受支持时成功。
+ * 打包失败由调用者选择主机评估或回退路径；原始因子的白化/鲁棒语义必须与设备端一致。
+ */
 #pragma once
 
 #include "VisualCudaBatch.hpp"

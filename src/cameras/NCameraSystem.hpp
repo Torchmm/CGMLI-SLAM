@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 多相机标定容器：保存 cameraIndex 对应的相机模型与相机到参考系 T_SC，并维护虚拟/校正相机和 FOV 重叠图。
+ * overlap(seenBy,source) 的掩膜坐标属于 source 图像，两个方向的尺寸和内容可以不同；同刻匹配通常同时要求双向 overlap。
+ * 重叠图只描述方向视域，忽略有限深度平移遮挡；复制相机组可共享不可变标定及掩膜，修改时实现采用替换表。
+ * 参考系整体变换同时左乘所有外参，相机相对姿态不变，因而不需要重算方向重叠。
+ */
+
 #ifndef INCLUDE_CGMLI_NCAMERASYSTEM_HPP_
 #define INCLUDE_CGMLI_NCAMERASYSTEM_HPP_
 

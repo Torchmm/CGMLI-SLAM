@@ -1,3 +1,5 @@
+// 阅读导引：按tag的性能计时统计实现，steady_clock差值转纳秒再乘1e-9存秒；输出仅诊断。
+// 单例记录不带完整并发锁，调用方负责避免记录/重置/查询/新增tag相互竞争。
 
 #include <map>
 #include <utils/assert_macros.hpp>
@@ -23,6 +25,8 @@ namespace timing {
   }
   
   // Static functions to query the timers:
+// 已有tag直接返回handle，新tag在插入路径加锁创建累加器；读路径与首次查找在锁外，
+// 因此该锁不构成整个注册表并发读写协议，适合由调用方预先建立tag。
   size_t Timing::getHandle(std::string const & tag) {
     // Search for an existing tag.
     map_t::iterator i = instance().m_tagMap.find(tag);
@@ -87,6 +91,7 @@ namespace timing {
     m_time = std::chrono::steady_clock::now();
   }
   
+// 停止需处于运行态，将steady_clock区间记录一次后清m_timing；重复stop或运行时start会触发异常断言。
   void Timer::stop()
   {
     CGMLI_ASSERT_TRUE(TimerException, m_timing,"The timer " + Timing::getTag(m_handle) + " is not running");
@@ -155,6 +160,7 @@ namespace timing {
     return getMaxSeconds(getHandle(tag));
   }
   
+// 返回最近50个耗时样本的滚动均值倒数，是处理耗时推算的Hz，并非传感器时间戳到达频率。
   double Timing::getHz(size_t handle)
   {
     CGMLI_ASSERT_TRUE(TimerException, handle < instance().m_timers.size(), "Handle is out of range: " << handle << ", number of timers: " << instance().m_timers.size());
@@ -198,6 +204,7 @@ namespace timing {
     return buffer;
   }
   
+// 按tag字典序展示次数、总耗时、均值±标准差及最小/最大；无样本只打印次数避免读空统计。
   void Timing::print(std::ostream & out) {
     map_t & tagMap = instance().m_tagMap;
     //list_t & timers = instance().m_timers;

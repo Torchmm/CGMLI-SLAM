@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：LeftSE3Manifold.hpp
+ * 后端统一的左扰动流形及 SO(3) 基础运算。环境量为 [p, qx,qy,qz,qw]，局部量为 [rho,theta]。
+ * Plus 实现 Exp(delta)*T，因此旋转增量同时转动当前平移；PlusJacobian 的 -[p]x 是此耦合的必要部分。
+ * Minus 为 Log(Y*X^-1)，与边缘化先验的参考坐标一致；不得与 factor/PoseLocalParameterization 的独立平移更新混用。
+ */
 #pragma once
 
 #include <ceres/manifold.h>

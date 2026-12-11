@@ -1,4 +1,11 @@
 
+/*
+ * 中文阅读导引：
+ * 八参数有理径向切向模型，参数顺序 k1,k2,p1,p2,k3,k4,k5,k6；径向尺度由多项式分子/分母之比给出。
+ * 坐标为归一化平面；代码对大半径设有限制并报告失败，不能把它当作任意视角都有效的鱼眼投影。
+ * 正向同时提供坐标/内参雅可比，反向用有限次 Gauss-Newton，成功性与最终误差判断以实现中的返回条件为准。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_RADIALTANGENTIALDISTORTION8_HPP_
 #define INCLUDE_CGMLI_CAMERAS_RADIALTANGENTIALDISTORTION8_HPP_
 
@@ -127,6 +134,8 @@ class RadialTangentialDistortion8 : public DistortionBase
   /// @param[in]  pointUndistorted The undistorted normalised (!) image point.
   /// @param[out] pointDistorted   The distorted normalised (!) image point.
   /// @return     True on success (no singularity)
+  // 正向畸变入口：先形成 r^2 与 xy，径向缩放叠加 p1/p2 的切向项；输入输出仍未乘相机焦距。
+  // 本模型 r^2>9 直接返回 false，保护非唯一/不适用的大半径区域。
   inline bool distort(const Eigen::Vector2d & pointUndistorted,
                       Eigen::Vector2d * pointDistorted) const override final {
       // just compute the distorted point
@@ -153,6 +162,8 @@ class RadialTangentialDistortion8 : public DistortionBase
   /// @param[out] pointJacobian     The Jacobian w.r.t. changes on the image point.
   /// @param[out] parameterJacobian The Jacobian w.r.t. changes on the intrinsics vector.
   /// @return     True on success (no singularity)
+  // 带导数入口沿同一正向公式计算二维坐标和 2x2 点雅可比；可选参数雅可比按本类 parameters_ 的列序展开。
+  // 点雅可比供针孔投影链式求导，也供 undistort 的局部逆迭代使用。
   inline bool distort(const Eigen::Vector2d & pointUndistorted,
                       Eigen::Vector2d * pointDistorted,
                       Eigen::Matrix2d * pointJacobian,
@@ -254,6 +265,8 @@ class RadialTangentialDistortion8 : public DistortionBase
   /// @param[out] pointJacobian     The Jacobian w.r.t. changes on the image point.
   /// @param[out] parameterJacobian The Jacobian w.r.t. changes on the intrinsics vector.
   /// @return     True on success (no singularity)
+  // 用外部参数向量展开同一畸变公式与导数，不覆写对象参数；适合优化器对候选标定求值。
+  // 上层像素导数还需乘 fu/fv，本层导数仅处于归一化成像平面。
   inline bool distortWithExternalParameters(
       const Eigen::Vector2d & pointUndistorted,
       const Eigen::VectorXd & parameters, Eigen::Vector2d * pointDistorted,
@@ -366,6 +379,8 @@ class RadialTangentialDistortion8 : public DistortionBase
   /// @param[in]  pointDistorted   The distorted normalised (!) image point.
   /// @param[out] pointUndistorted The undistorted normalised (!) image point.
   /// @return     True on success (no singularity)
+  // 无导数逆映射以畸变点为初值，最多五次 Gauss-Newton：求正向误差与雅可比，解正规方程并更新估计。
+  // 输出会被写入最后估计，即使 success=false；调用者需同时使用布尔结果。
   inline bool undistort(const Eigen::Vector2d & pointDistorted,
                         Eigen::Vector2d * pointUndistorted) const override final {
       // this is expensive: we solve with Gauss-Newton...
@@ -410,6 +425,8 @@ class RadialTangentialDistortion8 : public DistortionBase
   /// @param[out] pointUndistorted The undistorted normalised (!) image point.
   /// @param[out] pointJacobian    The Jacobian w.r.t. changes on the image point.
   /// @return     True on success (no singularity)
+  // 带导数逆映射同样执行最多五轮正向误差迭代，并以循环中保存的 E.inverse() 给出局部逆导数。
+  // 成功标记与提前终止分别采用实现中的误差门限；它不是全域解析逆或全局唯一性证明。
   inline bool undistort(const Eigen::Vector2d & pointDistorted,
                         Eigen::Vector2d * pointUndistorted,
                         Eigen::Matrix2d * pointJacobian) const override final {

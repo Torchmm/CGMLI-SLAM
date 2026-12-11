@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * CUDA 工作区的非复制 RAII 内存容器。
+ * Pinned=true 分配锁页主机内存，否则分配设备内存；reserve 是容量增长，不拷贝旧元素。
+ * 容器不负责同步 stream，调用方须在扩容、交换用途或销毁前保证设备不再访问旧指针。
+ */
 #pragma once
 
 #include <cuda_runtime.h>
@@ -15,6 +21,7 @@ public:
     ~Array() { release(); }
     Array(const Array&)=delete;
     Array& operator=(const Array&)=delete;
+    // 扩容成功才释放旧分配；失败保留原指针与容量。新缓冲内容未初始化，旧数据也不迁移。
     bool reserve(std::size_t count) {
         if(count<=capacity_) return true;
         void* buffer=nullptr;

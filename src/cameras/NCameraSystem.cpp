@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 相机组参考系变换与方向 FOV 预计算。transformReferenceFrame 先构造全部替代外参再交换，避免修改其他副本共享的不可变对象。
+ * computeOverlaps 每个源像素只反投影一次，然后只用各目标相对旋转投影；再反投影核对方向，排除不唯一畸变映射。
+ * 结果是无深度的角视域掩膜，不是有限距离遮挡检测；索引顺序 masks[target][source]，像素尺寸属于 source。
+ * selfOverlapMask 延迟创建全有效同相机掩膜，缓存有互斥保护。
+ */
+
 #include "cameras/NCameraSystem.hpp"
 #include <glog/logging.h>
 #include <chrono>
@@ -10,6 +18,7 @@ namespace cgmli {
 /// \brief cameras Namespace for camera-related functionality.
 namespace cameras {
 
+// 统一左乘新旧参考系变换；相机之间的相对几何不变，只替换外参指针不修改共享对象。
 void NCameraSystem::transformReferenceFrame(const kinematics::Transformation& T_new_old)
 {
   CGMLI_ASSERT_TRUE(Exception, T_new_old.T().allFinite()
@@ -46,6 +55,7 @@ const cv::Mat NCameraSystem::selfOverlapMask(size_t cameraIndex) const
 }
 
 /// \brief compute all the overlaps of fields of view. Attention: can be expensive.
+// 昂贵的标定预处理应在运行匹配前完成；构建新二维表后整体发布，避免复制 rig 共享缓冲被写坏。
 void NCameraSystem::computeOverlaps()
 {
   const auto started = std::chrono::steady_clock::now();

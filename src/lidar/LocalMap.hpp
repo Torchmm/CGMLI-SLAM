@@ -1,3 +1,5 @@
+// 阅读导引：固定滞后流水线的 LiDAR 地图门面；prepare 只对已退休地图关联，pending 冻结待退休几何，commit 才插入。
+// W 为世界、B 为机体、L 为雷达；T_BL 把 L 变到 B，点坐标米、dt/offsetSeconds 秒。
 #pragma once
 
 #include "LidarFrontend.hpp"
@@ -7,17 +9,23 @@
 
 namespace cgmli::lidar {
 
+// 按值保存一次去畸变/关联所用标定；offsetSeconds 满足 IMU 时间=雷达时间+offset。
 struct Calibration {
     kinematics::Transformation T_BL;
     double offsetSeconds=0;
 };
 
+// 冻结的一条点面对应：normal/center 属于 W，pointInBody 为剥离种子速度和重力后的 B 中点。
+// biasJacobian 在锚点 B 中，以 referenceBias 为线性化点；dt 为该点到锚点的秒差。
+// invSigma 将米制有符号距离白化，gravity 是正的幅值，gravityDirection 为世界扣除方向。
 struct PlaneMatch {
     Point raw;
     Eigen::Vector3d pointInBody, normal, center;
     PointBiasJacobian biasJacobian=PointBiasJacobian::Zero();
     Eigen::Matrix<double,6,1> referenceBias=Eigen::Matrix<double,6,1>::Zero();
     double dt=0, invSigma=0, gravity=0;
+// 在线标定一阶缓存：bodyRotation 将发射时 B 的外参点变化映至锚点 B；
+// referencePointBody 为参考外参作用的原始点，timeDerivativeBody 已剥离可单独优化的速度/重力贡献。
     struct CalibrationMotion {
         Eigen::Matrix3d bodyRotation;
         Eigen::Vector3d referencePointBody, timeDerivativeBody;
@@ -55,6 +63,8 @@ struct BootstrapSupport {
     std::string reason;
 };
 
+// prepare 的值类型结果，cloud 在锚点 L 中；cloudCovariance/cloudMotion 与 cloud 严格同索引。
+// matches 固定对应供求解，seed/calibration 记录去畸变线性化点；debug 只供显示而不进入优化。
 struct MapUpdate {
     std::vector<Point> cloud;
     std::vector<Eigen::Matrix3f> cloudCovariance;
@@ -75,6 +85,8 @@ struct MapUpdate {
 
 // No factors, IMU samples, raw scan, or rematching capability. This bounded value
 // waits for retirement; only the frozen outgoing state may place its geometry.
+// 退休前的有界几何包：移动拥有点、协方差和一阶标定运动，不再拥有原扫描/IMU/可求值匹配。
+// qualityPassed 是接受状态下的质量快照；factorIds/informationRows 供流水线维护幸存因子质量。
 struct PendingMapCommit {
     std::vector<Point> cloud;
     std::vector<Eigen::Matrix3f> covariance;
@@ -90,13 +102,19 @@ struct PendingMapCommit {
 };
 
 // Sole owner is the fixed-lag pipeline. Lookup sees only retired geometry.
+// 所有权/线程：由固定滞后流水线独占，类内无互斥锁；prepare 的 const 不代表可与 commit 并发。
+// ready 除静止时长通过外还要求至少 16 个平面；启动与常规追踪使用不同入图门控。
 class LocalMap {
 public:
     LocalMap(const LidarParameters&,const ImuParameters&,bool retainDisplayClouds=false);
+// 使用当前估计和 IMU 去畸变、传播测量噪声并查询地图；失败返回 nullopt。
+// 关联不足仍可返回含 cloud 的 MapUpdate，调用者需检查匹配数和秩，不应将有值等同于跟踪成功。
     std::optional<MapUpdate> prepare(VirtualFrame,const ImuMeasurementDeque&,
         const backend::StateEstimate&,const Calibration* calibration=nullptr,bool captureDebug=false) const;
     bool hasMappingSupport(const MapUpdate&) const;
     size_t commit(const MapUpdate&,const backend::StateEstimate&,const Calibration* calibration=nullptr);
+// 在 accepted 状态复评白化残差及信息矩阵后冻结几何，移动消费 MapUpdate 点容器。
+// 最终 commit 应使用退出窗口的冻结状态，避免活动状态的几何提前成为自身约束目标。
     PendingMapCommit pending(MapUpdate&&,const backend::StateEstimate&,const Calibration* calibration=nullptr) const;
     size_t commit(const PendingMapCommit&,const backend::StateEstimate&,const Calibration* calibration=nullptr);
     bool empty() const { return statistics_.nodes==0; }

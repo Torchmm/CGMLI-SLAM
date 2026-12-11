@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * ORB 参数、诊断与 cv::Feature2D 接口。每实例绑定固定相机/掩膜快照，并持有跨帧复用的可变 scratch，调用方需串行使用同一实例。
+ * 三种 DescriptorMode 决定标准图像旋转、重力旋转或相机感知切平面变形；SamplingMode 决定稀疏盒积分或高斯整块参考采样。
+ * 关键点数预算是几何和支持域筛选后的目标，描述阶段还可能丢弃不合法点；最终描述子每行严格对应返回 keypoints 的同一行。
+ * 射线 LUT 不做 z 除法；球面分布按方位角和均匀 z 带计数，适用于宽角相机。
+ */
+
 #pragma once
 
 #include <cameras/CameraBase.hpp>

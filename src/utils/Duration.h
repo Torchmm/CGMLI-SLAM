@@ -1,3 +1,5 @@
+// 阅读导引：有符号秒/纳秒时长值类型，配合Time/WallTime时间差及休眠；toSec为秒，toNSec为有符号纳秒。
+// DurationBase 用CRTP共享算术，实际规范化规则见Duration.cpp，浮点转换与整数构造路径不能假定完全相同。
 
 #ifndef INCLUDE_CGMLI_DURATION_HPP_
 #define INCLUDE_CGMLI_DURATION_HPP_
@@ -29,6 +31,8 @@ void normalizeSecNSecSigned(int32_t& sec, int32_t& nsec);
  * \brief Base class for Duration implementations.  Provides storage, common functions and operator overloads.
  * This should not need to be used directly.
  */
+// sec/nsec 公有且为int32；构造双整数时规范化，负时长可用负秒配正纳秒表示。
+// 纯值对象无内部线程同步；同对象读写需由调用者同步。
 template<class T>
 class DurationBase {
  public:
@@ -141,6 +145,8 @@ DurationBase<T>::DurationBase(int32_t _sec, int32_t _nsec)
 }
 
 template<class T>
+// 浮点秒拆成整数秒和小数纳秒，转换为整数时截断且此函数不再规范化；
+// fromNSec 则按商/余数拆分后调用有符号规范化，要求精确纳秒时优先整数路径。
 T& DurationBase<T>::fromSec(double d) {
 #ifdef HAVE_TRUNC
     sec = (int32_t)trunc(d);
@@ -172,6 +178,7 @@ T DurationBase<T>::operator+(const T& rhs) const {
 }
 
 template<class T>
+// 比例缩放经double秒再构造，可能丢失极大时长的纳秒精度；加减则走双整数字段构造。
 T DurationBase<T>::operator*(double scale) const {
     return T(toSec() * scale);
 }

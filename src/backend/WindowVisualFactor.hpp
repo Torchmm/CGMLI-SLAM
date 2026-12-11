@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：WindowVisualFactor.hpp
+ * 锚定逆距离球面视觉因子和每次求解的评估缓存；把 anchor 射线经世界系转到 observer 相机系。
+ * 残差是预测方向在测量方向处的球面对数映射，经二维切基投影并乘 sqrtInformation；NIS 在白化单位下定义。
+ * 参数位姿均以左 SE(3) 参与，缓存按当前评估点更新相机组合/成对变换，解析或参考数值导数共享几何语义。
+ */
 #pragma once
 #include "FrameStore.hpp"
 #include "LandmarkStore.hpp"

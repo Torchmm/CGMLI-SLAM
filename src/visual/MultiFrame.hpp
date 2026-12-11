@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 同一相机组采集束的容器：共享帧 ID 与束时间戳，按 cameraIndex 封装 Frame 并持有 NCameraSystem 标定。
+ * 每相机原始时间及相对束偏移保存在 ImageTiming，供相机时间偏移估计使用；它不等同于经过在线估计后的时间。
+ * T_SC 是相机到相机组参考系的标定变换；当前后端机体坐标约定还需由 Estimator 的实时外参决定。
+ * 大多数访问器转发到对应 Frame；关键点行号及 landmark ID 的对应关系贯穿匹配、后端冻结与结果同步。
+ */
+
 #ifndef INCLUDE_CGMLI_MULTIFRAME_HPP_
 #define INCLUDE_CGMLI_MULTIFRAME_HPP_
 
@@ -21,6 +29,8 @@ class MultiFrame
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   CGMLI_DEFINE_EXCEPTION(Exception,std::runtime_error)
 
+  // 来源曝光中点与未加公共 image_delay 之前的相机相对束均值偏移。
+  // 在线时间偏移残差以它建立固定参考，offsetNs 不是最终估计的 camera td。
   struct ImageTiming {
       cgmli::Time originalTimestamp; // Unmodified source exposure midpoint.
       int64_t offsetNs=0; // Source midpoint minus source bundle mean, before image_delay.
@@ -45,6 +55,7 @@ class MultiFrame
 
   /// \brief (Re)set the NCameraSystem -- which clears the frames as well.
   /// @param[in] cameraSystem The camera system for which this is a multi-frame.
+  // 重置相机组会直接丢弃全部 Frame 和逐相机 timing，重新按 rig 相机数量绑定几何；不能用于保留轨迹的原地换标定。
   inline void resetCameraSystemAndFrames(
       const cameras::NCameraSystem & cameraSystem) {
       cameraSystem_ = cameraSystem;
@@ -92,6 +103,7 @@ class MultiFrame
 
   /// Provenance only: all geometric factors still use timestamp() in the current
   /// synchronous approximation. An absent camera has no source-image timing.
+  // 此处记录来源信息，不单独传播状态到每相机曝光时刻；当前几何仍使用共同束状态及可选 bearing 时间校正。
   void setImageTiming(size_t camera,const cgmli::Time& original,int64_t offsetNs) {
       imageTimings_.at(camera)=ImageTiming{original,offsetNs};
   }

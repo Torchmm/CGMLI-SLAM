@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：VisualSphereBatchMath.hpp
+ * 主机/设备共用的球面视觉因子数学，避免 CPU/CUDA 的几何、白化和导数约定分叉。
+ * 预测射线先归一化，再取测量 bearing 处的球面对数并投影为二维角误差；逆距离、外参和时差遵循相同变换链。
+ */
 #pragma once
 
 #include "VisualCudaBatch.hpp"
@@ -26,6 +31,8 @@ EIGEN_DEVICE_FUNC inline M3 skewMatrix(const V3& v) {
     return result;
 }
 
+// dt=td_ref-td，故对优化变量 td 的导数包含负号。小角度归一化分支与有限球面旋转分支分别处理，
+// 不能把存储的 bearingVelocity 当成未经约束的三维点速度。
 EIGEN_DEVICE_FUNC inline V3 timeBearing(const double* raw,const double* velocity,double dt,
     bool differentiate,V3& derivative) {
     const Eigen::Map<const V3> bearing(raw), v(velocity);
@@ -96,6 +103,8 @@ EIGEN_DEVICE_FUNC inline bool evaluate(const VisualBatchInput& in,const double* 
     const V3 local=Rca*(ba/rho)+tca;
     M3 Ra,Rb,Re,W,cameraRotation;
     V3 body,relative,rotatedBody,observerBody,pc,te;
+    // 同 epoch 的 rig 内双目项中，共同的机体世界位姿与 rig 外参代数消去，
+    // 只剩两相机固定相对几何与 rho；避免给本应抵消的块引入数值伪导数。
     if (in.observer==0) {
         pc=Rcb.transpose()*(local-tcb);
         cameraRotation=Rcb.transpose()*Rca;
@@ -128,10 +137,14 @@ EIGEN_DEVICE_FUNC inline bool evaluate(const VisualBatchInput& in,const double* 
     const bool series=c>0 && s<1e-3;
     const double theta=series?0 : ::atan2(s,c);
     const double f=s<1e-8?1.0:(series?1+d/3+2*d*d/15+2*d*d*d/35:theta/s);
+    // S² 对数映射为 theta/sin(theta)*(n-c*b)，模长对应夹角而非弦长。
+    // 小角度使用与导数一致的级数，反向射线接近奇点时提前失败。
     const V3 logarithm=f*u;
     const Eigen::Map<const R23> measurement(in.measurement);
     M23 P=measurement;
     M3 K=M3::Zero();
+    // 测量方向随时差移动时，将原始观测切基平行运输到修正后的方向，
+    // 这样白化矩阵仍作用于同一噪声坐标；时差导数也要包含运输变化。
     if(in.movingMeasured) {
         K=skewMatrix(measured.cross(bb));
         const M3 transport=M3::Identity()+K+K*K/denominator;

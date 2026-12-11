@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 相机组 ORB 生命周期实现：每个相机一把锁和一个可复用提取器，配置/清理按相机索引递增获得全部锁。
+ * prepare 只预热标定几何和静态掩膜，不消耗帧 ID；detectAndDescribe 才更新当帧重力、计算特征并一次性发布最终行序。
+ * 描述子 profile 记录采样方式、平滑后端、公共焦距、金字塔尺度等，历史帧/地图只能与相同 profile 混用。
+ * T_WC 已含相机外参；重力变换只取其旋转的逆，不能再重复施加 T_SC。
+ */
+
 #include <frontend/OrbFrontendFeatures.hpp>
 #include <visual/MultiFrame.hpp>
 #include <cmath>
@@ -42,6 +50,7 @@ void OrbFrontendFeatures::clear() {
     auto locks=lockAll(); for(auto& extractor:extractors_) extractor.reset();
     std::fill(extracted_.begin(),extracted_.end(),0);
 }
+// 整组只选一个参考焦距，默认取相机 0 的 fu，避免线程启动顺序或不同相机焦距改变角支持范围。
 double OrbFrontendFeatures::referenceFocal(const MultiFrame& frame) const {
     if(options_.virtualFocalLength>0) return options_.virtualFocalLength;
     // Select ONE rig reference, regardless of which camera thread runs first. Using
@@ -82,6 +91,7 @@ double OrbFrontendFeatures::initialiseExtractor(size_t camera,const MultiFrame& 
     if(!extractor) extractor=std::make_shared<OrbFeatureExtractor>(frame.geometry(camera),options);
     return cold?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-initializationStarted).count():0;
 }
+// 启动阶段可异步构造每相机静态缓存；等待所有 future 完成后 calibration 临时帧才可销毁。
 void OrbFrontendFeatures::prepare(const MultiFrame& calibration,bool parallel) {
     const auto started=std::chrono::steady_clock::now();
     if(calibration.numFrames()!=extractors_.size()) throw std::invalid_argument("ORB preparation rig size mismatch");
@@ -125,6 +135,7 @@ void OrbFrontendFeatures::prepare(const MultiFrame& calibration,bool parallel) {
     LOG(INFO)<<"[Timing][OrbPrepareWall] cameras="<<extractors_.size()<<" parallel="<<parallel
         <<" wall_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
 }
+// 相机锁覆盖懒构造、重力更新、提取及发布；不同相机可并行，同实例不能跨帧同时调用。
 bool OrbFrontendFeatures::detectAndDescribe(size_t camera, MultiFrame& frame,
     const kinematics::Transformation& T_WC, const std::vector<cv::KeyPoint>* supplied) {
     const auto started=std::chrono::steady_clock::now();
@@ -143,6 +154,7 @@ bool OrbFrontendFeatures::detectAndDescribe(size_t camera, MultiFrame& frame,
     // removed by geometry/support checks, so publish rows/associations only afterwards.
     extractor->detectAndCompute(frame.image(camera),cv::noArray(),points,descriptors,supplied!=nullptr);
     frame.setDetector(camera,extractor); frame.setExtractor(camera,extractor);
+    // 支持域检查可能删点，只有最终保留 points/descriptors 才写入帧，随后重建 bearing 缓存。
     frame.resetKeypoints(camera,points); frame.resetDescriptors(camera,descriptors);
     frame.setCudaDescriptorRows(camera,extractor->cudaDescriptorRows());
     frame.setDescriptorProfile(camera,profile(*extractor));

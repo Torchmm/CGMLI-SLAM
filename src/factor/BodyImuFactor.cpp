@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：BodyImuFactor.cpp
+ * 机体状态到既有传感器 IMU 预积分的适配层，输入为两端 T_WB 与 [v_W,bg_S,ba_S]。
+ * 固定 T_BS 将机体原点变到 IMU 原点，并用世界角速度叉乘杠杆臂修正速度；偏置保持传感器系。
+ * 冻结预积分与白化矩阵在一次求解内不变，完整采样间隔可增量复用，图像时间的最后部分间隔须重建。
+ * 15 维物理误差按位置、旋转、速度、陀螺偏置、加计偏置排列，诊断 NIS 为白化残差平方范数。
+ */
 #include "BodyImuFactor.hpp"
 #include "ImuError.hpp"
 #include <backend/GravityDirection.hpp>
@@ -92,6 +99,8 @@ using Vector16=Eigen::Matrix<double,16,1>;
 using Matrix16=Eigen::Matrix<double,16,16>;
 using J7=Eigen::Matrix<double,15,7,Eigen::RowMajor>;
 using J9=Eigen::Matrix<double,15,9,Eigen::RowMajor>;
+// 位姿组合 T_WS=T_WB*T_BS；速度从 B 原点移到 S 原点：v_WS=v_WB+omega_W×r_BS_W。
+// rawGyro-bg 在 S 中，先经传感器世界姿态旋到 W 再计算叉乘；bg/ba 的坐标不随此映射改变。
 Vector16 sensorCoordinates(const Vector16& x,const kinematics::Transformation& T_BS,const Eigen::Vector3d& rawGyro) {
     const kinematics::Transformation body(x.head<3>(),Eigen::Quaterniond(x[6],x[3],x[4],x[5]).normalized());
     const auto sensor=body*T_BS;
@@ -100,6 +109,8 @@ Vector16 sensorCoordinates(const Vector16& x,const kinematics::Transformation& T
     y.segment<3>(7)+=(sensor.C()*omegaS).cross(body.C()*T_BS.r());
     return y;
 }
+// 冻结预积分把测量积分与一次优化内的数值评估分离：代价函数只做参考偏置的一阶修正。
+// 完整采样区间前缀可共享/追加，图像时刻截断的最后区间不能直接作为下一次追加的起点。
 class FrozenImu final : public cgmli::ceres::ImuError {
 public:
     void exportData(backend::detail::FrozenImuData& out) const {
@@ -137,6 +148,8 @@ public:
         fixedLinearization_=true; redo_=false;
     }
 };
+// 对外暴露机体状态参数，对内调用传感器 IMU 误差；链式 Jacobian 包括位姿和速度杠杆臂对状态的依赖。
+// 可选第五块为单位重力方向，内部先乘固定模长，回传方向导数时也需乘该模长。
 class BodyImuCost final : public ::ceres::CostFunction {
 public:
     bool estimatesGravity() const {return estimateGravity_;}
@@ -212,6 +225,8 @@ public:
             if(!jacobians[2*i] && !jacobians[2*i+1]) continue;
             // Differentiate only the inexpensive coordinate map; preintegration and
             // its analytic whitened Jacobians are evaluated once, not per perturbation.
+            // 这里只对廉价的 B→S 坐标映射做中心差分，预积分及其解析白化 Jacobian 只评估一次。
+            // 环境导数交给后端流形转换到左 SE(3) 局部列，避免把既有 IMU 最小坐标直接当作后端坐标。
             Matrix16 chain;
             for(int column=0;column<16;++column) {
                 auto plus=body[i],minus=body[i]; const double h=1e-6*std::max(1.0,std::abs(body[i][column]));
@@ -351,6 +366,8 @@ void configureBodyImuDuration(backend::FactorRecord& record,double maximumDurati
         record.solveEnabled=true; record.reason.clear();
     }
 }
+// SECOND_NEW 合并原生相邻 IMU 边：严格匹配端点、共享中间状态、标定/噪声和无门控/无鲁棒核条件，
+// 再按时间合并原始样本并检查重复时间戳一致性；不能简单将两个白化残差拼成一条新边。
 bool mergeBodyImuRecords(const backend::FactorRecord& left,const backend::FactorRecord& right,
     const backend::StateEstimate& first,const backend::StateEstimate& last,size_t limit,
     backend::FactorRecord& out,std::string& error,double maximumDuration,bool incremental) {
@@ -385,6 +402,8 @@ bool mergeBodyImuRecords(const backend::FactorRecord& left,const backend::Factor
         || a.sigma_gw_c!=b.sigma_gw_c || a.sigma_aw_c!=b.sigma_aw_c || a.max_sample_gap!=b.max_sample_gap) {
         error="IMU merge calibration/noise mismatch"; return false;
     }
+    // 合并间隔超出时长策略时保留拓扑/回放元信息但禁止参与数值求解。
+    // 样本预算过大可仅留边界括号并标 incomplete，不能把这种裁剪区间重新激活为完整 IMU 约束。
     const bool suppressed=(last.timestamp-first.timestamp).toSec()>maximumDuration;
     if(!suppressed && (!left.imuReplay->completeSamples || !right.imuReplay->completeSamples)) {
         error="cannot reintegrate an incomplete IMU interval"; return false;

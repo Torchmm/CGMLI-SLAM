@@ -1,3 +1,7 @@
+# 中文阅读导航：跨平台 CMake 构建入口。
+# cgmli_core 汇集当前生产实现；离线程序另加读取器，ROS 2 目标由 CGMLI_BUILD_ROS2 控制。
+# CUDA 开关同时影响 ORB、视觉后端及 LiDAR 的设备实现，不代表每条运行路径都会用 GPU。
+# Windows 现有 Visual Studio 工程也是实际入口，阅读时不要把 CMake 默认开关当作运行配置。
 cmake_minimum_required(VERSION 3.18)
 project(cgmli_slam VERSION 0.1.0 LANGUAGES CXX)
 
@@ -103,6 +107,10 @@ if(CGMLI_ENABLE_CUDA)
     target_compile_options(cgmli_core PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+    # CUDA 的主机预处理也必须按 UTF-8 读取中文注释，不能只给普通 C++ 配置编码。
+    if(MSVC)
+        target_compile_options(cgmli_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
     target_link_libraries(cgmli_core PRIVATE CUDA::cudart CUDA::cusolver CUDA::cublas)
 endif()
 

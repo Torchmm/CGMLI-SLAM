@@ -57,6 +57,9 @@ camera_parameters:
     sigma_alpha_final_ba: 0.01
 
 frontend_parameters:
+  # imu / constant_velocity / none，仅切换匹配引导，后端 IMU 不变。
+  # 常速历史不足时退化为 none；无预测仍保留固定双目几何。
+  matching_prediction: "constant_velocity"
   max_num_keypoints: 500
   keyframe_parallax: 0.015
   keyframe_translation: 0.10

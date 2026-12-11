@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：LeftSE3Manifold.cpp
+ * 后端统一的左扰动流形及 SO(3) 基础运算。环境量为 [p, qx,qy,qz,qw]，局部量为 [rho,theta]。
+ * Plus 实现 Exp(delta)*T，因此旋转增量同时转动当前平移；PlusJacobian 的 -[p]x 是此耦合的必要部分。
+ * Minus 为 Log(Y*X^-1)，与边缘化先验的参考坐标一致；不得与 factor/PoseLocalParameterization 的独立平移更新混用。
+ */
 #include "LeftSE3Manifold.hpp"
 #include <cmath>
 
@@ -79,6 +85,8 @@ bool LeftSO3Manifold::MinusJacobian(const double* x, double* j) const {
     return true;
 }
 
+// 完整左群更新：R_new=Exp(theta)R，p_new=Exp(theta)p+J_l(theta)rho。
+// 因此 rho 不是直接的世界平移差，旋转和平移在有限增量及零点 Jacobian 中均存在耦合。
 bool LeftSE3Manifold::Plus(const double* x, const double* d, double* out) const {
     // Exp([rho,theta]) = [Exp(theta), J_l(theta)*rho]. Left composition also rotates
     // the CURRENT position: p_new = Exp(theta)*p + J_l(theta)*rho.
@@ -103,6 +111,8 @@ bool LeftSE3Manifold::PlusJacobian(const double* x, double* j) const {
     out.bottomRightCorner<4,3>() = quaternionLift(x+3);
     return out.allFinite();
 }
+// 构造 Y*X^-1 后取 SE(3) 对数；rho 通过逆左 Jacobian 恢复，保证与 Plus 的局部坐标相配。
+// 这也是冻结先验 boxminus 的定义，不能换成简单位置差而保留原 A。
 bool LeftSE3Manifold::Minus(const double* y, const double* x, double* d) const {
     // First form the relative transform Y*X^-1, then invert its exponential:
     // theta=Log(R_y*R_x^T), rho=J_l(theta)^-1*(p_y-R_delta*p_x).

@@ -1,4 +1,10 @@
 
+/*
+ * 中文阅读导引：
+ * 恒等畸变模型，归一化坐标直接通过，无待估畸变参数；点雅可比为单位阵。
+ * 与 PinholeCamera 组合时仍有透视除法及焦距/主点，零畸变并不表示像素等于三维方向。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_NODISTORTION_HPP_
 #define INCLUDE_CGMLI_CAMERAS_NODISTORTION_HPP_
 

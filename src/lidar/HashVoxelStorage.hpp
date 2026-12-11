@@ -1,8 +1,14 @@
+// 阅读导引：CPU/CUDA 共用分层哈希状态机；整数键表达父子关系，节点不保存八叉树指针。
+// 设备批次每根组一个写者；CPU 原子包装退化为普通访问，CPU Storage 本身并非多线程同步容器。
 #pragma once
 #include "HashVoxelMath.hpp"
 namespace cgmli::lidar::hashvoxel {
+// 开放寻址槽：0空、1正在写、2可查、3墓碑；墓碑必须继续探测，不可视为查找结束。
 struct Slot { int status=0,index=-1;Key key; }; // 0 empty, 1 writing, 2 ready, 3 tombstone
+// 非拥有视图，所有指针由外层 CPU vector 或 CUDA 池管理；扩容后需重新取得 Storage。
 struct Storage { Slot* slots;Node* nodes;int* allocated;int* freeCount;int* freeList;int* dropped; };
+// 设备使用atomicCAS/atomicAdd，主机仅模拟同样返回值协议；这是按执行后端选择的原语，
+// 并没有给CPU节点池附加跨线程原子语义。
 CGMLI_LIDAR_HD inline int cas(int* address,int expected,int value) {
 #ifdef __CUDA_ARCH__
     return atomicCAS(address,expected,value);
@@ -17,7 +23,9 @@ CGMLI_LIDAR_HD inline int increment(int* address) {
     return (*address)++;
 #endif
 }
+// 线性探测直到空槽或完整一圈，只返回 ready 且完整键相同的节点；槽数必须为2次幂。
 CGMLI_LIDAR_HD inline int find(Storage s,const Options& o,Key key) {
+// 查找跳过writing和tombstone；只有初始empty可终止探测，因为后续键不会越过真正空槽插入。
     const unsigned mask=o.slots-1,start=unsigned(hash(key))&mask;
     for(unsigned probe=0;probe<unsigned(o.slots);++probe) {
         const auto& slot=s.slots[(start+probe)&mask];
@@ -26,6 +34,7 @@ CGMLI_LIDAR_HD inline int find(Storage s,const Options& o,Key key) {
     }
     return -1;
 }
+// 优先用 CAS 弹出空闲节点索引，再从 allocated 高水位分配；容量不足累计 dropped 并返回-1。
 CGMLI_LIDAR_HD inline int allocate(Storage s,const Options& o) {
     int count=*s.freeCount;
     while(count>0) {const int old=cas(s.freeCount,count,count-1);if(old==count) return s.freeList[count-1];count=old;}
@@ -35,6 +44,8 @@ CGMLI_LIDAR_HD inline int allocate(Storage s,const Options& o) {
 }
 // One writer per root group. Descendant keys have exactly one owner in a batch.
 // A writing slot is skipped, never spin-locked (safe on pre-Volta warps).
+// 先完整查找既有键再复用墓碑，避免碰撞链前方墓碑遮蔽原键而产生重复面。
+// 赢得槽写权后初始化节点并发布 ready；设备 threadfence 保证字段先于状态可见，不自旋等写者。
 CGMLI_LIDAR_HD inline int ensure(Storage s,const Options& o,Key key) {
     // A tombstone can precede an existing colliding key. Lookup must complete
     // before reuse, otherwise the same surface gets duplicate, shadowing nodes.
@@ -61,6 +72,8 @@ CGMLI_LIDAR_HD inline int ensure(Storage s,const Options& o,Key key) {
     increment(s.dropped);return -1;
 }
 struct Group {Key root;int begin=0,end=0;};
+// 估算本批最坏新增节点：新点可触达每层，还要计入已有未分裂节点24点库后续播种的后代。
+// 先预算再拟合，防止拟合改变拓扑后才发现设备池不足；可能高估但不直接改变地图保留。
 CGMLI_LIDAR_HD inline uint64_t insertionBudget(Storage s,const Options& o,Group group,const Sample* points) {
     // Current points can create at most one key per level. A previously unsplit
     // touched node can additionally seed descendants from its old reservoir.
@@ -83,7 +96,11 @@ CGMLI_LIDAR_HD inline uint64_t insertionBudget(Storage s,const Options& o,Group 
     }
     return result;
 }
+// 新根路径逐层用本批完整输入拟合/分配，保证密集启动不被24点库削弱。
+// 已有根路径先将新点送到当前叶，再按整数网格广度优先拟合；新分裂只播种一次样本库。
 CGMLI_LIDAR_HD inline void updateRoot(Storage s,const Options& o,Group group,const Sample* points,uint64_t stamp) {
+// 新根当前仍可访问完整输入组：每层只向父状态为Split的子体素送点，再统一拟合该层。
+// 若父已能解释为平面，不创建细层；父分裂后不靠有限显示库重建这批密集几何。
     if(find(s,o,group.root)<0) {
         // A new root has the complete input group in memory. On subdivision,
         // distribute those real points, not the 24-point display reservoir.
@@ -106,6 +123,8 @@ CGMLI_LIDAR_HD inline void updateRoot(Storage s,const Options& o,Group group,con
         }
         return;
     }
+// 已有树先沿Split路径下行，在首个非Split节点吸收新点并退出；路由父仅更新lastUpdate。
+// 随后按层拟合，只有本stamp刚更新的非Split节点参与，旧面不会无故重新播种。
     for(int i=group.begin;i<group.end;++i) {
         for(int level=0;level<=o.maxLevel;++level) {
             const Key key=keyOf(points[i].point,o,level);
@@ -115,6 +134,7 @@ CGMLI_LIDAR_HD inline void updateRoot(Storage s,const Options& o,Group group,con
             addSample(node,points[i],stamp);break;
         }
     }
+// 父节点 Split 后清 sampleCount，只保留路由和统计元数据，避免父子面同时作为重复表面竞争。
     // Breadth-first traversal by integer coordinates; no octree pointers and no
     // recursive device stack. Newly split parents seed their children once.
     for(int level=0;level<=o.maxLevel;++level) {
@@ -135,10 +155,14 @@ CGMLI_LIDAR_HD inline void updateRoot(Storage s,const Options& o,Group group,con
         }
     }
 }
+// 按量程计算有限搜索半径，扫描邻接根体素；只有 Split 祖先才下降细层。
+// 子体素包围盒到查询球的距离先剪枝，再调用 consider 执行面支撑/概率门控，陈旧后代不可越级竞争。
 CGMLI_LIDAR_HD inline Association query(Storage s,const Options& o,const Query& q) {
     Association best{};
     const Key root=keyOf(q.point,o,0);
     const double radius=minimum(o.searchMax,o.searchMin+o.searchRatio*q.range);
+// 根搜索取ceil(radius/rootSize)个格子覆盖查询球，不只查当前根；
+// 细层再用点到子体素AABB的距离剪枝，真正平面选择统一交给consider。
     const int extent=int(ceil(radius/o.rootSize));
     const int side=2*extent+1;
     for(int cell=0;cell<side*side*side;++cell) {
@@ -163,6 +187,8 @@ CGMLI_LIDAR_HD inline Association query(Storage s,const Options& o,const Query& 
     }
     return best;
 }
+// 裁剪按所属根体素中心到当前中心的距离；无子节点的 Split 也被回收。
+// 上层按深→浅调用确保先处理子节点，再判断父是否孤立；stamp 此函数当前未用于年龄裁剪。
 CGMLI_LIDAR_HD inline void pruneSlot(Storage s,const Options& o,int index,Vec center,uint64_t stamp) {
     auto& slot=s.slots[index];if(slot.status!=2) return;
     auto& node=s.nodes[slot.index];
@@ -177,8 +203,12 @@ CGMLI_LIDAR_HD inline void pruneSlot(Storage s,const Options& o,int index,Vec ce
     }
     if(!orphan&&dot(cellCenter-center,cellCenter-center)<=o.radius*o.radius) return;
     node.state=State::Empty;node.sampleCount=0;slot.status=3;
+// 节点回收到空闲表，槽留墓碑保持碰撞链连通；后续批次可复用节点索引。
+// 主机/设备外层把裁剪与插入分阶段执行，因此回收后写空闲表不会与本批ensure并发弹出。
     s.freeList[increment(s.freeCount)]=slot.index;
 }
+// 将非空节点重新发布至全空目标槽表，保持节点索引稳定并清除旧墓碑。
+// 若目标槽耗尽，回收该节点并累计 dropped；调用方先确保容量/装载率来避免此退化路径。
 CGMLI_LIDAR_HD inline void rehashNode(Storage s,const Options& o,int index,Slot* destination) {
     const Node& n=s.nodes[index];if(n.state==State::Empty) return;
     const unsigned mask=o.slots-1,start=unsigned(hash(n.key))&mask;

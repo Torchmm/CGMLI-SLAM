@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：SlidingWindowManager.cpp
+ * 固定窗口的拓扑与所有权管理器：维护 epoch 顺序、参数块、活动/待激活因子、帧和路标仓库。
+ * OLD 与 SECOND_NEW 决定退出状态，IMU 桥接、路标处理和 Schur 先验共同保持存活状态约束。
+ * 退出流程在候选图和候选测量仓库上完成，只有完整验证成功才替换原窗；逻辑键与 owner 决定级联删除范围。
+ */
 #include "SlidingWindowManager.hpp"
 #include "WindowVisualFactor.hpp"
 #include <factor/BodyImuFactor.hpp>
@@ -268,6 +274,8 @@ namespace cgmli {
             if(gravity!=graph_.blocks.end()) s.gravityDirection=gravity->second.value;
             return s;
         }
+        // 退出前预处理同时管理 IMU 桥接和路标坐标重置；当前 FEJ 先验及其引用数值受保护。
+        // 这里仅改候选图，稍后 Schur 才把要退出的变量与关联历史信息真正消元。
         bool SlidingWindowManager::prepareEviction(MarginalizationReport& out,BackendGraph& graph,
             LandmarkStore& store,FrameStore& frames,std::vector<FactorEvent>& discarded,
             std::map<LandmarkId,std::string>& reasons,std::string& error) {
@@ -280,6 +288,8 @@ namespace cgmli {
             out.resetPriorProtectedBlocks=protectedValues.size();
             std::set<BlockKey> priorKeys;
             if(graph.prior) priorKeys.insert(graph.prior->keys().begin(),graph.prior->keys().end());
+            // SECOND_NEW 是倒数第二帧冗余退出。只有可重放的两段 IMU、无未知外部状态约束、
+            // 且待退 speedBias 尚未在旧先验中时，才可用拼接原始样本的新边替代两条旧边；否则保持 Schur 桥接。
             if(redundant && order_.size()>=3) {
                 const auto left=order_[order_.size()-3],right=order_.back();
                 std::vector<FactorId> incident;
@@ -317,6 +327,8 @@ namespace cgmli {
                     }
                 }
             }
+            // 建立不能随意更换深度坐标的路标集合：未知来源因子或非活动依赖可能隐含旧 rho 的约束。
+            // 随后逐个处理以退出帧为锚的路标，种子可换参考，成熟点需按策略审计/消元/迁移。
             std::set<LandmarkId> externalLandmarks;
             for(const auto& item:graph.factors) if(!store.byFactor_.count(item.first)
                 || item.second.lifecycle!=FactorLifecycle::Active)
@@ -351,6 +363,8 @@ namespace cgmli {
                 }
                 // VINS-style mature depths are migrated only AFTER their old
                 // visual costs/rho have been eliminated, never by editing a prior column.
+                // 成熟点的 VINS 迁移在旧 rho 消去之后才执行，这里刻意跳过就地改锚。
+                // 若直接改 owner/bearing 而保留旧先验中的 rho 列，会把不同坐标错误地当成同一个随机变量。
                 if(options_.vinsLandmarkMigration) continue;
                 if(!redundant && options_.preserveOldestVisualInformation) continue;
                 if(priorKeys.count(rho)) { reasons[item.first]="historical_prior_coupled"; continue; }
@@ -508,6 +522,8 @@ namespace cgmli {
             for(const auto& key:support) if(key.frameId==outgoing.value() && !landmarks_.consumed(key)) return true;
             return false;
         }
+        // 窗口退出事务：先复制图/路标/帧，再准备坐标和 IMU，选择消元集合，形成先验，
+        // 清理被消费因子与变量，重建允许迁移的深度，最后一起提交；任意中间错误不替换原窗口。
         MarginalizationReport SlidingWindowManager::marginalize(MarginalizationPolicy policy, const LandmarkReanchorHook& reanchor) {
             // Phase 1: select the victim without editing the live graph. OLD is the
             // chronological front; SECOND_NEW is index size()-2, never the latest state.
@@ -601,6 +617,8 @@ namespace cgmli {
             std::map<LandmarkId,std::string> reanchorReasons;
             if(!options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD
                 && !reanchorOutgoing(out.removed,candidate,candidateLandmarks,out.reanchoredLandmarks,out.message,&reanchorReasons)) return out;
+            // 在旧 rho/观测仍完整时捕获迁移几何，而不是等 Schur 把 use 改成 Absorbed 后再查支持。
+            // 捕获只针对 OLD 退出且锚在退出帧上的成熟路标；显式固定/特殊边界 rho 不迁移以免悄悄放松调用者约束。
             std::vector<LandmarkEstimate> migrationGeometry;
             if(options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD) for(const auto& item:candidateLandmarks.landmarks_) {
                 if(!item.second.initialized||item.second.anchor.frameId!=out.removed.value())continue;
@@ -614,6 +632,8 @@ namespace cgmli {
                 LandmarkEstimate saved;saved.metadata=item.second;Eigen::Vector3d world;
                 if(!pointWorld(candidate,candidateLandmarks,item.first,world,out.message))return out;
                 saved.pointWorld=world;
+                // 迁移输入视图必须存活、未 consumed、所属帧视觉未 Invalid；TrackingOnly 可用，
+                // LiveFactor 则还要求对应因子确实 participates。Rejected 或失去活动因子的视图不能算有效深度支持。
                 for(const auto& key:candidateLandmarks.ofLandmark(item.first)) {
                     const auto& view=*candidateLandmarks.find(key);
                     if(key.frameId==out.removed.value()||candidateLandmarks.consumed(key)
@@ -622,6 +642,8 @@ namespace cgmli {
                     if(view.use==ObservationUse::TrackingOnly||(view.use==ObservationUse::LiveFactor
                         &&factor!=candidate.factors.end()&&factor->second.participates()))saved.observations.push_back(view);
                 }
+                // 至少保留两条可用视图才保存迁移候选；不足时报告原因并走退役，
+                // 并不表示旧视觉信息全部丢弃：旧 rho 及关联活动残差仍按下面的 Schur 过程投影到存活状态/标定先验。
                 if(saved.observations.size()>=2)migrationGeometry.push_back(std::move(saved));
                 else reanchorReasons[item.first]="vins_insufficient_surviving_views";
             }
@@ -663,6 +685,8 @@ namespace cgmli {
                 out.retirements.push_back(std::move(detail));
             }
             std::vector<FactorEvent> consumedEvents,pendingEvents;
+            // 消元集由 owner 选出退出 pose、speedBias 及仍以该帧为锚的 rho。
+            // 全局标定/重力无此 owner 因而存活；根据视觉保留策略还可能加入与退出帧真正残差关联的其他 rho。
             std::set<BlockKey> eliminate;
             // Phase 2: ownership selects Pose, SpeedBias, and any tracks still anchored
             // to the victim. Global T_BR/T_BL/td blocks have no owner and survive.
@@ -680,6 +704,8 @@ namespace cgmli {
                     // consumed ray belongs to the prior, not a freshly created rho.
                     // Only an actually participating bound visual cost may cause
                     // this additional range elimination; owners were handled above.
+                    // 元数据仍提及旧帧不等于存在新的测量依赖；只有当前活动视觉残差实际含该 pose 和 rho，
+                    // 才据此额外消元。已消费旧射线属于旧先验，不能让它触发新 rho 的无根据消除。
                     if(observation->use!=ObservationUse::LiveFactor) continue;
                     const auto factor=candidate.factors.find(observation->factorId);
                     if(factor==candidate.factors.end() || !factor->second.participates()) continue;
@@ -714,6 +740,8 @@ namespace cgmli {
                     } else ++it;
                 }
             }
+            // 在候选图上线性化所有触及 eliminate 的活动残差，并恰好合入一次旧先验。
+            // 消去深度并非抛弃它的全部历史贡献：对存活位姿、速度偏置、标定等分隔变量的约束进入新先验。
             auto result = marginalizer_.compute(candidate, eliminate);
             if (!result.success) { out.message = result.message; return out; }
             consumedEvents.reserve(result.consumed.size());
@@ -726,6 +754,8 @@ namespace cgmli {
             if(candidate.prior) for(auto key:candidate.prior->keys()) if(key.kind==BlockKind::Landmark) ++out.priorLandmarks;
             // Phase 3: remove exactly the costs absorbed into the new prior. Leaving them
             // active would count the same measurements twice on the next solve.
+            // 被 Schur 消费的非线性残差必须移除，同时将相应观测标成已吸收，
+            // 否则下一次优化会同时使用原测量与其先验摘要，造成重复计数。
             for (auto id : result.consumed) {
                 candidateLandmarks.factorRemoved(id,true); candidate.factors.erase(id);
             }
@@ -743,6 +773,8 @@ namespace cgmli {
                     it = candidate.factors.erase(it);
                 } else ++it;
             }
+            // 先移除所有旧坐标，再调用 VINS 迁移。即使新 rho 复用同一逻辑 track ID，
+            // 它也不能与冻结先验中的旧 rho 同时存在；迁移函数会再次检查这个前置条件。
             for (auto k : eliminate) candidate.blocks.erase(k);
             if(options_.vinsLandmarkMigration&&policy==MarginalizationPolicy::MARGIN_OLD
                 &&!migrateVinsDepths(migrationGeometry,out,candidate,candidateLandmarks,candidateFrames,out.message))return out;
@@ -761,6 +793,8 @@ namespace cgmli {
                     event.id=p.id; event.oldAnchor=previous; event.newAnchor=newest;
                     event.action="schur_to_seed"; event.reason="historical_visual_information_absorbed";
                     event.previousTransitionFrame=p.lastTransitionFrame; event.survivingViews=surviving.size();
+                    // 严格保留信息模式下可留下轨迹身份作为休眠种子，旧优化坐标已消失。
+                    // 所有旧观测（包括隐式锚）记为 Absorbed，未来需要真正新视图才能重新初始化深度。
                     p.initialized=false; p.anchor=newest; p.anchorBearing=candidateLandmarks.find(newest)->bearing;
                     for(const auto& view:candidateLandmarks.ofLandmark(p.id)) {
                         // The old anchor ray was implicit in every consumed

@@ -1,3 +1,5 @@
+// 阅读导引：Time/WallTime 的平台系统时钟、休眠与秒纳秒规范化实现；不提供传感器时钟同步。
+// POSIX 使用 CLOCK_REALTIME/gettimeofday，Windows 组合 FILETIME 纪元和高精计数器；性能耗时应使用 steady_clock Timer。
 
 #ifdef _MSC_VER
 #ifndef NOMINMAX
@@ -44,6 +46,7 @@ const Time TIME_MIN(0, 1);
  * These have only internal linkage to this translation unit.
  * (i.e. not exposed to users of the time classes)
  */
+// 读取平台墙钟到无符号秒/纳秒，时间纪元按Unix秒表达；系统调时可能影响墙钟，不能当单调计时器。
 void cgmli_walltime(uint32_t& sec, uint32_t& nsec)
 #ifndef WIN32    
                         /*throw (NoHighPerformanceTimersException)*/ // sleutene: deprecated
@@ -121,6 +124,7 @@ void cgmli_walltime(uint32_t& sec, uint32_t& nsec)
 /**
  * @brief Simple representation of the rt library nanosleep function.
  */
+// 平台相对休眠桥接：Windows 转成负的100ns相对到期值，POSIX 转timespec；返回平台调用成功/失败。
 int cgmli_nanosleep(const uint32_t &sec, const uint32_t &nsec) {
 #if defined(WIN32)
   HANDLE timer = nullptr;
@@ -156,6 +160,8 @@ int cgmli_nanosleep(const uint32_t &sec, const uint32_t &nsec) {
  *
  * @todo Fully implement the win32 parts, currently just like a regular sleep.
  */
+// POSIX 遇中断使用剩余时间继续睡眠；Windows 调用上述桥接。此函数实现最终返回true，
+// 调用者不能把返回值视为所有平台底层错误的完整传播。
 bool cgmli_wallsleep(uint32_t sec, uint32_t nsec) {
 #if defined(WIN32)
   cgmli_nanosleep(sec,nsec);
@@ -173,6 +179,7 @@ bool cgmli_wallsleep(uint32_t sec, uint32_t nsec) {
  ** Class Methods
  *********************************************************************/
 
+// 本工程固定使用系统时钟，isSimTime=false；init/shutdown不维护ROS式全局时钟状态。
 bool Time::useSystemTime() {
   return true;
 }
@@ -237,6 +244,7 @@ std::ostream& operator<<(std::ostream& os, const Duration& rhs) {
   return os;
 }
 
+// 系统路径只对未来截止点睡正Duration，已经到期立即成功；保留的模拟路径当前不会被useSystemTime选择。
 bool Time::sleepUntil(const Time& end) {
   if (Time::useSystemTime()) {
     Duration d(end - Time::now());
@@ -339,6 +347,8 @@ void normalizeSecNSec(uint32_t& sec, uint32_t& nsec) {
   nsec = (uint32_t) nsec64;
 }
 
+// 用带符号64位中间量对纳秒进借位，使纳秒落在[0,1e9)，再按当前实现的秒范围检查。
+// 注意此实现检查上界 INT_MAX；不要根据函数名推断它接受完整 uint32_t 秒范围。
 void normalizeSecNSecUnsigned(int64_t& sec, int64_t& nsec) {
   int64_t nsec_part = nsec;
   int64_t sec_part = sec;

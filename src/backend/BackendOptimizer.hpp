@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：BackendOptimizer.hpp
+ * 固定窗口非线性求解器：从 BackendGraph 的逻辑键建立临时 Ceres 借用视图，执行统计剔除、求解、验收和回滚。
+ * 位姿块为 [p_WB,q_xyzw]，真正的局部增量由 LeftSE3Manifold 定义；速度偏置为 [v_W,bg_S,ba_S]。
+ * NIS 在鲁棒核之前计算，删除超限因子后允许有限次 refit；所有轮次共享迭代和求解时间预算。
+ * 默认 0.04 秒是后端求解调用预算，不包括装图、统计门控、边缘化和应用回调，也不限制前端局部 refine 的独立预算。
+ */
 #pragma once
 #include "Marginalizer.hpp"
 

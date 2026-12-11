@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * CUDA ORB 的每相机流与缓冲管理：金字塔精确线性缩放、FAST 分数/格内 NMS、灰度积分图、稀疏描述与有效行压缩。
+ * CPU 仍负责候选配额、几何筛选与分布均衡；GPU 产生的层坐标和最终 descriptor 行须由上层映回相同关键点顺序。
+ * 主流与尾部积分计算通过事件同步，页锁定主机缓存避免异步拷贝悬垂；同一 OrbCuda 由相机锁串行调用。
+ * 可导出的设备行通过共享 DescriptorSlot 保活，不能在匹配仍引用时覆盖；CUDA 编译宏之外的回退由提取器层控制。
+ */
+
 #include "OrbCuda.hpp"
 #include "OrbMatchCuda.hpp"
 
@@ -90,6 +98,7 @@ std::vector<AxisSample> resizeAxis(int input, int output) {
     return samples;
 }
 
+// 设备金字塔复现 8 位图像精确线性缩放：半像素坐标、固定点权重及最终取整顺序共同决定像素。
 __global__ void resizeExact(const unsigned char* input, int inputWidth, int inputHeight,
     unsigned char* output, int width, int height, const AxisSample* xs, const AxisSample* ys) {
     const int x = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -104,6 +113,7 @@ __global__ void resizeExact(const unsigned char* input, int inputWidth, int inpu
     output[y * width + x] = static_cast<unsigned char>((top * (256 - sy.nextWeight) + bottom * sy.nextWeight + 32768) >> 16);
 }
 
+// 每像素计算 FAST-9 环形连续弧评分，先用四个基准方向减少不可能成为角点的工作。
 __global__ void fastScores(const unsigned char* image, int width, int height,
     int edge, int threshold, unsigned char* scores) {
     const int x = edge + int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -146,6 +156,7 @@ __global__ void fastScores(const unsigned char* image, int width, int height,
     scores[y * width + x] = static_cast<unsigned char>(score > threshold ? score - 1 : 0);
 }
 
+// NMS 仅比较同一检测格内部邻居，格边缘保持 ROI 参考语义；原子计数压缩候选。
 __global__ void selectCorners(const unsigned char* scores, int width, int height, int edge,
     int cellSize, OrbCudaCorner* corners, int* count, int capacity) {
     const int x = edge + int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -166,6 +177,7 @@ __global__ void selectCorners(const unsigned char* scores, int width, int height
 }
 
 constexpr int kScanThreads = 256;
+// 先在行方向生成前缀和，再由列方向扫描及 carry 累积完成二维积分；整数安全条件在上层准备阶段保证。
 __global__ void integralRows(const unsigned char* image, int width, int* integral) {
     using Scan = cub::BlockScan<int, kScanThreads>;
     __shared__ Scan::TempStorage storage;
@@ -301,6 +313,8 @@ __device__ bool orientAtPole(const DeviceLayer& layer, OrbCudaPatch& patch) {
 }
 
 constexpr int kPatternSize = 375;
+// 每个 block 处理一个已验证 patch，375 个唯一采样位置共用 warp/盒积分，最后映回 256 个比较位。
+// 重力极点先估计纹理方向，最终 valid 与 warp 首列一起返回供 CPU 同步压缩和诊断。
 __global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* patches,
     const int* points, const int* pairs, OrbCudaDescriptor* results) {
     __shared__ OrbCudaPatch patch;
@@ -489,6 +503,7 @@ OrbCuda::~OrbCuda() {
     if(impl_->tailStream) cudaStreamSynchronize(impl_->tailStream->handle);
 }
 
+// 逐帧入口先恢复构造时设备，主机行跨度被拷入连续页锁定缓存，再异步上传和逐层缩放。
 void OrbCuda::begin(const unsigned char* gray, std::size_t rowBytes, bool detect,bool earlyIntegrals) {
     auto& state = *impl_;
     check(cudaSetDevice(state.device), "restore CUDA ORB device");
@@ -532,6 +547,7 @@ void OrbCuda::begin(const unsigned char* gray, std::size_t rowBytes, bool detect
         record(state.cornersDone, stream);
         // The host only needs the compact candidate prefix. The integrals read
         // the same pyramid and can run while the host filters/balances candidates.
+        // 角点下载事件完成后 CPU 即可开始几何/均衡；同一流中后续积分图可与 CPU 工作重叠。
         if(earlyIntegrals) state.enqueueIntegrals();
         check(cudaEventSynchronize(state.cornersDone.handle), "finish ORB FAST");
         bool copiedTail = false;
@@ -568,6 +584,7 @@ const OrbCudaCorner* OrbCuda::corners(std::size_t level) const {
 
 int OrbCuda::cornerCount(std::size_t level) const { return impl_->hostCounts.get()[level]; }
 
+// 输入是 CPU 已筛选的层像素 patch；设备描述完成并同步之后才返回主机结果，结果仍保留逐 patch valid。
 const OrbCudaDescriptor* OrbCuda::describe(const std::vector<OrbCudaPatch>& patches,bool keepDeviceRows) {
     auto& state = *impl_;
     state.describedSlot.reset();
@@ -576,6 +593,7 @@ const OrbCudaDescriptor* OrbCuda::describe(const std::vector<OrbCudaPatch>& patc
     std::shared_ptr<Impl::DescriptorSlot> slot;
     if(keepDeviceRows) {
         for(auto& candidate:state.descriptorSlots) {
+            // 仍被 Frame/匹配任务持有的设备槽不允许覆盖；若双槽都被占用，主机描述仍可正常输出。
             if(candidate && candidate.use_count()!=1) continue;
             if(!candidate) candidate=std::make_shared<Impl::DescriptorSlot>();
             try {
@@ -615,6 +633,7 @@ const OrbCudaDescriptor* OrbCuda::describe(const std::vector<OrbCudaPatch>& patc
     return state.hostDescriptors.get();
 }
 
+// aliasing shared_ptr 指向槽内 bytes/索引，同时拥有整个槽；有效行数较少时借助压缩索引映射原结果行。
 std::shared_ptr<const OrbCudaDescriptorRows> OrbCuda::descriptorRows(std::size_t accepted) const {
     const auto& slot=impl_->describedSlot;
     if(!slot || !accepted || accepted>impl_->describedCount) return {};

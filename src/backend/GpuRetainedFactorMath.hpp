@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：GpuRetainedFactorMath.hpp
+ * GPU 保留变量因子的共享数学实现，重用球面视觉工具并计算冻结 IMU、先验及其局部导数。
+ * 状态块以 GpuChart 指明欧氏、左 SE(3) 或仅旋转局部坐标；主机打包和设备端必须遵守相同列宽与白化布局。
+ * IMU 由 B 到 S 的转换包含角速度杠杆臂项，不能仅替换位姿而保留机体原点速度。
+ */
 #pragma once
 
 #include "GpuRetainedFactors.hpp"

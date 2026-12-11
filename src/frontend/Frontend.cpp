@@ -1,4 +1,5 @@
-
+/* 中文阅读导引：C版前端，可靠种子续接、精确同帧缓存、共享相对预算与12帧尺度保护。
+ * 正常匹配与按需回退后统一提交；不执行原OKVIS三阶段局部细化。匹配预测模式独立于后端IMU初值。 */
 #include "utils/assert_macros.hpp"
 #include <opencv2/imgcodecs.hpp>
 #include <limits>
@@ -6,44 +7,37 @@
 #include <cmath>
 #include <chrono>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <tuple>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <glog/logging.h>
-
 // DBoW2
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #include <DBoW2/DBoW2.h>
 #pragma GCC diagnostic pop
-
 #include <frontend/Frontend.hpp>
+#include <frontend/RelativeRecoveryPolicy.hpp>
 #include <visual/pose_solver/AbsolutePoseSolver.hpp>
 #include <visual/pose_solver/RelativePoseSolver.hpp>
 #include <visual/pose_solver/RotationPoseSolver.hpp>
 #include <factor/BodyImuFactor.hpp>
-
 /// \brief cgmli Main namespace of this package.
 namespace cgmli {
-
-
-
     using OrbFeatures = features::OrbFrontendFeatures;
     static constexpr int kOrbDescriptorBytes = OrbFeatures::kDescriptorBytes;
     static constexpr int kOrbDescriptorBits = OrbFeatures::kDescriptorBits;
-
-    // FORB uses cv::Mat rows, not the old FBrisk vector<uchar> representation.
-    // An unloaded vocabulary is represented by a null dBow_; feature tracking does not
-    // require a place-recognition vocabulary and must never query an unconfigured DB.
+// FORB uses cv::Mat rows, not the old FBrisk vector<uchar> representation.
+// An unloaded vocabulary is represented by a null dBow_; feature tracking does not
+// require a place-recognition vocabulary and must never query an unconfigured DB.
     class Frontend::DBoW {
     public:
         OrbDatabase database;
         std::vector<uint64_t> poseIds;
         std::string descriptorProfile;
     };
-
     namespace {
         const char* solverStatusName(pose_solver::SolverStatus status) {
             switch(status) {
@@ -59,11 +53,68 @@ namespace cgmli {
             frontend_pose::Extrinsics result; result.reserve(frame.numFrames());
             for (size_t camera = 0; camera < frame.numFrames(); ++camera)
                 result.push_back(estimator.extrinsics(StateId(frame.id()), camera));
-            return result; // Live T_BC, not the original factory T_SC or an assumed body=IMU convention.
+            return result;
         }
         bool inlierMask(const pose_solver::PoseSolverResult& result, size_t count, std::vector<bool>& mask) {
             mask.assign(count, false);
             for (auto index : result.inliers) { if (index >= count || mask[index]) return false; mask[index] = true; }
+            return true;
+        }
+        bool sameVectorExactly(const Eigen::Vector3d& lhs, const Eigen::Vector3d& rhs) {
+            return (lhs.array() == rhs.array()).all();
+        }
+        bool samePoseExactly(const kinematics::Transformation& lhs,
+            const kinematics::Transformation& rhs) {
+            return sameVectorExactly(lhs.r(), rhs.r())
+                && (lhs.q().coeffs().array() == rhs.q().coeffs().array()).all();
+        }
+        bool samePoseSolverOptionsExactly(const pose_solver::PoseSolverOptions& lhs,
+            const pose_solver::PoseSolverOptions& rhs) {
+            const auto& a = lhs.ransac;
+            const auto& b = rhs.ransac;
+            return a.max_iterations == b.max_iterations
+                && a.min_iterations == b.min_iterations
+                && a.dyn_num_trials_mult == b.dyn_num_trials_mult
+                && a.success_prob == b.success_prob
+                && a.max_reproj_error == b.max_reproj_error
+                && a.max_epipolar_error == b.max_epipolar_error
+                && a.seed == b.seed
+                && a.progressive_sampling == b.progressive_sampling
+                && a.max_prosac_iterations == b.max_prosac_iterations
+                && a.real_focal_check == b.real_focal_check
+                && a.score_initial_model == b.score_initial_model
+                && lhs.angularThreshold == rhs.angularThreshold
+                && lhs.minInliers == rhs.minInliers
+                && lhs.refinementIterations == rhs.refinementIterations
+                && lhs.refinementRelativeCostTolerance == rhs.refinementRelativeCostTolerance
+                && lhs.localOptimizationRounds == rhs.localOptimizationRounds
+                && lhs.analyticAbsoluteJacobians == rhs.analyticAbsoluteJacobians
+                && lhs.analyticRotationJacobians == rhs.analyticRotationJacobians
+                && lhs.rankTolerance == rhs.rankTolerance
+                && lhs.originTolerance == rhs.originTolerance
+                && lhs.minRayDepth == rhs.minRayDepth
+                && lhs.minParallax == rhs.minParallax;
+        }
+        bool sameRelativeInputExactly(const frontend_pose::RelativeInput& lhs,
+            const frontend_pose::RelativeInput& rhs) {
+            if (lhs.data.size() != rhs.data.size()
+                || lhs.observations.size() != rhs.observations.size()
+                || lhs.data.size() != lhs.observations.size()
+                || rhs.data.size() != rhs.observations.size()) return false;
+            for (size_t i = 0; i < lhs.data.size(); ++i) {
+                const auto& a = lhs.data[i];
+                const auto& b = rhs.data[i];
+                const auto& ao = lhs.observations[i];
+                const auto& bo = rhs.observations[i];
+                if (ao.landmark != bo.landmark
+                    || !(ao.first == bo.first)
+                    || !(ao.second == bo.second)) return false;
+                if (!sameVectorExactly(a.ray_S1.origin, b.ray_S1.origin)
+                    || !sameVectorExactly(a.ray_S1.direction, b.ray_S1.direction)
+                    || !sameVectorExactly(a.ray_S2.origin, b.ray_S2.origin)
+                    || !sameVectorExactly(a.ray_S2.direction, b.ray_S2.direction))
+                    return false;
+            }
             return true;
         }
     }
@@ -75,11 +126,10 @@ namespace cgmli {
         : orbFeatures_(numCameras, options), isInitialized_(false), numCameras_(numCameras) {
         trackingLost_ = false;
     }
-
     void Frontend::setOrbOptions(const features::OrbExtractorOptions& options) {
         orbFeatures_.setOptions(options);
-        // Configuration is only legal before extraction or after clear(). A vocabulary
-        // belongs to a sampling profile, so discard any previous optional DB as well.
+// Configuration is only legal before extraction or after clear(). A vocabulary
+// belongs to a sampling profile, so discard any previous optional DB as well.
         dBow_.reset();
     }
     void Frontend::prepareOrb(const cameras::NCameraSystem& rig,bool parallel) {
@@ -103,8 +153,8 @@ namespace cgmli {
             if (vocabularyNode.empty() || vocabularyNode["nodes"].empty() || vocabularyNode["words"].empty()) {
                 error = "ORB vocabulary has no nodes/words"; return false;
             }
-            // FORB::fromString assumes 32 values. Validate before loading; accepting a BRISK
-            // vocabulary merely because its filename says ORB would leave incompatible data.
+// FORB::fromString assumes 32 values. Validate before loading; accepting a BRISK
+// vocabulary merely because its filename says ORB would leave incompatible data.
             for (const auto& node : vocabularyNode["nodes"]) {
                 std::istringstream row(static_cast<std::string>(node["descriptor"]));
                 int value = 0, count = 0;
@@ -121,35 +171,29 @@ namespace cgmli {
         catch (const std::exception& exception) { error = exception.what(); return false; }
     }
     Frontend::~Frontend() = default;
-
     bool Frontend::loadComponent(std::string filename,
         const ImuParameters& imuParameters,
         const cameras::NCameraSystem& nCameraSystem,
         bool componentFixed)
     {
-        // Legacy full-graph import has not been migrated to the managed window backend.
-        // In particular, imported BRISK map descriptors cannot enter this ORB frontend.
         return false;
     }
-
-    // Per-camera locking, LUT binding and gravity updates live in the feature-only
-    // component. No call touches another camera's mutable extractor during extraction.
+// Per-camera locking, LUT binding and gravity updates live in the feature-only
+// component. No call touches another camera's mutable extractor during extraction.
     bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<MultiFrame> frameOut,
         const kinematics::Transformation& T_WC, const std::vector<cv::KeyPoint>* keypoints) {
         if (!frameOut) throw std::invalid_argument("Null frontend frame");
         return orbFeatures_.detectAndDescribe(cameraIndex, *frameOut, T_WC, keypoints);
     }
-
-
     bool Frontend::verifyRecognisedPlace(const Estimator& estimator, const ViParameters& params,
         const std::shared_ptr<const MultiFrame> framesInOut, const std::shared_ptr<const MultiFrame> oldFrame,
         kinematics::Transformation& T_Sold_Snew, Eigen::Matrix<double, 6, 6>& H, int minInliers) {
         if (!framesInOut || !oldFrame || minInliers < 3 || !poseOptions_.valid()) return false;
         try {
             orbFeatures_.validateFrame(*framesInOut); orbFeatures_.validateFrame(*oldFrame);
-            // The old frame exports points in W. Transform them explicitly to old BODY
-            // coordinates so AbsolutePoseSolver returns T_Bold_Bnew directly. The historic
-            // argument name T_Sold_Snew is kept for source compatibility; B=S by default.
+// The old frame exports points in W. Transform them explicitly to old BODY
+// coordinates so AbsolutePoseSolver returns T_Bold_Bnew directly. The historic
+// argument name T_Sold_Snew is kept for source compatibility; B=S by default.
             const auto T_old_W = estimator.pose(StateId(oldFrame->id())).inverse();
             const auto extrinsics = poseExtrinsics(estimator, *framesInOut);
             std::map<LandmarkId, Eigen::Vector3d> points;
@@ -179,8 +223,8 @@ namespace cgmli {
                     }
                 if (best < orbMatchingThreshold_) candidates.push_back({ {framesInOut->id(),camera,chosen},point.first,best });
             }
-            // One current keypoint cannot vote for several different 3D points. Preserve
-            // deterministic descriptor-distance ordering when resolving those conflicts.
+// One current keypoint cannot vote for several different 3D points. Preserve
+// deterministic descriptor-distance ordering when resolving those conflicts.
             std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
                 return std::tie(a.distance, a.key, a.landmark) < std::tie(b.distance, b.key, b.landmark);
                 });
@@ -193,7 +237,7 @@ namespace cgmli {
             }
             auto options = poseOptions_.solver;
             options.minInliers = std::max(options.minInliers, static_cast<size_t>(minInliers));
-            // This initial hypothesis is scored by PoseLib, not imposed as an IMU constraint.
+// This initial hypothesis is scored by PoseLib, not imposed as an IMU constraint.
             const auto initial = T_old_W * estimator.pose(StateId(framesInOut->id()));
             const auto result = pose_solver::AbsolutePoseSolver(options).solve(input.data, &initial);
             if (!result.success() || result.inliers.size() < static_cast<size_t>(minInliers)
@@ -215,8 +259,8 @@ namespace cgmli {
             Eigen::Matrix<double, 6, 6> information;
             if (!frontend_pose::absoluteInformation(*framesInOut, extrinsics, input, result, poseOptions_.loopPixelSigma,
                 orbOptions().scaleFactor, information)) return false;
-            // PoseLib's adapter already performed all-inlier spherical LM. No second solver
-            // with old pixel-only camera templates or incompatible manifolds is constructed.
+// PoseLib's adapter already performed all-inlier spherical LM. No second solver
+// with old pixel-only camera templates or incompatible manifolds is constructed.
             T_Sold_Snew = result.pose; H = information;
             return true;
         }
@@ -229,8 +273,8 @@ namespace cgmli {
         stateIds.clear();
         if (!dBow || features.empty()) return 0;
         DBoW2::QueryResults result; dBow->database.query(features, result, -1);
-        // Query results need not contain every database entry. Entry IDs are identities,
-        // never vector positions in the (sparse, score-sorted) result array.
+// Query results need not contain every database entry. Entry IDs are identities,
+// never vector positions in the (sparse, score-sorted) result array.
         std::set<unsigned int> suppressed;
         for (const auto& candidate : result) {
             if (candidate.Id >= dBow->poseIds.size() || suppressed.count(candidate.Id)) continue;
@@ -244,277 +288,505 @@ namespace cgmli {
         options.validate(); associationOptions_ = options;
         orbMatchingThreshold_ = options.matcher.maxHammingDistance;
     }
-
-    bool Frontend::dataAssociationAndInitialization(Estimator& output, const ViParameters& params,
+    bool Frontend::dataAssociationAndInitialization(Estimator& estimator, const ViParameters& params,
         std::shared_ptr<MultiFrame> framesInOut, bool kfPrior, bool* asKeyframe) {
-        lastReport_=FrontendAssociationReport();lastReport_.okvisTracking=true;
-        if(!framesInOut || !asKeyframe) {lastReport_.message="Null association input";return false;}
+        lastReport_ = FrontendAssociationReport();
+        // 所有未提交失败立即进入恢复状态；保留已接受初始化/位姿历史及失败诊断。
+        const auto failTracking=[&]() {
+            trackingLost_=true;startupMetricStreak_=0;
+            lastReport_.trackingAccepted=false;lastReport_.metricPose=false;
+            lastReport_.trackingPath="ingestion_failed";
+            return false;
+        };
+        if (!framesInOut || !asKeyframe) { lastReport_.message = "Null association input"; return failTracking(); }
         const auto started=std::chrono::steady_clock::now();
-        const auto ms=[](const auto& t) {return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();};
         try {
             orbFeatures_.validateFrame(*framesInOut);
             const StateId id(framesInOut->id());
-            if(framesInOut->numFrames()!=numCameras_ || params.nCameraSystem.numCameras()!=numCameras_
-                || output.currentStateId()!=id || lastAssociatedState_==id)
+            if (framesInOut->numFrames() != numCameras_ || params.nCameraSystem.numCameras() != numCameras_
+                || estimator.currentStateId() != id || lastAssociatedState_ == id)
                 throw std::invalid_argument("Association requires one new, current rig frame");
-            const auto frozen=output.window().frames().measurements(id);
-            if(!frozen || !frontend_association::sameMeasurements(*framesInOut,*frozen)
-                || !output.window().landmarks().inFrame(id).empty())
-                throw std::invalid_argument("Extract before addStates; current measurements/associations must be frozen");
-            if(const auto published=output.snapshot()) for(const auto& state:published->states) if(state.id==id)
-                throw std::invalid_argument("Frontend association must precede publication");
-            if(!framesInOut->numKeypoints()) throw std::invalid_argument("No usable ORB keypoints");
-
-            // All intermediate matching and local solves are private. Only the
-            // final checkpoint is adopted, without publishing or marginalizing.
-            auto estimator=output;
-            const bool initialized=isInitialized_;
-            const auto prediction=estimator.pose(id);
-            attemptedRansacIterations_=0;
-            auto options=associationOptions_;
-            options.okvisTracking=true;options.imuPrediction=params.imu.use;
-            options.searchMode=frontend_association::Options::SearchMode::Guided;
-            options.stagedMatching=false;options.deferHealthyStereo=false;
-            options.replenishSeedGaps=false;
-            options.minimumDepth=.2;
-            options.maxPromotionsPerFrame=0;options.maxActiveInitialized=0;
-            options.maxTrackingSeeds=size_t(std::max(0,params.frontend.max_tracking_seeds));
+            const auto frozen = estimator.window().frames().measurements(id);
+            if (!frozen || !frontend_association::sameMeasurements(*framesInOut, *frozen))
+                throw std::invalid_argument("Extract before addStates; caller features differ from frozen backend measurements");
+            if (!estimator.window().landmarks().inFrame(id).empty())
+                throw std::invalid_argument("Current frame already has managed associations");
+            const auto published = estimator.snapshot();
+            if (published) for (const auto& state : published->states) if (state.id == id)
+                throw std::invalid_argument("Frontend association must precede optimize/publication");
+            if (!framesInOut->numKeypoints()) throw std::invalid_argument("No usable ORB keypoints");
+            ++absoluteBudgetEpochs_;
+            if(estimator.numFrames()>1) {
+                const auto previous=estimator.stateIdByAge(1);
+                matchingMotion_.observe(estimator.window().estimate(previous)->timestamp,estimator.pose(previous));
+            }
+            auto matchingPrediction=estimator.pose(id);
+            auto mode=params.frontend.matching_prediction;
+            if(mode==MatchingPredictionMode::ConstantVelocity && !matchingMotion_.predict(framesInOut->timestamp(),matchingPrediction))
+                mode=MatchingPredictionMode::None;
+            if(std::string(matchingPredictionName(mode))=="invalid") throw std::invalid_argument("Invalid matching prediction mode");
+            if(id.value()%30==0 || mode!=params.frontend.matching_prediction)
+                LOG(INFO)<<"[MatchingPrediction] frame="<<id.value()<<" requested="<<matchingPredictionName(params.frontend.matching_prediction)
+                    <<" effective="<<matchingPredictionName(mode)<<" imu_enabled="<<params.imu.use;
+            auto options = associationOptions_;
+            options.phase=frontend_association::Options::Phase::All;
+            options.okvisTracking=false;
+            options.imuPrediction=mode!=MatchingPredictionMode::None && params.imu.use;
+            options.searchMode=mode==MatchingPredictionMode::None
+                ?frontend_association::Options::SearchMode::Appearance:frontend_association::Options::SearchMode::Guided;
+            if(params.frontend.max_promotions_per_frame<0 || params.frontend.max_active_initialized<0 || params.frontend.max_tracking_seeds<0)
+                throw std::invalid_argument("Negative landmark promotion budget");
+            options.maxPromotionsPerFrame=size_t(params.frontend.max_promotions_per_frame);
+            options.maxActiveInitialized=size_t(params.frontend.max_active_initialized);
+            options.maxTrackingSeeds=size_t(params.frontend.max_tracking_seeds);
             options.seedMaxUntrackedSeconds=params.frontend.seed_max_untracked_seconds;
-            options.requireKeyframeAnchor=true;
+            options.requireKeyframeAnchor=params.frontend.require_keyframe_anchor_for_promotion;
             options.estimateCameraTimeOffset=params.camera.online_calibration.estimate_td_camera;
-            options.matcher.maxHammingDistance=orbMatchingThreshold_;
+            options.matcher.maxHammingDistance = orbMatchingThreshold_;
             options.collectDebugMatches=params.output.display_matches;
             options.matchingThreads=size_t(std::max(1,params.frontend.num_matching_threads));
-            options.useCudaMatcher=params.frontend.orb_cuda_matcher;options.pyramidScale=orbOptions().scaleFactor;
-            options.maxSourceFrames=std::max(options.maxSourceFrames,estimator.numFrames());
-            using Phase=frontend_association::Options::Phase;
-            options.phase=Phase::MatureMap;
-            auto plan=frontend_association::propose(estimator,options,framesInOut.get());
-            for(const auto& source:plan.sources) orbFeatures_.validateFrame(*source.second);
-            frontend_association::reject(plan,{});
-            const size_t matureMatches=plan.batch.observations.size();
-            double reprError=0;size_t measured=0;
-            for(const auto& observation:plan.batch.observations) {
-                const auto& key=observation.key;Eigen::Vector2d projected,pixel;
-                const auto T_CW=(prediction*estimator.extrinsics(id,key.cameraIndex)).inverse();
-                const auto world=plan.finitePoints.at(observation.landmark);
-                const auto status=plan.current->geometry(key.cameraIndex)->project(T_CW.C()*world+T_CW.r(),&projected);
-                if(plan.current->getKeypoint(key.cameraIndex,key.keypointIndex,pixel)
-                    && status!=cameras::ProjectionStatus::Invalid && status!=cameras::ProjectionStatus::Behind && projected.allFinite()) {
-                    reprError+=(projected-pixel).norm();++measured;
+            options.useCudaMatcher=params.frontend.orb_cuda_matcher;
+            options.pyramidScale = orbOptions().scaleFactor;
+// Bootstrap map depth before staging can defer useful rig pairs.
+            const bool needsMetricSupport = params.imu.use && startupMetricStreak_ < kStableStartupMetricFrames;
+            options.stagedMatching = options.stagedMatching && params.frontend.orb_staged_matching && !needsMetricSupport;
+            options.replenishSeedGaps=options.replenishSeedGaps && isInitialized_ && !trackingLost_;
+            if(isInitialized_ && !trackingLost_ && !kfPrior && options.stagedMatching) {
+                const auto prediction=estimator.pose(id);
+                for(auto it=estimator.window().order().rbegin();it!=estimator.window().order().rend();++it) {
+                    if(*it==id || !estimator.isKeyframe(*it)) continue;
+                    const auto reference=estimator.pose(*it);
+                    options.deferHealthyStereo=(prediction.r()-reference.r()).norm()<0.5*params.frontend.keyframe_translation &&
+                        prediction.q().angularDistance(reference.q())<0.5*params.frontend.keyframe_rotation;
+                    break;
                 }
             }
-            reprError=measured?reprError/double(measured):0;
-            Eigen::VectorXd intrinsics;plan.current->geometry(0)->getIntrinsics(intrinsics);
-            const double strictThreshold=3+.006*.5*(intrinsics[0]+intrinsics[1]);
-            const bool largeError=reprError>strictThreshold;
-            const bool firstRansac=estimator.numFrames()>1 && (!params.imu.use || largeError);
-            bool secondRansac=false,absoluteSucceeded=false,localSolved=false;
-            bool initializationRelative=false,motionRotationOnly=true;
-            int iterations=2+(largeError?2:0);
-            std::string error;PoseDecision decision;decision.T_WB=prediction;
-            if(firstRansac) {
-                ++lastReport_.absoluteAttempts;
-                if(runRansac3d2d(estimator,plan,decision,true)) {
-                    absoluteSucceeded=true;frontend_association::reject(plan,decision.rejected);
-                } else {iterations+=4;secondRansac=true;}
+            frontend_association::RecoveryMatching recovery;
+            recovery.boundedSeedSearch=frontend_pose::recoveryEnabled("CGMLI_RECOVERY_SEED_SEARCH");
+            recovery.rankSeedContinuations=frontend_pose::recoveryEnabled("CGMLI_RECOVERY_SEED_RANK");
+            recovery.retainSupportedSeeds=frontend_pose::recoveryEnabled("CGMLI_RECOVERY_SEED_RETENTION");
+            if(estimator.numFrames()>1) {
+                const auto previous=estimator.stateIdByAge(1);
+                const double gap=(framesInOut->timestamp()-estimator.window().estimate(previous)->timestamp).toSec();
+                const double step=(estimator.pose(id).r()-estimator.pose(previous).r()).norm();
+                double unverified=0;
+                if(trackingLost_) for(auto it=estimator.window().order().rbegin();it!=estimator.window().order().rend();++it) {
+                    if(*it==id) continue;
+                    const auto& epoch=estimator.window().epochs().at(*it);
+                    unverified=(framesInOut->timestamp()-epoch.timestamp).toSec();
+                    if(epoch.visual==backend::SensorHealth::Valid) break;
+                }
+                recovery.translationUncertain=(trackingLost_ && unverified>0.35)
+                    || (gap>0.22 && step>0.10+1.5*gap);
             }
-            if(options.estimateCameraTimeOffset) frontend_association::prepareBearingVelocities(estimator,plan);
-            if(!estimator.applyFrontendBatch(id,plan.batch,absoluteSucceeded
-                ?std::optional<kinematics::Transformation>(decision.T_WB):std::nullopt,
-                backend::SensorHealth::Valid,false,error)) throw std::runtime_error(error);
-            const auto refine=[&](int count) {
-                const auto solved=estimator.refineFrontendState(id,count,std::max(1,params.estimator.realtime_num_threads),initialized);
-                if(!solved.accepted) throw std::runtime_error("Frontend newest-state solve failed: "+solved.message);
-                localSolved=true;++lastReport_.localRefinements;
+            auto plan = frontend_association::propose(estimator, options,framesInOut.get(),recovery,&matchingPrediction);
+            const auto poseStarted=std::chrono::steady_clock::now();
+            const auto milliseconds=[](const auto& start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
+// Validate older payloads against this frontend's actual sampling profile, not
+// merely the camera enum. Backend views are const and never edited in place.
+            for (const auto& item : plan.sources) orbFeatures_.validateFrame(*item.second);
+            frontend_association::reject(plan, {});
+            bool inertialMotion=false;
+            if(params.imu.use) for(const auto& item:estimator.window().graph().factors) {
+                const auto& factor=item.second;
+                if(factor.kind==backend::FactorKind::Imu && factor.participates()
+                    && std::find(factor.epochs.begin(),factor.epochs.end(),id)!=factor.epochs.end()) inertialMotion=true;
+            }
+            const auto predicted = estimator.pose(id);
+            const double elapsed = estimator.numFrames()>1
+                ?(plan.current->timestamp()-estimator.window().estimate(estimator.stateIdByAge(1))->timestamp).toSec():0;
+            const auto consistent = [&](const PoseDecision& value) {
+                if (!inertialMotion) return true;
+                std::string reason;
+// Sensor-origin translation removes the fixed B/S lever-arm ambiguity.
+                const bool ok=frontend_pose::inertialPoseConsistent(predicted*params.imu.T_BS,
+                    value.T_WB*params.imu.T_BS,elapsed,params.estimator,&reason);
+                if(!ok) LOG(WARNING)<<reason;
+                return ok;
             };
-            const auto removePixelOutliers=[&]() {
-                std::vector<KeypointIdentifier> rejected;
-                const auto current=estimator.associationFrame(id);
-                for(const auto& key:estimator.window().landmarks().inFrame(id)) {
-                    const auto* observation=estimator.window().landmarks().find(key);
-                    Eigen::Vector3d world;
-                    if(!observation || !estimator.window().landmarkPoint(observation->landmark,world)) continue;
-                    Eigen::Vector2d pixel,projection;
-                    const auto T_CW=(estimator.pose(id)*estimator.extrinsics(id,key.cameraIndex)).inverse();
-                    if(!current->getKeypoint(key.cameraIndex,key.keypointIndex,pixel)
-                        || current->geometry(key.cameraIndex)->project(T_CW.C()*world+T_CW.r(),&projection)!=cameras::ProjectionStatus::Successful
-                        || (pixel-projection).norm()>4) rejected.push_back(key);
+            PoseDecision decision; decision.T_WB = predicted;
+            RelativePoseSolveCache relativePoseCache;
+            relativePoseCache.realtimePolicy=params.estimator.enforce_realtime &&
+                frontend_pose::recoveryEnabled("CGMLI_RELATIVE_BUDGET");
+            relativePoseCache.translationUncertain=recovery.translationUncertain;
+            const auto solveProposal=[&]() {
+                decision=PoseDecision{}; decision.T_WB=predicted;
+                if(runRansac3d2d(estimator,plan,decision)) {
+                    if(consistent(decision)) return true;
+                    if(decision.reducedBudget && runRansac3d2d(estimator,plan,decision,true) && consistent(decision)) return true;
                 }
-                if(!rejected.empty() && !estimator.applyFrontendUpdate(id,std::nullopt,rejected,error)) throw std::runtime_error(error);
-                lastReport_.pixelOutliers+=rejected.size();
+                decision=PoseDecision{}; decision.T_WB=predicted;
+                return runRansac2d2d(estimator,plan,decision,&relativePoseCache) && consistent(decision);
             };
-            if(matureMatches>3) {refine(iterations);removePixelOutliers();refine(2);}
-            if(matureMatches<=3 && initialized) secondRansac=true;
-
-            const auto combine=[&](frontend_association::Plan&& extra) {
-                plan.preparationMs+=extra.preparationMs;plan.matchingMs+=extra.matchingMs;plan.assignmentMs+=extra.assignmentMs;
-                plan.matchingJobs+=extra.matchingJobs;plan.mapJobs+=extra.mapJobs;plan.seedJobs+=extra.seedJobs;
-                plan.cudaMatchingJobs+=extra.cudaMatchingJobs;plan.candidatePairs+=extra.candidatePairs;
-                plan.descriptorComparisons+=extra.descriptorComparisons;
-                plan.batch.landmarks.insert(plan.batch.landmarks.end(),extra.batch.landmarks.begin(),extra.batch.landmarks.end());
-                plan.batch.observations.insert(plan.batch.observations.end(),extra.batch.observations.begin(),extra.batch.observations.end());
-                plan.batch.initializations.insert(plan.batch.initializations.end(),extra.batch.initializations.begin(),extra.batch.initializations.end());
-                plan.debugMatches.insert(plan.debugMatches.end(),extra.debugMatches.begin(),extra.debugMatches.end());
-                plan.sources.insert(extra.sources.begin(),extra.sources.end());
+            double retryPreparationMs=0;
+            const auto retryProposal=[&](const auto& retryOptions) {
+                const auto retryStarted=std::chrono::steady_clock::now();
+                auto retry=frontend_association::propose(estimator,retryOptions,framesInOut.get(),recovery,&matchingPrediction);
+                for(const auto& item:retry.sources) orbFeatures_.validateFrame(*item.second);
+                retryPreparationMs+=milliseconds(retryStarted);
+                return retry;
             };
-            // A second absolute solve may use freshly triangulated OLD seed IDs,
-            // but never points created from current-only stereo observations.
-            options.phase=Phase::SeedMap;
-            auto seeds=frontend_association::propose(estimator,options,framesInOut.get());
-            if(options.estimateCameraTimeOffset) frontend_association::prepareBearingVelocities(estimator,seeds);
-            frontend_association::triangulate(estimator,seeds,options,estimator.pose(id),true,false);
-            if(!estimator.applyFrontendBatch(id,seeds.batch,std::nullopt,backend::SensorHealth::Valid,false,error)) throw std::runtime_error(error);
-            combine(std::move(seeds));
-            const auto currentPosePlan=[&]() {
-                frontend_association::Plan verify;verify.current=estimator.associationFrame(id);verify.associationPose=estimator.pose(id);
-                for(const auto& point:estimator.window().landmarks().landmarks()) if(point.second.initialized) {
-                    Eigen::Vector3d world;if(estimator.window().landmarkPoint(point.first,world)) verify.finitePoints.emplace(point.first,world);
-                }
-                return verify;
+            const auto addAttemptTiming=[&](const frontend_association::Plan& previous) {
+                plan.preparationMs+=previous.preparationMs; plan.matchingMs+=previous.matchingMs;
+                plan.assignmentMs+=previous.assignmentMs; plan.matchingJobs+=previous.matchingJobs;
+                plan.cudaMatchingJobs+=previous.cudaMatchingJobs;
+                plan.residentDescriptorSets+=previous.residentDescriptorSets;
+                plan.framePreparationMs+=previous.framePreparationMs; plan.mapPreparationMs+=previous.mapPreparationMs;
+                plan.rayPreparationMs+=previous.rayPreparationMs; plan.matchingSetupMs+=previous.matchingSetupMs;
+                plan.matchingTraversalMs+=previous.matchingTraversalMs; plan.matchingSelectionMs+=previous.matchingSelectionMs;
+                plan.matchingGuidanceMs+=previous.matchingGuidanceMs; plan.candidatePairs+=previous.candidatePairs;
+                plan.descriptorComparisons+=previous.descriptorComparisons; plan.mapJobs+=previous.mapJobs;
+                plan.seedJobs+=previous.seedJobs; plan.predictedQueries+=previous.predictedQueries;
+                plan.unpredictedQueries+=previous.unpredictedQueries;
+                plan.ownedQueries+=previous.ownedQueries; plan.ownedMatches+=previous.ownedMatches;
+                plan.prioritySuppressed+=previous.prioritySuppressed;
+                plan.stagedUsed=plan.stagedUsed || previous.stagedUsed;
+                plan.broadFallback=plan.broadFallback || previous.broadFallback;
+                plan.expansionJobs+=previous.expansionJobs; plan.broadJobs+=previous.broadJobs;
+                plan.deferredStereoJobs+=previous.deferredStereoJobs;
             };
-            if(secondRansac) {
-                auto verify=currentPosePlan();PoseDecision recovery;++lastReport_.absoluteAttempts;
-                if(runRansac3d2d(estimator,verify,recovery,true)) {
-                    std::vector<KeypointIdentifier> rejected(recovery.rejected.begin(),recovery.rejected.end());
-                    if(!estimator.applyFrontendUpdate(id,recovery.T_WB,rejected,error)) throw std::runtime_error(error);
-                    absoluteSucceeded=true;
-                } else iterations+=4;
-                refine(iterations);
+            bool accepted=solveProposal();
+            if(!accepted && plan.stagedUsed) {
+                auto previous=std::move(plan);
+                auto complete=options; complete.stagedMatching=false;
+                plan=retryProposal(complete);
+                addAttemptTiming(previous);
+                plan.poseFallback=true;
+                plan.stageFallbackReason="pose_consensus";
+                accepted=solveProposal();
             }
-            const auto beforeMotion=estimator.associationFrame(id);
-            auto keyframeDecision=frontend_association::decideKeyframe(estimator,*beforeMotion,estimator.pose(id),params.frontend,matureMatches>3);
-            if(kfPrior) {keyframeDecision.keyframe=true;keyframeDecision.reason="explicit_prior";}
-            options.phase=Phase::MotionStereo;
-            auto motion=frontend_association::propose(estimator,options,framesInOut.get());
-            auto motionPose=estimator.pose(id);
-            std::optional<kinematics::Transformation> relativeSeed;
-            if(!initialized && !motion.sources.empty()) {
-                PoseDecision relative;
-                if(runRansac2d2d(estimator,motion,relative)) {
-                    initializationRelative=true;motionRotationOnly=!relative.metric;
-                    frontend_association::reject(motion,relative.rejected);
-                    // Without IMU, bootstrap motion comes from the visual solution.
-                    // Rotation-only solutions preserve the predicted translation;
-                    // a metric generalized solution can also initialize depth.
-                    if(!params.imu.use) {
-                        motionPose=relative.T_WB;relativeSeed=motionPose;
-                        motion.associationPose=motionPose;
-                    }
+            double filteringMs=0;
+            const auto filterAndClassify=[&]() {
+                const auto started=std::chrono::steady_clock::now();
+                if(accepted) frontend_association::reject(plan,decision.rejected);
+                else {
+                    decision=PoseDecision{}; decision.T_WB=predicted;
+                    std::set<KeypointIdentifier> rejected;
+                    for(const auto& observation:plan.batch.observations)
+                        if(estimator.isLandmarkInitialised(observation.landmark)) rejected.insert(observation.key);
+                    frontend_association::reject(plan,rejected);
+                }
+                frontend_association::filterMap(estimator,plan,decision.T_WB,options.maximumAngularError);
+                auto classification=frontend_association::decideKeyframe(estimator,*plan.current,decision.T_WB,params.frontend,accepted);
+                filteringMs+=milliseconds(started);
+                return classification;
+            };
+            auto keyframeDecision=filterAndClassify();
+            const bool stereoKeyframeRetry=accepted && keyframeDecision.keyframe && plan.deferredStereoJobs && !plan.poseFallback;
+            if(stereoKeyframeRetry) {
+                auto previous=std::move(plan);
+                auto previousDecision=decision;
+                auto fullStereo=options; fullStereo.deferHealthyStereo=false;
+                plan=retryProposal(fullStereo);
+                if(solveProposal()) {
+                    addAttemptTiming(previous);
+                    keyframeDecision=filterAndClassify();
+                } else {
+                    auto failed=std::move(plan);
+                    plan=std::move(previous); decision=std::move(previousDecision);
+                    addAttemptTiming(failed);
                 }
             }
-            if(options.estimateCameraTimeOffset) frontend_association::prepareBearingVelocities(estimator,motion);
-            frontend_association::triangulate(estimator,motion,options,motionPose,
-                params.imu.use || absoluteSucceeded || (relativeSeed && !motionRotationOnly),keyframeDecision.keyframe);
-            if(!estimator.applyFrontendBatch(id,motion.batch,relativeSeed,backend::SensorHealth::Valid,keyframeDecision.keyframe,error)) throw std::runtime_error(error);
-            combine(std::move(motion));
-            plan.current=estimator.associationFrame(id);
-            // OKVIS tracking quality: at least eight matched observations with
-            // retained history, and image-area coverage of at least one percent.
-            int matched=0,area=0,total=0;size_t finite=0;
-            for(size_t camera=0;camera<plan.current->numFrames();++camera) {
-                const auto geometry=plan.current->geometry(camera);
-                const int rows=std::max(1,int(geometry->imageHeight()/10)),cols=std::max(1,int(geometry->imageWidth()/10));
-                const double radius=.09*std::min(rows,cols);const int pointArea=int(radius*radius*std::acos(-1.0));
-                cv::Mat mask=cv::Mat::zeros(rows,cols,CV_8UC1);
-                for(size_t k=0;k<plan.current->numKeypoints(camera);++k) {
-                    const LandmarkId landmark(plan.current->landmarkId(camera,k));
-                    if(!landmark.isInitialised()) continue;
-                    bool history=false;for(const auto& key:estimator.window().landmarks().ofLandmark(landmark)) history=history || key.frameId!=id.value();
-                    if(!history) continue;
-                    ++matched;finite+=estimator.isLandmarkInitialised(landmark);
-                    cv::circle(mask,plan.current->keypoints(camera)[k].pt*.1,int(radius),cv::Scalar(255),cv::FILLED);
-                }
-                area+=std::max(0,cv::countNonZero(mask)-pointArea);total+=std::max(1,rows*cols-pointArea);
+            const double poseMs=std::max(0.0,milliseconds(poseStarted)-retryPreparationMs-filteringMs);
+            if(kfPrior) { keyframeDecision.keyframe=true; keyframeDecision.reason="explicit_prior"; }
+            const bool keyframe=keyframeDecision.keyframe;
+// Every accepted frame may keep fresh seed identities. Only promotion
+// to an optimized inverse range is gated by stable anchors and budgets.
+            const auto triangulationStarted=std::chrono::steady_clock::now();
+// Rig stereo has a known metric baseline. Temporal depth uses only accepted
+// metric geometry; central five-point unit translation never supplies range.
+// An actual metric IMU edge permits temporal range initialization from
+// its predicted translation. A central five-point unit baseline does not.
+// Recovery still permits metric rig stereo when visual consensus is
+// unavailable. Stable-anchor deferral applies to healthy tracking.
+            if(!isInitialized_ || trackingLost_ || !accepted || !decision.metric || plan.poseFallback) {
+                options.maxPromotionsPerFrame=0; options.maxActiveInitialized=0;
             }
-            const double quality=matched<8?0:double(area)/double(std::max(1,total));
-            const bool accepted=quality>=.01;
-            if(!estimator.setHealth(id,accepted?backend::SensorHealth::Valid:backend::SensorHealth::Degraded,
-                estimator.window().epochs().at(id).lidar)) throw std::runtime_error("Cannot commit frontend health");
-            output=std::move(estimator);
-            lastAssociatedState_=id;*asKeyframe=keyframeDecision.keyframe;
-            isInitialized_=initialized || absoluteSucceeded || !motionRotationOnly || matureMatches>5;
-            trackingLost_=!plan.sources.empty() && !accepted;
-            lastReport_.committed=true;lastReport_.trackingAccepted=accepted;lastReport_.metricPose=accepted && finite>3;
-            lastReport_.predictionRefined=accepted && localSolved && !attemptedRansacIterations_;
-            lastReport_.inliers=size_t(matched);lastReport_.ransacIterations=attemptedRansacIterations_;
+            if (options.estimateCameraTimeOffset && accepted)
+                frontend_association::prepareBearingVelocities(estimator,plan);
+            // 三角化与提交必须采用同一实际关键帧标记。弱跟踪普通帧保留种子，
+            // 不能因为共识失败而赋予当前帧“关键帧锚点”的临时资格。
+            frontend_association::triangulate(estimator, plan, options, decision.T_WB, accepted && (decision.metric || inertialMotion),keyframe);
+            std::set<LandmarkId> committedSeedExtensions;
+            for(const auto& observation:plan.batch.observations) if(plan.sourceSeedIds.count(observation.landmark))
+                committedSeedExtensions.insert(observation.landmark);
+            const double triangulationMs=milliseconds(triangulationStarted); const auto commitStarted=std::chrono::steady_clock::now();
+            const auto health = accepted ? backend::SensorHealth::Valid : backend::SensorHealth::Degraded;
+            const std::optional<kinematics::Transformation> seed = accepted
+                ? std::optional<kinematics::Transformation>(decision.T_WB) : std::nullopt;
+            std::string error;
+            if (!estimator.applyFrontendBatch(id, plan.batch, seed, health, keyframe, error)) {
+                lastReport_.message = "Association transaction rejected: " + error;
+                LOG(WARNING)<<"[Frontend] Commit rejected; frame="<<id.value()<<" pose_consensus="<<accepted
+                    <<" pose_inliers="<<decision.inliers<<" new_tracks="<<plan.batch.landmarks.size()
+                    <<" observations="<<plan.batch.observations.size()<<" reason="<<error;
+                return failTracking();
+            }
+            lastReport_.committed = true;
             lastReport_.keyframe=keyframeDecision;
-            lastReport_.trackingPath=!accepted?"degraded":absoluteSucceeded?"absolute_ransac":initializationRelative?"initialization_relative":lastReport_.predictionRefined?"prediction_refined":"map_refined";
-            lastReport_.newTracks=plan.batch.landmarks.size();lastReport_.newObservations=plan.batch.observations.size();
-            lastReport_.initializedTracks=plan.batch.initializations.size();
-            for(const auto& point:plan.batch.landmarks) lastReport_.initializedTracks+=bool(point.inverseDepth);
-            std::map<StateId,std::shared_ptr<MultiFrame>> debugFrames;
-            const auto debugFrame=[&](StateId state) {
-                auto found=debugFrames.find(state);
-                if(found==debugFrames.end()) found=debugFrames.emplace(state,output.associationFrame(state)).first;
-                return found->second;
-            };
-            for(auto& match:plan.debugMatches) {
-                const auto first=debugFrame(StateId(match.first.frameId));
-                const auto second=debugFrame(StateId(match.second.frameId));
-                const auto a=first->landmarkId(match.first.cameraIndex,match.first.keypointIndex);
-                match.retained=a && a==second->landmarkId(match.second.cameraIndex,match.second.keypointIndex);
+            const size_t newSeedCount=size_t(std::count_if(plan.batch.landmarks.begin(),plan.batch.landmarks.end(),[](const auto& point) { return !point.inverseDepth; }));
+            size_t activeSeedCount=0;
+            for(const auto& point:estimator.window().landmarks().landmarks()) if(!point.second.initialized) ++activeSeedCount;
+            LOG(INFO)<<"[Keyframe] frame="<<id.value()<<" selected="<<keyframe<<" reason="<<keyframeDecision.reason<<" deferred_promotions="<<plan.deferredPromotions
+                <<" new_seed_tracks="<<newSeedCount<<" active_seeds="<<activeSeedCount<<" seed_anchor_updates="<<plan.batch.seedAnchors.size()
+                <<" seed_pool_before="<<plan.trackingSeeds<<" seed_budget_skipped="<<plan.seedBudgetSkipped
+                <<" expired_seeds="<<plan.expiredSeeds<<" new_seed_cells="<<plan.newSeedCells
+                <<" seed_coverage_skipped="<<plan.seedCoverageSkipped
+                <<" deferred_promotion_budget="<<plan.deferredPromotionBudget
+                <<" deferred_eviction_support="<<plan.deferredEvictionSupport
+                <<" reference="<<keyframeDecision.reference.value()<<" shared_tracks="<<keyframeDecision.sharedTracks
+                <<" parallax_rad="<<keyframeDecision.parallax<<" translation_m="<<keyframeDecision.translation
+                <<" rotation_rad="<<keyframeDecision.rotation<<" previous="<<keyframeDecision.previous.value()
+                <<" previous_shared="<<keyframeDecision.previousSharedTracks<<" previous_parallax_rad="<<keyframeDecision.previousParallax
+                <<" previous_translation_m="<<keyframeDecision.previousTranslation<<" previous_rotation_rad="<<keyframeDecision.previousRotation;
+            if(VLOG_IS_ON(1) || id.value()%30==0 || plan.poseFallback)
+                LOG(INFO)<<"[SeedContinuity] frame="<<id.value()<<" source_seed_ids="<<plan.sourceSeedIds.size()
+                    <<" matched_seed_ids="<<plan.matchedSeedIds.size()<<" proposed_extensions="<<plan.extendedSeedIds.size()
+                    <<" committed_extensions="<<committedSeedExtensions.size()
+                    <<" filtered_extensions="<<plan.extendedSeedIds.size()-committedSeedExtensions.size()
+                    <<" slot_conflict_attempts="<<plan.seedSlotConflicts<<" identity_conflicts="<<plan.identityConflicts
+                    <<" new_seed_tracks="<<newSeedCount<<" coverage_skipped="<<plan.seedCoverageSkipped
+                    <<" owned_query_rows="<<plan.ownedQueries<<" owned_matches="<<plan.ownedMatches
+                    <<" priority_suppressed="<<plan.prioritySuppressed;
+            const double commitMs=milliseconds(commitStarted);
+            try {
+                for(auto& match:plan.debugMatches) {
+                    const auto& first=match.first.frameId==plan.current->id()?*plan.current:*plan.sources.at(StateId(match.first.frameId));
+                    const auto& second=match.second.frameId==plan.current->id()?*plan.current:*plan.sources.at(StateId(match.second.frameId));
+                    const auto a=first.landmarkId(match.first.cameraIndex,match.first.keypointIndex);
+                    match.retained=a!=0 && a==second.landmarkId(match.second.cameraIndex,match.second.keypointIndex);
+                }
+                lastReport_.debugMatches=std::move(plan.debugMatches);
+            } catch(const std::exception& error) { LOG(WARNING) << "[Debug] Match diagnostics skipped: " << error.what(); }
+// Only an accepted backend transaction may update the caller's associations.
+// Features are unchanged; no writable alias to a managed frame is exposed.
+            lastAssociatedState_ = id; *asKeyframe = keyframe;
+            trackingLost_ = !plan.sources.empty() && !accepted;
+            std::set<LandmarkId> finiteTracks;
+            for (const auto& key : estimator.window().landmarks().inFrame(id)) {
+                const auto observation = estimator.window().landmarks().find(key);
+                if (observation && estimator.isLandmarkInitialised(observation->landmark)) finiteTracks.insert(observation->landmark);
             }
-            lastReport_.debugMatches=std::move(plan.debugMatches);
-            lastReport_.message=accepted?"OKVIS map tracking committed; awaiting joint backend solve":"OKVIS bootstrap/degraded measurements committed";
-            output.synchronizeFrame(id,*framesInOut);
-            LOG(INFO)<<"[Keyframe] frame="<<id.value()<<" selected="<<keyframeDecision.keyframe
-                <<" reason="<<keyframeDecision.reason<<" reference="<<keyframeDecision.reference.value()
-                <<" shared_tracks="<<keyframeDecision.sharedTracks<<" parallax_rad="<<keyframeDecision.parallax;
-            LOG(INFO)<<"[TrackingPath] frame="<<id.value()<<" path="<<lastReport_.trackingPath
-                <<" policy=okvis prediction_refined="<<lastReport_.predictionRefined<<" recovery_stage=0 large_prediction_error=0"
-                <<" ransac_iterations="<<attemptedRansacIterations_<<" inliers="<<matched;
-            LOG(INFO)<<"[OkvisTracking] frame="<<id.value()<<" mature_matches="<<matureMatches<<" reprojection_px="<<reprError
-                <<" ransac_trigger_px="<<strictThreshold<<" first_ransac="<<firstRansac<<" second_ransac="<<secondRansac
-                <<" absolute_attempts="<<lastReport_.absoluteAttempts<<" local_refinements="<<lastReport_.localRefinements
-                <<" pixel_outliers="<<lastReport_.pixelOutliers<<" quality="<<quality;
-            if(id.value()%30==0 || ms(started)>200 || VLOG_IS_ON(1)) LOG(INFO)<<"[Timing][Frontend] frame="<<id.value()
-                <<" match_ms="<<plan.matchingMs<<" jobs="<<plan.matchingJobs<<" candidate_tests="<<plan.candidatePairs
-                <<" hamming_tests="<<plan.descriptorComparisons<<" total_ms="<<ms(started);
-            try {queryLocalPlaces(output,params);}
-            catch(const std::exception& error) {LOG(WARNING)<<"Local place query skipped: "<<error.what();}
-            return true;
-        } catch(const std::exception& error) {
-            lastReport_.message=error.what();LOG(WARNING)<<"Frontend association failed: "<<error.what();return lastReport_.committed;
+            isInitialized_ = isInitialized_ || (accepted && (decision.metric || inertialMotion) && finiteTracks.size() >= poseOptions_.minimumAbsoluteInliers);
+// A rotation-only success is insufficient to establish scale.
+// Once a sustained metric track exists, use the normal matching policy.
+            if (startupMetricStreak_ < kStableStartupMetricFrames) {
+                const bool metricSupported = accepted && decision.metric
+                    && finiteTracks.size() >= poseOptions_.minimumAbsoluteInliers;
+// Preserve stereo depth while the rig is near stationary. Reduced
+// matching can otherwise retire the anchors that still supply scale.
+                const bool imageMotion = keyframeDecision.previousSharedTracks
+                        >= size_t(params.frontend.keyframe_min_shared_tracks)
+                    && (keyframeDecision.previousRotation + keyframeDecision.previousParallax)
+                        >= 0.5 * params.frontend.keyframe_low_motion_rotation;
+                if (metricSupported && startupMetricStreak_ == kStableStartupMetricFrames - 1 && imageMotion) {
+                    startupMetricStreak_ = kStableStartupMetricFrames;
+                } else {
+                    startupMetricStreak_ = metricSupported
+                        ? std::min(startupMetricStreak_ + 1, kStableStartupMetricFrames - 1) : 0;
+                }
+            }
+            lastReport_.trackingAccepted = accepted;
+            lastReport_.trackingPath=accepted?(decision.metric?"c_metric":"c_rotation"):"c_degraded";
+            lastReport_.metricPose = accepted && decision.metric; lastReport_.inliers = decision.inliers;
+            lastReport_.newTracks = plan.batch.landmarks.size(); lastReport_.newObservations = plan.batch.observations.size();
+            lastReport_.initializedTracks = plan.batch.initializations.size();
+            for (const auto& landmark : plan.batch.landmarks) if (landmark.inverseDepth) ++lastReport_.initializedTracks;
+            lastReport_.message = accepted ? "Visual consensus committed; awaiting backend optimize"
+                : "Bootstrap/degraded seed tracks committed; no accepted visual pose";
+            VLOG(1) << "[Frontend] Staged frame=" << id.value() << " t_ns=" << framesInOut->timestamp().toNSec()
+                << " source_frames=" << plan.sources.size() << " keypoints=" << framesInOut->numKeypoints()
+                << " visual_consensus=" << accepted << " metric_visual_pose=" << lastReport_.metricPose
+                << " inliers=" << lastReport_.inliers << " new_tracks=" << lastReport_.newTracks
+                << " new_observations=" << lastReport_.newObservations << " initialized_tracks=" << lastReport_.initializedTracks
+                << " finite_tracks=" << finiteTracks.size() << " keyframe=" << keyframe << " elapsed_ms="
+                << std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            estimator.synchronizeFrame(id,*framesInOut);
+            const double totalMs=milliseconds(started);
+            if(VLOG_IS_ON(1) || id.value()%30==0 || totalMs>200 || plan.sources.empty() || plan.poseFallback)
+                LOG(INFO)<<"[Timing][Frontend] frame="<<id.value()<<" prepare_ms="<<plan.preparationMs
+                    <<" prepare_frames_ms="<<plan.framePreparationMs<<" prepare_map_ms="<<plan.mapPreparationMs
+                    <<" prepare_rays_ms="<<plan.rayPreparationMs
+                    <<" match_ms="<<plan.matchingMs<<" assign_ms="<<plan.assignmentMs<<" pose_ms="<<poseMs
+                    <<" filter_ms="<<filteringMs<<" triangulate_ms="<<triangulationMs<<" commit_ms="<<commitMs
+                    <<" jobs="<<plan.matchingJobs<<" cuda_jobs="<<plan.cudaMatchingJobs<<" threads="<<options.matchingThreads
+                    <<" device_descriptor_sets="<<plan.residentDescriptorSets
+                    <<" candidate_tests="<<plan.candidatePairs<<" hamming_tests="<<plan.descriptorComparisons
+                    <<" match_setup_sum_ms="<<plan.matchingSetupMs<<" match_traverse_sum_ms="<<plan.matchingTraversalMs
+                    <<" match_select_sum_ms="<<plan.matchingSelectionMs
+                    <<" match_guidance_sum_ms="<<plan.matchingGuidanceMs
+                    <<" predicted_queries="<<plan.predictedQueries<<" unpredicted_queries="<<plan.unpredictedQueries
+                    <<" new_track_limit="<<plan.admittedTrackLimit<<" capacity_skipped="<<plan.capacitySkipped
+                    <<" retired_seeds="<<plan.retiredSeeds
+                    <<" staged="<<plan.stagedUsed<<" broad_fallback="<<plan.broadFallback<<" pose_fallback="<<plan.poseFallback
+                    <<" map_jobs="<<plan.mapJobs<<" seed_jobs="<<plan.seedJobs
+                    <<" deferred_stereo_jobs="<<plan.deferredStereoJobs<<" stereo_keyframe_retry="<<stereoKeyframeRetry
+                    <<" expansion_jobs="<<plan.expansionJobs<<" broad_jobs="<<plan.broadJobs
+                    <<" fallback_reason="<<plan.stageFallbackReason
+                    <<" total_ms="<<totalMs;
         }
+        catch (const std::exception& error) {
+            if (lastReport_.committed) {
+                lastReport_.message = std::string("Association committed; caller view refresh failed: ") + error.what();
+                LOG(WARNING) << lastReport_.message; return true;
+            }
+            lastReport_.message = error.what(); LOG(WARNING) << "Frontend association failed: " << error.what(); return failTracking();
+        }
+// Place recognition is an optional diagnostic after ingestion. Its failure cannot
+// turn an already committed input transaction into a reported ingestion failure.
+        try { queryLocalPlaces(estimator, params); }
+        catch (const std::exception& error) { LOG(WARNING) << "Local place query skipped: " << error.what(); }
+        return true;
     }
-
-    bool Frontend::runRansac3d2d(const Estimator& estimator,const frontend_association::Plan& plan,
-        PoseDecision& decision,bool,bool) const {
-        const auto input=frontend_pose::absoluteInput(*plan.current,plan.finitePoints,poseExtrinsics(estimator,*plan.current));
-        // The reference returned an integer through bool here; insufficient data
-        // is explicitly failure, never a successful pose certificate.
-        if(input.data.size()<10) return false;
-        auto options=poseOptions_.solver;options.minInliers=10;
-        options.ransac.max_iterations=50;options.ransac.min_iterations=50;
-        const auto started=std::chrono::steady_clock::now();
-        const auto result=pose_solver::AbsolutePoseSolver(options).solve(input.data);
-        attemptedRansacIterations_+=result.iterations;
-        LOG(INFO)<<"[Timing][Pose] frame="<<plan.current->id()<<" kind=absolute correspondences="<<input.data.size()
-            <<" inliers="<<result.inliers.size()<<" iterations="<<result.iterations<<" generated_models="<<result.generatedModels
-            <<" solve_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-        if(!result.success() || result.inliers.size()<10 || result.inlierRatio<=.7) return false;
-        std::vector<bool> mask;if(!inlierMask(result,input.data.size(),mask)) return false;
-        PoseDecision candidate;candidate.T_WB=result.pose;candidate.metric=true;candidate.inliers=result.inliers.size();
-        for(size_t i=0;i<mask.size();++i) if(!mask[i]) candidate.rejected.insert(input.observations[i].key);
-        decision=std::move(candidate);return true;
+    bool Frontend::runRansac3d2d(const Estimator& estimator, const frontend_association::Plan& plan,
+        PoseDecision& decision,bool forceFullBudget) const {
+        const auto& currentFrame = plan.current;
+        const auto prepareStarted=std::chrono::steady_clock::now();
+        const auto input = frontend_pose::absoluteInput(*currentFrame,plan.finitePoints,poseExtrinsics(estimator,*currentFrame));
+        std::set<std::pair<KeypointIdentifier,LandmarkId>> proposedObservations;
+        for(const auto& observation:plan.batch.observations) proposedObservations.emplace(observation.key,observation.landmark);
+        for (const auto& observation : input.observations) {
+            const auto metadata=estimator.window().landmarks().find(observation.landmark);
+            if(!metadata || !metadata->initialized || metadata->anchor.frameId==currentFrame->id()) return false;
+            const auto managed = estimator.window().landmarks().find(observation.key);
+            if (managed && managed->landmark != observation.landmark) return false;
+            const bool proposed=proposedObservations.count({observation.key,observation.landmark})!=0;
+            if (!managed && !proposed) return false;
+        }
+        auto options = poseOptions_.solver;
+        options.minInliers = std::max(options.minInliers, poseOptions_.minimumAbsoluteInliers);
+        if (input.data.size() < options.minInliers) {
+            VLOG(2) << "[Pose] Absolute skipped; frame=" << currentFrame->id()
+                << " correspondences=" << input.data.size() << " required=" << options.minInliers;
+            return false;
+        }
+        const auto initial = estimator.pose(StateId(currentFrame->id()));
+        const bool reducedBudget=!forceFullBudget && poseOptions_.adaptiveAbsoluteBudget && isInitialized_ && !trackingLost_
+            && absoluteBudgetEpochs_%poseOptions_.fullRansacPeriod!=0
+            && frontend_pose::absolutePredictionHealthy(input.data,initial,poseOptions_)
+            && poseOptions_.trackingMinIterations<options.ransac.min_iterations;
+        const auto fullMinimum=options.ransac.min_iterations;
+        if(reducedBudget) options.ransac.min_iterations=poseOptions_.trackingMinIterations;
+        const double prepareMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prepareStarted).count();
+        const auto solveStarted=std::chrono::steady_clock::now();
+        auto result = pose_solver::AbsolutePoseSolver(options).solve(input.data, &initial);
+        size_t attemptedIterations=result.iterations,attemptedModels=result.generatedModels;
+        bool budgetFallback=false;
+        if(reducedBudget && (!result.success() || result.inliers.size()<options.minInliers
+            || result.inlierRatio<poseOptions_.budgetPredictionInlierRatio
+            || result.rmsAngularError>poseOptions_.budgetPredictionRmsFraction*options.angularThreshold
+            || (result.pose.r()-initial.r()).norm()>0.1
+            || Eigen::AngleAxisd(result.pose.q()*initial.q().conjugate()).angle()>0.03)) {
+// This is a work-budget guard, not an IMU constraint. A full solve
+// may still recover a valid visual pose far from its prediction.
+            options.ransac.min_iterations=fullMinimum; budgetFallback=true;
+            const auto first=result.timing;
+            result=pose_solver::AbsolutePoseSolver(options).solve(input.data,&initial);
+            attemptedIterations+=result.iterations; attemptedModels+=result.generatedModels;
+            result.timing.generationMs+=first.generationMs; result.timing.scoringMs+=first.scoringMs;
+            result.timing.refinementMs+=first.refinementMs; result.timing.observabilityMs+=first.observabilityMs;
+            result.timing.acceptedLoSteps+=first.acceptedLoSteps; result.timing.rejectedLoSteps+=first.rejectedLoSteps;
+            result.timing.smallStepStops+=first.smallStepStops; result.timing.relativeCostStops+=first.relativeCostStops;
+            result.timing.scoringPasses+=first.scoringPasses; result.timing.residualEvaluations+=first.residualEvaluations;
+            result.timing.jacobianEvaluations+=first.jacobianEvaluations; result.timing.loIterations+=first.loIterations;
+        }
+        const double solveMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-solveStarted).count();
+        if(VLOG_IS_ON(1) || prepareMs+solveMs>30 || currentFrame->id()%30==0) LOG(INFO)<<"[Timing][Pose] frame="<<currentFrame->id()
+            <<" kind=absolute prepare_ms="<<prepareMs<<" solve_ms="<<solveMs<<" correspondences="<<input.data.size()
+            <<" inliers="<<result.inliers.size()<<" iterations="<<result.iterations<<" refinements="<<result.refinements
+            <<" generated_models="<<result.generatedModels<<" reduced_budget="<<reducedBudget<<" budget_fallback="<<budgetFallback
+            <<" forced_full_budget="<<forceFullBudget<<" attempted_iterations="<<attemptedIterations<<" attempted_models="<<attemptedModels
+            <<" budget_epoch="<<absoluteBudgetEpochs_
+            <<" generation_ms="<<result.timing.generationMs<<" scoring_ms="<<result.timing.scoringMs
+            <<" lo_ms="<<result.timing.refinementMs<<" observability_ms="<<result.timing.observabilityMs
+            <<" scoring_passes="<<result.timing.scoringPasses<<" residual_point_evals="<<result.timing.residualEvaluations
+            <<" jacobian_point_evals="<<result.timing.jacobianEvaluations<<" lo_iterations="<<result.timing.loIterations
+            <<" lo_accepted="<<result.timing.acceptedLoSteps<<" lo_rejected="<<result.timing.rejectedLoSteps
+            <<" lo_small_step_stops="<<result.timing.smallStepStops<<" lo_relative_cost_stops="<<result.timing.relativeCostStops;
+        VLOG(2) << "[Pose] Absolute frame=" << currentFrame->id() << " correspondences=" << input.data.size()
+            << " status=" << solverStatusName(result.status) << " inliers=" << result.inliers.size()
+            << " ratio=" << result.inlierRatio << " rms_angle_rad=" << result.rmsAngularError
+            << " RANSAC_iterations=" << result.iterations << " generated_models=" << result.generatedModels;
+        if (!result.success() || result.inliers.size() < options.minInliers
+            || result.inlierRatio < poseOptions_.absoluteInlierRatio) return false;
+        std::vector<bool> mask; if (!inlierMask(result, input.data.size(), mask)) return false;
+        std::set<LandmarkId> distinct;
+        for (auto index : result.inliers) distinct.insert(input.observations[index].landmark);
+        if (distinct.size() < poseOptions_.minimumAbsoluteInliers) return false;
+        PoseDecision candidate; candidate.T_WB = result.pose; candidate.metric = true; candidate.inliers = result.inliers.size();
+        candidate.reducedBudget=reducedBudget && !budgetFallback;
+        for (size_t i = 0; i < mask.size(); ++i) if (!mask[i]) candidate.rejected.insert(input.observations[i].key);
+        decision = std::move(candidate); return true;
     }
-
     bool Frontend::runRansac2d2d(const Estimator& estimator, const frontend_association::Plan& plan,
-        PoseDecision& decision) const {
-        if (plan.sources.empty()) { VLOG(2) << "[Pose] Relative skipped; no reference frames"; return false; }
-        // Select the retained view with most independent common tracks, newest on ties.
-        // Numeric ID adjacency is invalid after SECOND_NEW; no frameId-1 lookup is used.
+        PoseDecision& decision, RelativePoseSolveCache* relativeCache) const {
+        using Clock=std::chrono::steady_clock;
+        const bool bounded=relativeCache && relativeCache->realtimePolicy;
+        if(bounded && relativeCache->deadline==Clock::time_point{}) {
+            relativeCache->deadline=Clock::now()+std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double,std::milli>(frontend_pose::recoveryBudgetMs()));
+        }
+        const bool degraded=trackingLost_ || (relativeCache && relativeCache->translationUncertain);
+        const bool rank=frontend_pose::recoveryEnabled("CGMLI_RECOVERY_RELATIVE_RANK");
+        if (plan.sources.empty()) {
+            return false;
+        }
+// Rank by supported tracks, rig coverage and age with recovery enabled.
+// Numeric ID adjacency is invalid after SECOND_NEW; no frameId-1 lookup is used.
         std::shared_ptr<MultiFrame> oldFrame;
         const auto currentFrame = plan.current;
         frontend_pose::RelativeInput input;
+        std::map<LandmarkId,int> trackTiers;
+        const auto tier=[&](LandmarkId id) {
+            const auto it=trackTiers.find(id);
+            if(it!=trackTiers.end()) return it->second;
+            return trackTiers.emplace(id,frontend_association::trackEvidence(estimator,id).tier()).first->second;
+        };
+        double bestScore=-std::numeric_limits<double>::infinity();
         for (auto it = plan.sources.rbegin(); it != plan.sources.rend(); ++it) {
             auto candidate = frontend_pose::relativeInput(*it->second, *currentFrame,
-                poseExtrinsics(estimator, *it->second), poseExtrinsics(estimator, *currentFrame));
-            if (!oldFrame || candidate.data.size() > input.data.size()) { oldFrame = it->second; input = std::move(candidate); }
+                poseExtrinsics(estimator, *it->second), poseExtrinsics(estimator, *currentFrame),rank && degraded);
+            double score=static_cast<double>(candidate.data.size());
+            if(rank && candidate.data.size()>=poseOptions_.minimumRelativeInliers) {
+                size_t strong=0;
+                std::set<std::pair<size_t,size_t>> cameraPairs;
+                for(const auto& observation:candidate.observations) {
+                    if(tier(observation.landmark)<2) continue;
+                    ++strong;
+                    cameraPairs.emplace(observation.first.cameraIndex,observation.second.cameraIndex);
+                }
+                const double gap=(currentFrame->timestamp()-it->second->timestamp()).toSec();
+                score+=2.0*strong+2.0*cameraPairs.size()-8.0*std::max(0.0,gap-0.2);
+                score=std::max(score,static_cast<double>(poseOptions_.minimumRelativeInliers));
+            }
+            if(!oldFrame || score>bestScore) { bestScore=score; oldFrame=it->second; input=std::move(candidate); }
+        }
+        std::set<LandmarkId> reliable;
+        if(rank || bounded) for(const auto& observation:input.observations)
+            if(tier(observation.landmark)>=2) reliable.insert(observation.landmark);
+        if(rank && degraded && reliable.size()>=6) {
+            std::vector<size_t> order(input.data.size()),sectorRank(input.data.size());
+            std::vector<int> distances(input.data.size());
+            std::iota(order.begin(),order.end(),0);
+            for(size_t i:order) distances[i]=frontend_pose::relativeDescriptorDistance(*oldFrame,*currentFrame,input.observations[i]);
+            std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return distances[a]<distances[b];});
+            std::map<std::tuple<int,size_t,size_t,unsigned>,size_t> perSector;
+            for(size_t i:order) {
+                const auto& obs=input.observations[i];
+                const auto& ray=input.data[i].ray_S2.direction;
+                unsigned octant=unsigned(ray.x()>=0)+2*unsigned(ray.y()>=0)+4*unsigned(ray.z()>=0);
+                sectorRank[i]=perSector[{tier(obs.landmark),obs.first.cameraIndex,obs.second.cameraIndex,octant}]++;
+            }
+            std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b) {
+                return std::make_tuple(-tier(input.observations[a].landmark),sectorRank[a],distances[a])
+                    < std::make_tuple(-tier(input.observations[b].landmark),sectorRank[b],distances[b]);
+            });
+            frontend_pose::RelativeInput ordered;
+            ordered.data.reserve(order.size()); ordered.observations.reserve(order.size());
+            for(size_t i:order) { ordered.data.push_back(input.data[i]); ordered.observations.push_back(input.observations[i]); }
+            input=std::move(ordered);
         }
         auto options = poseOptions_.solver;
-        options.ransac.max_iterations=50;options.ransac.min_iterations=50;
         options.minInliers = std::max(options.minInliers, poseOptions_.minimumRelativeInliers);
         if (input.data.size() < options.minInliers) {
             VLOG(2) << "[Pose] Relative skipped; frame=" << currentFrame->id()
@@ -522,33 +794,73 @@ namespace cgmli {
             return false;
         }
         const auto oldPose = estimator.pose(StateId(oldFrame->id()));
-        const auto predicted = plan.associationPose;
+        const auto predicted = estimator.pose(StateId(currentFrame->id()));
         const auto initial = oldPose.inverse() * predicted;
         const auto accepted = [&](const pose_solver::PoseSolverResult& result) {
             return result.success() && result.inliers.size() >= options.minInliers
                 && result.inlierRatio >= poseOptions_.relativeInlierRatio;
         };
-        const auto rotationStarted=std::chrono::steady_clock::now();
-        const auto rotation = pose_solver::RotationPoseSolver(options).solve(input.data, &initial);
-        const double rotationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-rotationStarted).count();
-        // This is an exact short circuit of the selection rule below: once this
-        // accepted rotation exceeds rotationDominanceRatio, a relative solution
-        // could NEVER be selected. Preserve IMU translation and do not invent scale.
+        if(bounded && Clock::now()>=relativeCache->deadline) return false;
+        pose_solver::RelativeSolveBudget budget;
+        if(bounded) { budget.deadline=relativeCache->deadline; budget.recovery=degraded; }
+        const auto rotation = pose_solver::RotationPoseSolver(options).solve(input.data, &initial,bounded?&budget:nullptr);
+// This is an exact short circuit of the selection rule below: once this
+// accepted rotation exceeds rotationDominanceRatio, a relative solution
+// could NEVER be selected. Preserve IMU translation and do not invent scale.
         const bool rotationDominant=accepted(rotation) && rotation.inlierRatio>poseOptions_.rotationDominanceRatio;
-        const auto relativeStarted=std::chrono::steady_clock::now();
         pose_solver::PoseSolverResult relative;
-        if(!rotationDominant) relative=pose_solver::RelativePoseSolver(options).solve(input.data, &initial);
-        attemptedRansacIterations_+=rotation.iterations+relative.iterations;
-        const double relativeMs=rotationDominant?0:std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-relativeStarted).count();
-        if(VLOG_IS_ON(1) || rotationDominant || rotationMs+relativeMs>30 || currentFrame->id()%30==0)
-            LOG(INFO)<<"[Timing][Pose] frame="<<currentFrame->id()
-            <<" kind=fallback rotation_ms="<<rotationMs<<" relative_ms="<<relativeMs<<" correspondences="<<input.data.size()
-            <<" rotation_inliers="<<rotation.inliers.size()<<" rotation_ratio="<<rotation.inlierRatio
-            <<" rotation_iterations="<<rotation.iterations<<" relative_attempted="<<!rotationDominant
-            <<" relative_skip="<<(rotationDominant?"rotation_dominance":"none")
-            <<" relative_iterations="<<relative.iterations<<" relative_models="<<relative.generatedModels
-            <<" relative_generation_ms="<<relative.timing.generationMs<<" relative_scoring_ms="<<relative.timing.scoringMs
-            <<" relative_lo_ms="<<relative.timing.refinementMs<<" relative_observability_ms="<<relative.timing.observabilityMs;
+        if(rank && degraded && reliable.size()>=6) {
+            options.ransac.progressive_sampling=true;
+            options.ransac.max_prosac_iterations=60;
+        }
+        if(!rotationDominant) {
+            const bool cacheMatches = relativeCache && relativeCache->valid
+                && relativeCache->currentFrameId == currentFrame->id()
+                && relativeCache->referenceFrameId == oldFrame->id()
+                && sameRelativeInputExactly(relativeCache->input, input)
+                && samePoseExactly(relativeCache->initial, initial)
+                && samePoseSolverOptionsExactly(relativeCache->options, options);
+            if(cacheMatches) {
+// Cache both successful and failed solves (including NoConsensus).
+// Inlier indices are safe because the ordered input was compared exactly.
+                relative = relativeCache->result;
+            } else {
+                bool shouldSolve = true;
+                if(bounded) {
+                    const bool fresh=std::any_of(reliable.begin(),reliable.end(),[&](LandmarkId id) {
+                        return !relativeCache->triedReliable.count(id);
+                    });
+                    shouldSolve = !budget.expired() && (!relativeCache->attempted || fresh);
+                    if (shouldSolve) {
+                        std::set<std::pair<size_t,size_t>> centers;
+                        size_t parallax=0;
+                        for(size_t index=0;index<input.data.size();++index) {
+                            const auto& datum=input.data[index];
+                            const auto& obs=input.observations[index];
+                            centers.emplace(obs.first.cameraIndex,obs.second.cameraIndex);
+                            const double cosine=datum.ray_S1.direction.dot(initial.C()*datum.ray_S2.direction);
+                            if(cosine>0.5 && cosine<std::cos(0.01745329252)) ++parallax;
+                        }
+                        const double age=(currentFrame->timestamp()-oldFrame->timestamp()).toSec();
+                        shouldSolve = !frontend_pose::severelyUnsupported(degraded,reliable.size(),input.data.size(),
+                            rotation.inlierRatio,double(parallax)/input.data.size(),centers.size(),age);
+                    }
+                }
+                if (shouldSolve)
+                    relative = pose_solver::RelativePoseSolver(options).solve(input.data, &initial,bounded?&budget:nullptr);
+                if (relativeCache && shouldSolve) {
+                    relativeCache->attempted=true;
+                    relativeCache->triedReliable.insert(reliable.begin(),reliable.end());
+                    relativeCache->valid = true;
+                    relativeCache->currentFrameId = currentFrame->id();
+                    relativeCache->referenceFrameId = oldFrame->id();
+                    relativeCache->input = input;
+                    relativeCache->initial = initial;
+                    relativeCache->options = options;
+                    relativeCache->result = relative;
+                }
+            }
+        }
         VLOG(2) << "[Pose] Relative frame=" << currentFrame->id() << " reference=" << oldFrame->id()
             << " correspondences=" << input.data.size() << " status=" << solverStatusName(relative.status)
             << " inliers=" << relative.inliers.size() << " ratio=" << relative.inlierRatio
@@ -568,8 +880,8 @@ namespace cgmli {
         if (!frontend_pose::relativeWorldSeed(oldPose, predicted, result, useRotation, candidate.T_WB)) return false;
         for (size_t i = 0; i < mask.size(); ++i) if (!mask[i]) {
             candidate.rejected.insert(input.observations[i].second);
-            // A rejected track pair is not rescued by another current camera view of the
-            // same tentative track. Its proposed current anchor must be rejected as well.
+// A rejected track pair is not rescued by another current camera view of the
+// same tentative track. Its proposed current anchor must be rejected as well.
             const auto landmark = input.observations[i].landmark;
             for (const auto& observation : plan.batch.observations)
                 if (observation.landmark == landmark) candidate.rejected.insert(observation.key);
@@ -578,13 +890,12 @@ namespace cgmli {
         }
         decision = std::move(candidate); return true;
     }
-
     void Frontend::queryLocalPlaces(const Estimator& estimator, const ViParameters& params) {
         if (!dBow_ || !params.estimator.do_loop_closures) return;
         const auto framesInOut = estimator.multiFrame(estimator.currentStateId());
         if (!framesInOut || dBow_->descriptorProfile != framesInOut->descriptorProfile(0)) return;
-        // The window owns no global frame archive. Rebuild only retained keyframes so
-        // entries never refer to evicted states and memory does not grow with trajectory.
+// The window owns no global frame archive. Rebuild only retained keyframes so
+// entries never refer to evicted states and memory does not grow with trajectory.
         dBow_->database.clear(); dBow_->poseIds.clear();
         for (auto id : estimator.window().order()) {
             if (id == estimator.currentStateId() || !estimator.isKeyframe(id)) continue;
@@ -609,10 +920,7 @@ namespace cgmli {
                 candidate.T_Bold_Bnew, candidate.information, static_cast<int>(poseOptions_.minimumAbsoluteInliers)))
                 lastReport_.localLoopCandidates.push_back(std::move(candidate));
         }
-        // These candidates are correlated with local visual evidence. Do not add them
-        // as independent loop costs to the same window or claim global loop closure.
     }
-
     bool Frontend::propagation(const ImuMeasurementDeque& measurements, const ImuParameters& parameters,
         kinematics::Transformation& pose, SpeedAndBias& speedBias, const Time& start, const Time& end,
         Eigen::Matrix<double, 15, 15>* covariance, Eigen::Matrix<double, 15, 15>* jacobian) const {
@@ -635,13 +943,16 @@ namespace cgmli {
         return true;
     }
     void Frontend::resetTrackingState(bool acceptedInitialization) {
+        startupMetricStreak_ = 0; // 后端拒绝的临界第12帧不能解除启动尺度保护。
         absoluteBudgetEpochs_=0;
         isInitialized_=acceptedInitialization; trackingLost_=true;
         lastAssociatedState_=StateId(); lastReport_=FrontendAssociationReport();
     }
     void Frontend::clear() {
+        matchingMotion_.clear();
+        startupMetricStreak_ = 0;
         absoluteBudgetEpochs_=0;
         orbFeatures_.clear(); dBow_.reset(); isInitialized_ = false; trackingLost_ = false;
         lastAssociatedState_ = StateId(); lastReport_ = FrontendAssociationReport();
     }
-} // namespace cgmli
+}

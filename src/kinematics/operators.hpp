@@ -1,3 +1,5 @@
+// 阅读导引：叉乘矩阵和 Eigen 四元数乘法矩阵，供运动学和雅可比推导使用；纯函数不持有状态。
+// 统一四元数向量顺序 [x,y,z,w]、列向量左乘矩阵；q_AB 表示 B→A 的主动旋转。
 
 #ifndef INCLUDE_CGMLI_KINEMATICS_OPERATORS_HPP_
 #define INCLUDE_CGMLI_KINEMATICS_OPERATORS_HPP_
@@ -19,6 +21,7 @@ namespace kinematics {
 /// @param[in] x First vector element.
 /// @param[in] y Second vector element.
 /// @param[in] z Third vector element.
+// crossMx(v)·u=v×u，反对称矩阵符号决定后续姿态导数；两个重载采用同一分量约定。
 template<typename Scalar_T>
 inline Eigen::Matrix<Scalar_T, 3, 3> crossMx(Scalar_T x, Scalar_T y, Scalar_T z)
 {
@@ -50,6 +53,7 @@ inline Eigen::Matrix<typename Eigen::internal::traits<Derived_T>::Scalar, 3, 3> 
 
 /// \brief Plus matrix of a quaternion, i.e. q_AB*q_BC = plus(q_AB)*q_BC.coeffs().
 /// @param[in] q_AB A Quaternion.
+// plus(q)把左乘q写成4×4矩阵：coeffs(q*p)=plus(q)·coeffs(p)，不是逐系数相加。
 inline Eigen::Matrix4d plus(const Eigen::Quaterniond & q_AB) {
   Eigen::Vector4d q = q_AB.coeffs();
   Eigen::Matrix4d Q;
@@ -62,6 +66,8 @@ inline Eigen::Matrix4d plus(const Eigen::Quaterniond & q_AB) {
 
 /// \brief Oplus matrix of a quaternion, i.e. q_AB*q_BC = oplus(q_BC)*q_AB.coeffs().
 /// @param[in] q_BC A Quaternion.
+// oplus(p)把右乘p写成4×4矩阵：coeffs(q*p)=oplus(p)·coeffs(q)；
+// 此处 oplus 只是四元数乘法矩阵名，与 Transformation 的六维状态增量方法需区分。
 inline Eigen::Matrix4d oplus(const Eigen::Quaterniond & q_BC) {
   Eigen::Vector4d q = q_BC.coeffs();
   Eigen::Matrix4d Q;

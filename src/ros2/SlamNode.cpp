@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * ROS 2 适配入口：订阅测量、同步图像、驱动公共 ThreadedSlam 并发布接受结果。
+ * 坐标/时间解释应遵从本文件转换和配置；ROS 消息到达时间不应替代传感器头时间。
+ * 传感器回调与估计处理之间通过公共输入队列隔离，而不是在消息回调里直接改优化图。
+ */
 #include "ImageSynchronizer.hpp"
 #include "RosVisualizationOutput.hpp"
 #include <common/ViParametersReader.hpp>
@@ -114,6 +120,7 @@ public:
 
     ~SlamNode() override { stop(); }
 
+    // 停止接收/处理并解除等待，再 join 工作线程，确保销毁估计器时无回调继续访问它。
     void stop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -126,6 +133,7 @@ public:
     bool failed() const { return failed_; }
 
 private:
+    // 将 PointCloud2 字段/布局转换为带真实点时间的 LiDAR 扫描，送队列而非直接修改地图。
     void receiveCloud(const sensor_msgs::msg::PointCloud2& cloud) {
         const auto stamp=nanoseconds(cloud.header.stamp);
         if(!stamp) {
@@ -154,6 +162,7 @@ private:
         Eigen::Vector3d acceleration, gyro;
     };
 
+    // 先按消息编码解码/归一化，再按配置顺序进入同步器；只用完整组驱动视觉 epoch。
     void receiveImage(size_t camera, Image::ConstSharedPtr image) {
         const auto stamp = nanoseconds(image->header.stamp);
         const auto geometry = parameters_.nCameraSystem.cameraGeometry(cameraIndices_[camera]);
@@ -183,6 +192,7 @@ private:
         if (ready) wake_.notify_one();
     }
 
+    // 校验 ROS 时间与测量数值后送统一 IMU 输入；时间范围/单位问题不应伪装为优化失败。
     void receiveImu(const Imu& imu) {
         const auto stamp = nanoseconds(imu.header.stamp);
         const Eigen::Vector3d acceleration(imu.linear_acceleration.x, imu.linear_acceleration.y, imu.linear_acceleration.z);
@@ -210,6 +220,7 @@ private:
         wake_.notify_one();
     }
 
+    // 同步器返回均值参考时间及各相机原始时间，两者一起交给带时间戳的图像入口。
     void submit(const Synchronizer::Bundle& bundle) {
         // Keep ROS image storage alive until ThreadedSlam has copied the Mats.
         std::vector<cv_bridge::CvImageConstPtr> decoded;
@@ -230,6 +241,7 @@ private:
             RCLCPP_WARN_THROTTLE(get_logger(), throttleClock_, 5000, "Estimator rejected image bundle: %s", estimator_->lastError().c_str());
     }
 
+    // 估计推进线程从输入队列取工作，调用公共 processFrame；与订阅回调的职责分开。
     void process() {
         try {
             bool advanced = false;

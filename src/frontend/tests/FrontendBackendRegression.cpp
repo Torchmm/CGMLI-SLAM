@@ -3,6 +3,8 @@
 #include <debug/ModuleDebug.hpp>
 #include <debug/ModuleDebugArtifacts.hpp>
 #include <frontend/Frontend.hpp>
+#include <frontend/FrontendRecoveryMatching.hpp>
+#include <visual/pose_solver/RelativePoseSolver.hpp>
 #include <cameras/PinholeCamera.hpp>
 #include <cameras/EucmCamera.hpp>
 #include <backend/FrameStore.hpp>
@@ -10,6 +12,10 @@
 #include <factor/BodyImuFactor.hpp>
 #include <backend/WindowVisualFactor.hpp>
 #include <iostream>
+#include <common/ViParametersReader.hpp>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <set>
 
@@ -63,7 +69,7 @@ struct Scene {
         require(backend.initializeRig(rig,kinematics::Transformation(),error,0,0,T_BS),"mixed body/IMU rig initialization");
     }
 };
-void exportedRingRigKeepsStereoGate() {
+void exportedRingRigKeepsStereoGate(bool noPrediction=false) {
     Scene s; s.rig=cameras::NCameraSystem(); s.points.clear();
     const double pi=std::acos(-1.0);
     for(size_t c=0;c<4;++c) {
@@ -95,6 +101,7 @@ void exportedRingRigKeepsStereoGate() {
     }
     frontend_association::Options options; options.seedMaxUntrackedSeconds=0; options.collectDebugMatches=true;
     options.matcher.allowSingleCandidate=true;
+    if(noPrediction)options.searchMode=frontend_association::Options::SearchMode::Appearance;
     const auto plan=frontend_association::propose(backend,options);
     require(!plan.debugMatches.empty(),"ring fixture must exercise actual guided matching");
     options.matchingThreads=4; const auto parallel=frontend_association::propose(backend,options);
@@ -607,13 +614,14 @@ void stationaryKeyframesPreserveMatureAnchors() {
     const auto decision=frontend_association::decideKeyframe(other,*plan.current,moving.state(3).T_WB,keyframes,true);
     require(decision.keyframe && decision.reason=="accumulated_motion","accumulated motion must not be suppressed as stationarity");
 }
-void okvisAbsoluteRecoveryReplacesImuGate(bool goodPrediction=false) {
+void cAbsoluteRecoveryRespectsImuGate(bool goodPrediction=false,MatchingPredictionMode mode=MatchingPredictionMode::Imu,bool strictGate=false) {
     Scene s(true);
     for(int i=0;i<50;++i) s.points.emplace_back(-1.2+.35*(i%8),-.9+.3*(i/8),3.2+.19*(i%11));
     ViSlamBackend estimator; s.initialize(estimator); std::string error;
     features::OrbExtractorOptions extraction; extraction.pyramidLevels=1;
     Frontend frontend(2,extraction);
     frontend_association::Options matching; matching.seedMaxUntrackedSeconds=0;
+    matching.maximumAngularError=.06; // Include the injected .02 rad error in C's configured search domain.
     matching.matcher.allowSingleCandidate=true; frontend.setAssociationOptions(matching);
     auto profile=s.frame(99);
     for(size_t c=0;c<2;++c) {
@@ -622,12 +630,13 @@ void okvisAbsoluteRecoveryReplacesImuGate(bool goodPrediction=false) {
         frontend.detectAndDescribe(c,profile,s.state(1).T_WB*s.T_BS*(*s.rig.T_SC(c)),&one);
     }
     ViParameters params{}; params.nCameraSystem=s.rig;params.frontend.seed_max_untracked_seconds=0;
+    params.frontend.matching_prediction=mode;
     params.imu.use=true;params.imu.T_BS=s.T_BS;params.imu.g=9.81;params.imu.a_max=100;params.imu.g_max=100;
     params.imu.sigma_g_c=.001;params.imu.sigma_a_c=.02;params.imu.sigma_gw_c=.00001;params.imu.sigma_aw_c=.0001;
     params.imu.sigma_bg=.01;params.imu.sigma_ba=.1;params.imu.s_a.setOnes();params.imu.g0.setZero();params.imu.a0.setZero();
     params.estimator.do_loop_closures=false;
-    params.estimator.max_visual_imu_rotation_error=1e-5;
-    params.estimator.max_visual_imu_position_error=1e-5;
+    params.estimator.max_visual_imu_rotation_error=strictGate?1e-5:.2;
+    params.estimator.max_visual_imu_position_error=strictGate?1e-5:.5;
     params.estimator.max_visual_imu_position_error_rate=0;
     ImuMeasurementDeque imu;
     for(int i=100;i<=400;++i) {
@@ -639,7 +648,7 @@ void okvisAbsoluteRecoveryReplacesImuGate(bool goodPrediction=false) {
         auto frame=s.frame(id);auto prediction=s.state(id);
         for(size_t c=0;c<2;++c) frame->setDescriptorProfile(c,profile->descriptorProfile(c));
         if(id==3 && !goodPrediction) prediction.T_WB.set(Eigen::Vector3d(.01,0,0),
-            Eigen::Quaterniond(Eigen::AngleAxisd(.04,Eigen::Vector3d::UnitY())));
+            Eigen::Quaterniond(Eigen::AngleAxisd(.02,Eigen::Vector3d::UnitY())));
         if(id==4) for(size_t c=0;c<2;++c) {
             auto d=frame->descriptors(c).clone();cv::RNG rng(17331+int(c));rng.fill(d,cv::RNG::UNIFORM,0,256);
             frame->resetDescriptors(c,d);frame->setDescriptorProfile(c,profile->descriptorProfile(c));
@@ -647,14 +656,31 @@ void okvisAbsoluteRecoveryReplacesImuGate(bool goodPrediction=false) {
         require(estimator.addStates(*frame,prediction,imu,error),"append OKVIS recovery fixture");
         if(id>1) require(estimator.addFactor(factor::makeBodyImuRecord(imu,params.imu,
             *estimator.window().estimate(StateId(id-1)),prediction)).accepted(),"append physical IMU recovery factor");
+        // 接受回执显式通知，模拟相邻帧可能已经从存活窗口中移除。
+        if(id>1)frontend.observeAcceptedPose(s.state(id-1).timestamp,s.state(id-1).T_WB);
         const auto historical=estimator.pose(StateId(1)).T();
         bool keyframe=false;
-        require(frontend.dataAssociationAndInitialization(estimator,params,frame,false,&keyframe),"OKVIS recovery commits ingestion");
+        require(frontend.dataAssociationAndInitialization(estimator,params,frame,false,&keyframe),"C recovery commits ingestion");
+        if(id==1) {
+            // This checks tracking against a known map, independently of stereo bootstrap admission.
+            const auto T_CW=(prediction.T_WB*estimator.extrinsics(StateId(1),0)).inverse();
+            for(size_t k=0;k<frame->numKeypoints(0);++k) {
+                const KeypointIdentifier key{1,0,k};
+                if(estimator.window().landmarks().find(key)) continue;
+                const auto& point=s.points.at(size_t(frame->keypoints(0)[k].class_id));
+                const double range=(T_CW.C()*point+T_CW.r()).norm();
+                require(estimator.addLandmark(LandmarkId(10000+k),key,1/range,error),"seed known finite recovery map");
+            }
+        }
         const auto& report=frontend.lastAssociationReport();
         if(id==3) {
-            require(report.trackingAccepted && report.metricPose,"absolute recovery accepts reliable visual map despite old IMU gate");
-            require((goodPrediction?(report.predictionRefined && report.ransacIterations==0):report.trackingPath=="absolute_ransac") && report.recoveryStage==0,
-                "OKVIS recovery must use absolute RANSAC without Wide/Appearance/relative fallback");
+            if(strictGate) {
+                require(!report.trackingAccepted,"C recovery must reject visual pose inconsistent with configured IMU bounds");
+                return;
+            }
+            require(report.trackingAccepted && report.metricPose,"C absolute recovery accepts consistent finite-map support");
+            require(!report.okvisTracking && report.localRefinements==0,
+                "C tracking must not use OKVIS newest-state local refinements");
             require(estimator.pose(StateId(id)).q().angularDistance(s.state(id).T_WB.q())<.01,
                 "absolute recovery removes the incorrect predicted rotation");
             frontend.resetTrackingState(true);
@@ -666,6 +692,96 @@ void okvisAbsoluteRecoveryReplacesImuGate(bool goodPrediction=false) {
             "frontend local refinement leaves history fixed and never publishes");
     }
 }
+
+
+void matchingConstantVelocityScalesTimeAndRotation() {
+    const Eigen::Quaterniond oldQ(Eigen::AngleAxisd(.3,Eigen::Vector3d::UnitX()));
+    const Eigen::Quaterniond increment(Eigen::AngleAxisd(.2,Eigen::Vector3d::UnitZ()));
+    const kinematics::Transformation previous(Eigen::Vector3d(-1,2,0),oldQ);
+    const kinematics::Transformation latest(Eigen::Vector3d(0,2.2,0),increment*oldQ);
+    kinematics::Transformation predicted;
+    require(frontend_pose::constantVelocityPrediction(previous,latest,.1,.3,predicted),"constant velocity accepts ordered timestamps");
+    require((predicted.r()-Eigen::Vector3d(3,2.8,0)).norm()<1e-10,"translation uses elapsed-time ratio, not frame count");
+    const Eigen::Quaterniond expected=Eigen::Quaterniond(Eigen::AngleAxisd(.6,Eigen::Vector3d::UnitZ()))*latest.q();
+    require(predicted.q().angularDistance(expected)<1e-10,"rotation extrapolates in world coordinates with noncommuting history");
+    require(!frontend_pose::constantVelocityPrediction(previous,latest,0,.1,predicted),"duplicate history times are rejected");
+    require(!frontend_pose::constantVelocityPrediction(previous,latest,.1,-.1,predicted),"backward prediction is rejected");
+}
+void matchingConstantVelocityRetainsAcceptedHistory() {
+    frontend_pose::ConstantVelocityHistory history;
+    kinematics::Transformation output;
+    const auto pose=[](double x) {return kinematics::Transformation(Eigen::Vector3d(x,0,0),Eigen::Quaterniond::Identity());};
+    require(!history.predict(Time(1,0),output),"empty history falls back without inertial substitution");
+    history.observe(Time(1,0),pose(0));
+    require(!history.predict(Time(2,0),output),"one accepted state cannot estimate velocity");
+    history.observe(Time(2,0),pose(1));
+    // 下一窗口即使已删除 t=2，观察 t=3 时仍必须保留相邻接受态 t=2。
+    history.observe(Time(3,0),pose(3));
+    require(history.predict(Time(4,0),output)&&(output.r()-Eigen::Vector3d(5,0,0)).norm()<1e-12,
+        "constant velocity uses adjacent accepted history across second-newest eviction");
+    history.observe(Time(3,0),pose(3));
+    require(history.predict(Time(4,0),output)&&std::abs(output.r().x()-5)<1e-12,"retry/same snapshot does not advance history");
+    require(!history.predict(Time(3,0),output)&&!history.predict(Time(2,0),output),"non-increasing target time must not use older history");
+    history.observe(Time(1,0),pose(0));
+    require(!history.predict(Time(4,0),output),"backward accepted time invalidates motion history");
+}
+void matchingPredictionYamlModes() {
+    namespace fs=std::filesystem;
+    auto root=fs::current_path();
+    while(!fs::exists(root/"config/wuhan_parking01_estimator.yaml")) {
+        require(root!=root.parent_path(),"find repository configuration fixture");root=root.parent_path();
+    }
+    std::ifstream input(root/"config/wuhan_parking01_estimator.yaml");std::ostringstream text;text<<input.rdbuf();
+    const auto location=text.str().find("frontend_parameters:");require(location!=std::string::npos,"configuration has frontend section");
+    const auto folder=debug::caseDirectory.empty()?fs::temp_directory_path():debug::caseDirectory;
+    const auto path=folder/"matching_prediction_test.yaml";
+    const auto check=[&](const char* mode,MatchingPredictionMode expected,bool verify=true) {
+        auto yaml=text.str();
+        // Keep the fixture independent of the example's explicitly selected default.
+        const auto existing=yaml.find("  matching_prediction:",location);
+        if(existing!=std::string::npos) yaml.erase(existing,yaml.find('\n',existing)-existing+1);
+        if(mode)yaml.insert(yaml.find('\n',location)+1,std::string("  matching_prediction: ")+mode+"\n");
+        {std::ofstream file(path);file<<yaml;}
+        ViParametersReader reader(path.u8string());ViParameters parameters{};
+        require(reader.getParameters(parameters),"YAML reader returns parameters");
+        if(verify)require(parameters.frontend.matching_prediction==expected,"YAML selects requested matching mode");
+    };
+    check(nullptr,MatchingPredictionMode::Imu);
+    check("imu",MatchingPredictionMode::Imu);
+    check("constant_velocity",MatchingPredictionMode::ConstantVelocity);
+    check("none",MatchingPredictionMode::None);
+    for(const auto* invalid:{"not_a_mode","123","true","[imu, none]"}) {
+        bool rejected=false;try {check(invalid,MatchingPredictionMode::Imu,false);}catch(const std::exception&){rejected=true;}
+        require(rejected,"invalid YAML prediction mode/type must fail explicitly");
+    }
+    if(debug::caseDirectory.empty())fs::remove(path);
+}
+
+// 无预测时间匹配不能被错误的当前位姿裁掉；固定地图仍由后续几何求解验证。
+void matchingWithoutPredictionIgnoresTemporalPose() {
+    Scene scene(true); ViSlamBackend estimator; scene.initialize(estimator); std::string error;
+    auto first=scene.frame(1);
+    require(estimator.addStates(*first,scene.state(1),{},error),"append appearance map");
+    const auto T_CW=(scene.state(1).T_WB*scene.T_BS*(*scene.rig.T_SC(0))).inverse();
+    for(size_t k=0;k<first->numKeypoints(0);++k) {
+        const auto world=scene.points.at(size_t(first->keypoints(0)[k].class_id));
+        require(estimator.addLandmark(LandmarkId(k+1),{1,0,k},1/(T_CW.C()*world+T_CW.r()).norm(),error),"insert appearance map");
+    }
+    auto current=scene.frame(2);auto wrong=scene.state(2);
+    wrong.T_WB.set(Eigen::Vector3d(2,0,0),Eigen::Quaterniond(Eigen::AngleAxisd(std::acos(-1.0),Eigen::Vector3d::UnitY())));
+    require(estimator.addStates(*current,wrong,{},error),"append wrong inertial prediction");
+    frontend_association::Options options; options.okvisTracking=true;options.stagedMatching=false;
+    options.searchMode=frontend_association::Options::SearchMode::Appearance;
+    const auto plan=frontend_association::propose(estimator,options);
+    size_t known=0;for(const auto& observation:plan.batch.observations)
+        if(observation.landmark.value()<=first->numKeypoints(0)) ++known;
+    require(known>=20,"no-prediction matching must recover map observations despite wrong temporal pose");
+    options.phase=frontend_association::Options::Phase::MatureMap;
+    const auto mature=frontend_association::propose(estimator,options);
+    require(mature.batch.observations.size()>=20,"no-prediction mature map search ignores predicted rear hemisphere");
+    require((estimator.pose(StateId(2)).r()-wrong.T_WB.r()).norm()<1e-12,"matching must not overwrite backend inertial seed");
+}
+
 void okvisProjectionSearchIncludesImageBorder() {
     Scene scene(true);scene.points.clear();
     const auto T_WC=scene.state(1).T_WB*scene.T_BS*(*scene.rig.T_SC(0));
@@ -734,7 +850,8 @@ void nonImuBootstrapConsumesRelativePose() {
     require(frontend.dataAssociationAndInitialization(estimator,params,current,false,&keyframe),
         "non-IMU bootstrap association commits");
     const auto& report=frontend.lastAssociationReport();
-    require(report.trackingPath=="initialization_relative","fixture must reach relative bootstrap without mature geometry");
+    require(report.trackingAccepted && !report.okvisTracking && report.localRefinements==0,
+        "C bootstrap must accept relative geometry without OKVIS local refinement");
     const auto estimated=estimator.pose(StateId(2));
     require(estimated.q().angularDistance(prediction.T_WB.q())>.001,
         "successful relative rotation must replace the unchanged prediction in non-IMU bootstrap");
@@ -769,10 +886,89 @@ void okvisNewestStateRefinementIsPrivate() {
 
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
+void cRecoveryEvidenceAndExpiredBudget() {
+    frontend_association::TrackEvidence evidence;
+    require(evidence.tier()==0,"unobserved seed has no support");
+    evidence.observedEpochs=2;evidence.validatedEpochs=1;
+    require(evidence.tier()==2,"verified history raises continuation priority");
+    evidence.finite=true;require(evidence.tier()==3,"finite map has strongest support");
+    Scene scene;auto a=scene.frame(1),b=scene.frame(2);
+    for(auto frame:{a,b}) for(size_t c=0;c<frame->numFrames();++c)
+        for(size_t k=0;k<frame->numKeypoints(c);++k)
+            frame->setLandmarkId(c,k,uint64_t(frame->keypoints(c)[k].class_id+1));
+    frontend_pose::Extrinsics extrinsics;
+    for(size_t c=0;c<scene.rig.numCameras();++c) extrinsics.push_back(scene.T_BS*(*scene.rig.T_SC(c)));
+    const auto input=frontend_pose::relativeInput(*a,*b,extrinsics,extrinsics,true);
+    require(input.data.size()>12,"budget test has valid multicamera support");
+    pose_solver::RelativeSolveBudget budget;budget.deadline=decltype(budget)::Clock::now();
+    const auto result=pose_solver::RelativePoseSolver().solve(input.data,nullptr,&budget);
+    require(!result.success() && result.iterations==0,"expired frame budget must launch no minimal solves");
+}
+
+void cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(bool forceInvalidPromotion=false) {
+    Scene scene(true);backend::BackendOptions limits;limits.vinsLandmarkMigration=true;
+    ViSlamBackend estimator(limits);scene.initialize(estimator);std::string error;
+    features::OrbExtractorOptions extraction;extraction.pyramidLevels=1;
+    Frontend frontend(2,extraction);
+    frontend_association::Options matching;matching.matcher.allowSingleCandidate=true;
+    matching.seedMaxUntrackedSeconds=0;frontend.setAssociationOptions(matching);
+    frontend_pose::Options pose;pose.minimumAbsoluteInliers=1000;pose.minimumRelativeInliers=1000;
+    pose.minimumBudgetCorrespondences=1000;frontend.setPoseSolverOptions(pose);
+    auto profile=scene.frame(99);
+    for(size_t c=0;c<2;++c) {
+        profile->setImage(c,cv::Mat(480,640,CV_8UC1,cv::Scalar(90)));
+        const std::vector<cv::KeyPoint> one{cv::KeyPoint(320,240,31)};
+        frontend.detectAndDescribe(c,profile,scene.state(1).T_WB*scene.T_BS*(*scene.rig.T_SC(c)),&one);
+    }
+    ViParameters params{};params.nCameraSystem=scene.rig;params.imu.use=true;
+    params.frontend.matching_prediction=MatchingPredictionMode::None;
+    params.frontend.require_keyframe_anchor_for_promotion=!forceInvalidPromotion;params.frontend.seed_max_untracked_seconds=0;
+    params.estimator.do_loop_closures=false;
+    for(uint64_t id=1;id<=3;++id) {
+        if(id==3)for(int j=0;j<20;++j)scene.points.emplace_back(-.7+.07*j,.2,3.5+.03*j);
+        auto frame=scene.frame(id);
+        for(size_t c=0;c<2;++c)frame->setDescriptorProfile(c,profile->descriptorProfile(c));
+        require(estimator.addStates(*frame,scene.state(id),{},error),"append VINS recovery frame");
+        bool keyframe=false;
+        if(id==3 && forceInvalidPromotion) {
+            frontend.clear();require(!frontend.isTrackingLost(),"fixture starts transaction with tracking ready");
+        }
+        const bool committed=frontend.dataAssociationAndInitialization(estimator,params,frame,false,&keyframe);
+        if(id==3 && forceInvalidPromotion) {
+            require(!committed,"deliberately invalid promotion must be rejected by VINS backend");
+            require(frontend.isTrackingLost(),"transaction rejection must immediately mark frontend lost");
+            require(!frontend.lastAssociationReport().committed,"rejection cannot masquerade as committed ingestion");
+            return;
+        }
+        require(committed,"failed consensus must retain recovery seeds without violating VINS keyframe contract");
+        if(id==3) {
+            require(!keyframe&&!frontend.lastAssociationReport().trackingAccepted,"fixture exercises non-keyframe failed consensus");
+            require(frontend.lastAssociationReport().newTracks>0,"fixture must exercise new stereo seed identities");
+            for(const auto& point:estimator.window().landmarks().landmarks())
+                require(!point.second.initialized||point.second.anchor.frameId!=3,"non-keyframe must not own mature depth");
+        }
+    }
+    frontend.clear();require(!frontend.isTrackingLost(),"clear restores ready tracking state");
+    bool keyframe=false;
+    require(!frontend.dataAssociationAndInitialization(estimator,params,nullptr,false,&keyframe),"null input fails");
+    require(frontend.isTrackingLost(),"ingestion failure must immediately propagate lost state");
+}
+
 void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"tracking","cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost",[]() { cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(); }});
+    cases.push_back({"tracking","cRejectedTransactionMarksLost",[]() { cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(true); }});
+    cases.push_back({"tracking","cRecoveryEvidenceAndExpiredBudget",[]() { cRecoveryEvidenceAndExpiredBudget(); }});
     cases.push_back({"tracking","nonImuBootstrapConsumesRelativePose",[]() { nonImuBootstrapConsumesRelativePose(); }});
-    cases.push_back({"tracking","okvisGoodPredictionSkipsRansac",[]() { okvisAbsoluteRecoveryReplacesImuGate(true); }});
-    cases.push_back({"tracking","okvisAbsoluteRecoveryReplacesImuGate",[]() { okvisAbsoluteRecoveryReplacesImuGate(); }});
+    cases.push_back({"tracking","cHealthyPredictionUsesVisualConsensus",[]() { cAbsoluteRecoveryRespectsImuGate(true); }});
+    cases.push_back({"tracking","cAbsoluteRecoveryRespectsImuGate",[]() { cAbsoluteRecoveryRespectsImuGate(); }});
+    cases.push_back({"tracking","cRejectsInconsistentImuRecovery",[]() { cAbsoluteRecoveryRespectsImuGate(false,MatchingPredictionMode::Imu,true); }});
+    cases.push_back({"matching","matchingConstantVelocityFrontend",[]() { cAbsoluteRecoveryRespectsImuGate(false,MatchingPredictionMode::ConstantVelocity); }});
+    cases.push_back({"matching","matchingNoneFrontend",[]() { cAbsoluteRecoveryRespectsImuGate(false,MatchingPredictionMode::None); }});
+    cases.push_back({"matching","matchingConstantVelocityScalesTimeAndRotation",[]() { matchingConstantVelocityScalesTimeAndRotation(); }});
+    cases.push_back({"matching","matchingConstantVelocityRetainsAcceptedHistory",[]() { matchingConstantVelocityRetainsAcceptedHistory(); }});
+    cases.push_back({"matching","matchingPredictionYamlModes",[]() { matchingPredictionYamlModes(); }});
+    cases.push_back({"matching","matchingWithoutPredictionKeepsStereoGate",[]() { exportedRingRigKeepsStereoGate(true); }});
+    cases.push_back({"matching","matchingWithoutPredictionIgnoresTemporalPose",[]() { matchingWithoutPredictionIgnoresTemporalPose(); }});
     cases.push_back({"tracking","okvisProjectionSearchIncludesImageBorder",[]() { okvisProjectionSearchIncludesImageBorder(); }});
     cases.push_back({"tracking","okvisNewestStateRefinementIsPrivate",[]() { okvisNewestStateRefinementIsPrivate(); }});
     cases.push_back({"tracking","seedReplenishmentPreservesExistingCoverage",[]() { seedReplenishmentPreservesExistingCoverage(); }});
@@ -796,12 +992,12 @@ void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase
 }
 #else
 int main() {
-    try { seedReplenishmentPreservesExistingCoverage(); exportedRingRigKeepsStereoGate(); imageTimingSurvivesFrozenCopies(); proposalOwnershipAndRange(); frontendCallOrderAndFrozenIndices(); capacityPreservesExistingObservations(); staleSeedRetirementIsAtomic(); immutableRayCacheSurvivesCopies(); stagedMapMatchingAndCoverageFallback(); missingOrFailedPropagation(); stationaryKeyframesPreserveMatureAnchors();
+    try { matchingWithoutPredictionIgnoresTemporalPose(); seedReplenishmentPreservesExistingCoverage(); exportedRingRigKeepsStereoGate(); imageTimingSurvivesFrozenCopies(); proposalOwnershipAndRange(); frontendCallOrderAndFrozenIndices(); capacityPreservesExistingObservations(); staleSeedRetirementIsAtomic(); immutableRayCacheSurvivesCopies(); stagedMapMatchingAndCoverageFallback(); missingOrFailedPropagation(); stationaryKeyframesPreserveMatureAnchors();
         healthyPromotionBudgetPreservesSeeds(); promotionSurvivesImpendingEviction();
         nonKeyframeRetainsSeedsWithoutRho(); seedAdmissionIsBoundedAndExpiresAtomically(); seedReferenceUpdateCannotRewriteOptimizedGeometry();
         sameCameraTimingUsesExposureMidpoints();
-        okvisAbsoluteRecoveryReplacesImuGate(); okvisProjectionSearchIncludesImageBorder(); okvisNewestStateRefinementIsPrivate();
-        okvisAbsoluteRecoveryReplacesImuGate(true);
+        cAbsoluteRecoveryRespectsImuGate(); okvisProjectionSearchIncludesImageBorder(); okvisNewestStateRefinementIsPrivate();
+        cAbsoluteRecoveryRespectsImuGate(true);
         std::cout<<"frontend/backend regression passed\n"; return 0;
     } catch(const std::exception& error) { std::cerr<<error.what()<<'\n'; return 1; }
 }

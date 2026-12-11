@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：GlobalSlamGraph.cpp
+ * 与局部固定窗口分离的历史档案、回环和全局优化层；只消费已接受 StepReport，不反写局部边缘化图。
+ * ORB 外观候选须经归档三维点和广义相机几何验证，活动局部窗口内的关键帧不作为旧回环候选。
+ * 局部与全局位姿分别保存，全局修正通过参考帧变换传递；离线 BA 从原始视觉/IMU 测量重建，
+ * 避免把局部 Schur 先验和位姿图里程计再次当成独立测量叠加。
+ */
 #include "GlobalSlamGraph.hpp"
 #include "BackendFactors.hpp"
 #include "FrameStore.hpp"
@@ -153,6 +160,8 @@ kinematics::Transformation GlobalSlamGraph::globalPose(StateId id) const {
     const auto& reference=nodes_.at(node.reference);
     return reference.global*reference.local.T_WB.inverse()*node.local.T_WB;
 }
+// 外观检索仅提名候选，后续使用归档三维点和当前多相机观测做几何验证。
+// 回环关联与位姿图边属于全局档案，不改变局部窗口已消费观测的状态。
 std::optional<GlobalSlamGraph::Loop> GlobalSlamGraph::findLoop(StateId current,const std::set<StateId>& active) const {
     const auto& query=nodes_.at(current); if(!query.frame || keyframes_.size()<16) return std::nullopt;
     std::vector<std::pair<double,StateId>> candidates;
@@ -229,6 +238,8 @@ std::optional<GlobalSlamGraph::Loop> GlobalSlamGraph::findLoop(StateId current,c
     }
     return std::nullopt;
 }
+// 回环接受后优化独立全局位姿图；参考/规范自由度通过固定节点或受限流形处理。
+// 局部固定窗口仍维护自己的状态和先验，全局修正只作用于历史输出路径。
 bool GlobalSlamGraph::optimizePoseGraph(std::string& error) {
     std::map<StateId,PoseVector> poses; ::ceres::Problem problem;
     for(auto id:keyframes_) {
@@ -251,6 +262,8 @@ bool GlobalSlamGraph::optimizePoseGraph(std::string& error) {
     for(const auto& pose:poses) if(!pose.second.allFinite()) { error="Non-finite global pose"; return false; }
     for(const auto& pose:poses) nodes_.at(pose.first).global=transform(pose.second.data()); return true;
 }
+// 消费一次接受的后端输出：归档状态/关键帧、优化后的视觉历史及所需 IMU，
+// 更新全局参考关系，再评估回环候选；本层不能把未接受的候选状态当作历史事实。
 bool GlobalSlamGraph::ingest(const StepReport& step,std::shared_ptr<const MultiFrame> frame,const ImuMeasurementDeque& imu,
     const std::vector<kinematics::Transformation>& extrinsics,bool visualConsensus,std::string& error) {
     if(!step.accepted || !step.snapshot || !frame) { error="Global archive requires an accepted frame"; return false; }
@@ -350,6 +363,8 @@ StateEstimate GlobalSlamGraph::estimate(StateId id) const {
     state.T_WB=globalPose(id); state.speedBias.head<3>()=correction.C()*state.speedBias.head<3>();
     const auto sb=bundleSpeedBias_.find(id); if(sb!=bundleSpeedBias_.end()) state.speedBias=sb->second; return state;
 }
+// 将局部世界点先送回其参考锚的局部坐标，再用该锚的全局位姿变换出去。
+// 这样局部地图点随全局参考修正，而不必重写局部固定窗口的世界坐标与先验。
 Eigen::Vector3d GlobalSlamGraph::correctPoint(StateId anchor,const Eigen::Vector3d& point) const {
     return transformPoint(globalPose(anchor),transformPoint(nodes_.at(anchor).local.T_WB.inverse(),point));
 }
@@ -368,6 +383,8 @@ std::vector<kinematics::Transformation> GlobalSlamGraph::cameraExtrinsics() cons
         result.push_back(rig*parameters_.nCameraSystem.T_SC(0)->inverse()*(*parameters_.nCameraSystem.T_SC(c)));
     return result;
 }
+// 离线 BA 使用归档原始视觉与 IMU 重建联合问题，而非叠加局部边缘化先验与位姿图约束。
+// 因此读取参数、观测和标定时须保持归档时刻的一致语义。
 bool GlobalSlamGraph::bundleAdjust(int iterations,int threads,double sigmaTranslation,double sigmaRotation,std::string& error) {
     if(iterations<1 || threads<1 || !std::isfinite(sigmaTranslation) || !std::isfinite(sigmaRotation)
         || !((sigmaTranslation==0 && sigmaRotation==0) || (sigmaTranslation>0 && sigmaRotation>0))) {

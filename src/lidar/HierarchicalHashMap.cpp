@@ -1,3 +1,5 @@
+// 阅读导引：地图后端选择、根体素分组、CPU 存储扩容和统一导出。底层状态机在 HashVoxelStorage.hpp。
+// CPU 路径按组顺序执行；CUDA 路径复用相同几何/状态函数，主机对象需要外部串行使用。
 #include "HierarchicalHashMap.hpp"
 #include "HashVoxelStorage.hpp"
 #include "HashMapCapacity.hpp"
@@ -9,6 +11,8 @@
 #include <tuple>
 namespace cgmli::lidar {
 using namespace hashvoxel;
+// CPU 节点池与哈希槽分离，freeList 回收节点索引；spareSlots 用于清除墓碑的重哈希。
+// 构建允许且请求 CUDA 时，gpu 独占设备存储，CPU 数组不承担地图状态。
 struct HierarchicalHashMap::Impl {
     Options options;
     std::vector<Node> nodes;std::vector<Slot> slots,spareSlots;std::vector<int> freeList;
@@ -28,6 +32,8 @@ struct HierarchicalHashMap::Impl {
         nodes.resize(o.capacity);slots.resize(o.slots);spareSlots.resize(o.slots);freeList.resize(o.capacity);
     }
     Storage storage() {return {slots.data(),nodes.data(),&allocated,&freeCount,freeList.data(),&dropped};}
+// 扩容先申请新池、复制已分配节点和空闲索引并重建哈希；全部准备完成才交换活动容器。
+// 节点索引保持不变，required 是活动节点数加本批最坏新增预算。
     void grow(uint64_t required) {
         const auto next=detail::grownHashOptions(options,required);if(next.capacity==options.capacity)return;
         // Prepare all potentially throwing allocations before replacing the live pool.
@@ -48,6 +54,8 @@ bool HierarchicalHashMap::cuda() const {
     return false;
 #endif
 }
+// 过滤非有限/超大坐标后按根键稳定排序，形成互不重叠 [begin,end) 组。
+// 更新顺序为最深层先裁剪→估算新节点→扩容→每32批重哈希→逐根更新；组内无需指针递归。
 void HierarchicalHashMap::insert(std::vector<Sample> points,Vec center,uint64_t stamp) {
     auto& p=*impl_;const auto o=p.options;
     points.erase(std::remove_if(points.begin(),points.end(),[](const Sample& s) {
@@ -79,6 +87,7 @@ void HierarchicalHashMap::insert(std::vector<Sample> points,Vec center,uint64_t 
     }
     for(const auto& group:groups) updateRoot(storage,p.options,group,points.data(),stamp);
 }
+// 只查询当前已提交地图，不改变关联输入；返回可能包含未通过门控面的调试信息，需读取 found。
 std::vector<Association> HierarchicalHashMap::query(const std::vector<Query>& queries) const {
     auto& p=*impl_;
 #ifdef CGMLI_ENABLE_CUDA_ORB
@@ -97,6 +106,7 @@ HierarchicalHashMap::Statistics HierarchicalHashMap::statistics() const {
         ++result.nodes;if(state==State::Plane) ++result.planes;if(state==State::Split) ++result.split;if(state==State::NonPlanar) ++result.nonPlanar;}
     return result;
 }
+// 遍历全部节点的面中心或有界点库，按全局序号均匀限量导出；与建图用充分统计分离。
 std::vector<Vec> HierarchicalHashMap::points(size_t maximum,bool centers) const {
     auto& p=*impl_;
 #ifdef CGMLI_ENABLE_CUDA_ORB
@@ -109,6 +119,7 @@ std::vector<Vec> HierarchicalHashMap::points(size_t maximum,bool centers) const 
         for(int j=0;j<N;++j) if(ordinal++==result.size()*count/limit) result.push_back(centers?n.mean:n.samples[j].point);}
     return result;
 }
+// 保留已申请内存，清零哈希状态、节点有效状态及计数；旧样本内存不可再视为有效地图。
 void HierarchicalHashMap::clear() {
     auto& p=*impl_;
 #ifdef CGMLI_ENABLE_CUDA_ORB

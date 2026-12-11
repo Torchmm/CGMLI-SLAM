@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 与具体显示后端无关的绘图数据和 Output 接口。
+ * FeatureFrame、FeatureDebugData、LidarDebugData、VisualizationData 用副本跨线程传递。
+ * 读这一层可区分原始检测点、候选匹配、保留轨迹、后端地图点和轨迹发布。
+ */
 
 #ifndef INCLUDE_CGMLI_VIOVISUALIZER_HPP_
 #define INCLUDE_CGMLI_VIOVISUALIZER_HPP_
@@ -110,6 +116,7 @@ class ViVisualizer {
     std::map<uint64_t,TrackLifecycle> trackLifecycles;
   };
   /// The visualization worker calls each output with the same immutable snapshot.
+  // 输出后端的抽象边界：绘图数据由流水线准备，具体窗口/ROS 发布在实现类完成。
   class Output {
    public:
     virtual ~Output() = default;

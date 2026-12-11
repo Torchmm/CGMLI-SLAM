@@ -1,3 +1,8 @@
+/**
+ * 【中文阅读导航】
+ * 可视化输出的 ROS 消息适配，消费已准备的数据而非优化图内部可变缓冲。
+ * 发布轨迹、点云等只改变展示形式，不构成新的优化约束或回环测量。
+ */
 #include "RosVisualizationOutput.hpp"
 
 #include <sensor_msgs/point_cloud2_iterator.hpp>
@@ -25,6 +30,7 @@ RosVisualizationOutput::RosVisualizationOutput(rclcpp::Node& node, const std::st
         lidarMatches_?lidarMatches_->get_topic_name():"disabled");
 }
 
+// 根据接受状态发布里程计/TF及配置的绘图结果，消息时间取数据时间，不以显示墙钟替代。
 void RosVisualizationOutput::present(const ViVisualizer::VisualizationData& data) {
     if (!data.timestamp || !rclcpp::ok()) return;
     constexpr uint64_t nsPerSecond = 1000000000ULL;
@@ -60,6 +66,7 @@ void RosVisualizationOutput::present(const ViVisualizer::VisualizationData& data
     if (data.lidarDebug) publishLidar(msg,*data.lidarDebug);
 }
 
+// 将已准备地图点转为 ROS 展示消息；不进行三角化、NIS 或地图融合。
 void RosVisualizationOutput::publishMap(const nav_msgs::msg::Odometry& odometry, const MapPointVector& points) {
     sensor_msgs::msg::PointCloud2 cloud;
     cloud.header = odometry.header;
@@ -91,6 +98,7 @@ void RosVisualizationOutput::publishMap(const nav_msgs::msg::Odometry& odometry,
     map_->publish(cloud);
 }
 
+// 把地图和匹配诊断转为 ROS 点云/标记，颜色和 marker 身份只服务展示。
 void RosVisualizationOutput::publishLidar(const nav_msgs::msg::Odometry& odometry,
     const ViVisualizer::LidarDebugData& data) {
     auto header=odometry.header;

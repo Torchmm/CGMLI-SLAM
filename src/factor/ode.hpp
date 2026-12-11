@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：ode.hpp
+ * IMU 旋转积分使用的 sinc 数值工具；一般角度用 sin(x)/x，零附近用偶次泰勒展开避免除零和精度损失。
+ * 此工具只返回无量纲标量，不决定机体/传感器坐标或流形扰动方向。
+ */
 
 #ifndef INCLUDE_CGMLI_CERES_ODE_ODE_HPP_
 #define INCLUDE_CGMLI_CERES_ODE_ODE_HPP_

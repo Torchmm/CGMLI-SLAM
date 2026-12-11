@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：BackendProblem.hpp
+ * 优化与边缘化共用的 Ceres 桥接层，集中处理块注册、共享对象所有权、先验注册和评估缓存。
+ * 图持有数值及 cost/loss/manifold，临时 Problem 仅借用；Problem 存活期间不得改变参数缓冲区地址。
+ * 非线性求解可尊重 constant，边缘化仍保留这些变量的导数；历史先验不再次套鲁棒核。
+ */
 #pragma once
 // Internal Ceres bridge shared by nonlinear optimization and marginalization.
 #include "MarginalizationPrior.hpp"
@@ -63,6 +69,8 @@ namespace cgmli {
             private:
                 const ::ceres::CostFunction* cost_; EvaluationCounters& counters_;
             };
+            // 成本函数、鲁棒核和流形由图/共享指针拥有，临时 Problem 不取得删除责任。
+            // 这使事务副本和多次求解可共享不可变测量对象，避免 Problem 析构破坏另一图的引用。
             inline ::ceres::Problem::Options problemOptions() {
                 // Graph records/shared_ptrs own these objects across solves and checkpoints. Default
                 // Ceres ownership would delete shared costs/manifolds when a temporary Problem dies.
@@ -97,6 +105,8 @@ namespace cgmli {
                 for (const auto& k : graph.prior->keys()) p.push_back(graph.blocks.at(k).value.data());
                 return problem.AddResidualBlock(profiled?profiled:graph.prior.get(), nullptr, p);
             }
+            // 成员销毁按声明逆序执行：problem 先于适配器、缓存与计数器析构，
+            // 保证 Ceres 仍借用的对象不会先释放；整个工作区不能比图参数缓冲区活得更久。
             struct SolveWorkspace {
                 std::array<EvaluationCounters,5> counters;
                 VisualEvaluationCache visualCache;

@@ -1,3 +1,12 @@
+/*
+ * 中文阅读导引：
+ * ORB 提取核心：灰度/掩膜金字塔 → 分层网格 FAST 候选 → 几何支持检查 → 图像格与球面方位均衡 → 256 bit 描述。
+ * 默认 GravityCameraAware+SparseBox 通过相机投影雅可比把参考切平面采样映到实际图像，并按相机坐标重力定向；重力极点改用纹理方向。
+ * 静态 LUT 和掩膜缓存依赖固定标定，灰度积分图则必须逐图像重建；几何候选缓存仅在一次 detectAndCompute 内复用。
+ * 公开关键点坐标为原图像素，内部采样为所在 octave 像素，映射需包含 OpenCV 半像素约定及尺寸取整后的 x/y 比例。
+ * CPU 是参考路径；CUDA 仅在编译和运行条件满足时接管相应计算，输出仍需与最终保留关键点行序一致。
+ */
+
 #include <visual/features/OrbFeatureExtractor.hpp>
 #include <visual/features/OrbBriefPattern.hpp>
 #include <visual/features/OrbCameraAwareSampling.hpp>
@@ -63,6 +72,8 @@ namespace cgmli {
             }
         }
 
+        // 构造时校验预算、层尺度、阈值和变形限制；绑定相机后构造不可变几何快照。
+        // 重力仍是逐帧状态，构造时不假定相机姿态。
         OrbFeatureExtractor::OrbFeatureExtractor(std::shared_ptr<const cameras::CameraBase> camera,
             const OrbExtractorOptions& options)
             : camera_(std::move(camera)), options_(options) {
@@ -124,6 +135,8 @@ namespace cgmli {
 #endif
         }
 
+        // 标定阶段一次遍历像素：反投影归一成 bearing，再求投影雅可比并检查回投误差。
+        // 有效 LUT 是独立零初始化快照，非法像素不会携带未定义雅可比进入采样。
         void OrbFeatureExtractor::initialiseGeometry() {
             virtualFocalLength_ = options_.virtualFocalLength;
             if (isCameraAware() && virtualFocalLength_ == 0) {
@@ -174,6 +187,7 @@ namespace cgmli {
             gravityCamera_.setZero(); hasGravity_ = false;
         }
 
+        // 亚像素位置对四邻域 bearing/J 双线性插值，要求四角全部有效，再归一方向。
         bool OrbFeatureExtractor::geometryAt(const cv::Point2f& pixel, Eigen::Vector3d& bearing,
             Eigen::Matrix<double, 2, 3>& jacobian) const {
             if (geometryValidMask_.empty() || !std::isfinite(pixel.x) || !std::isfinite(pixel.y) ||
@@ -199,6 +213,8 @@ namespace cgmli {
             bool& gravityAligned) const {
             return samplingWarpImpl(keypoint,warp,gravityAligned,nullptr);
         }
+        // 先建立与重力垂直的切向基，再通过投影 J 映成二维采样 warp。
+        // 重力极点时 camera-aware 建立中性图像 x 基，后续用局部纹理补方向；最后用奇异值限制伸展和条件数。
         bool OrbFeatureExtractor::samplingWarpImpl(const cv::KeyPoint& keypoint,Eigen::Matrix2d& warp,
             bool& gravityAligned,Eigen::Vector3d* outputBearing) const {
             warp.setIdentity(); gravityAligned = false;
@@ -286,6 +302,8 @@ namespace cgmli {
             return mask;
         }
 
+        // 根据原图尺寸与名义 scaleFactor 计算取整后的每层宽高，同时保留实际 x/y 缩放。
+        // 图像太小时不继续检测该层，但公开 samplingWarp 所需的层变换仍保留。
         void OrbFeatureExtractor::initialiseLevels(const cv::Size& size) {
             if(pyramidBaseSize_==size && !levelSizes_.empty()) return;
             pyramidBaseSize_=size; levelSizes_.clear(); levelScales_.clear(); levelBaseX_.clear(); levelBaseY_.clear();
@@ -304,6 +322,8 @@ namespace cgmli {
             fastScoreScratch_.resize(levelSizes_.size());
             geometryMemoIndexScratch_.resize(levelSizes_.size());
         }
+        // 每层有效像素必须完整继承缩放插值的有效支持；安全掩膜与采样无效积分图用途不同。
+        // 相机感知模式按真实变形 patch 查支持，避免固定大腐蚀误删压缩后的合法 patch。
         void OrbFeatureExtractor::buildMasks(const cv::Mat& baseMask,Pyramid& pyramid) const {
             // Camera-aware descriptors validate their actual warped support separately.
             // A fixed 25px erosion would discard valid compressed patches near mask edges.
@@ -338,6 +358,7 @@ namespace cgmli {
                 previousMask = levelMask;
             }
         }
+        // 只依赖标定有效域与层尺寸的启动准备；不读取当帧图像，也不消费重力或产生特征。
         void OrbFeatureExtractor::prepareStaticCaches() {
             if(cameraValidMask_.empty()) throw std::logic_error("ORB startup preparation requires a calibrated camera");
             initialiseLevels(cameraValidMask_.size());
@@ -384,6 +405,8 @@ namespace cgmli {
             } catch(const detail::OrbCudaError& error) { disableCuda(error.what()); }
         }
 #endif
+        // 逐层生成当帧灰度图像；无外部 mask 时复用静态有效域缓存，有外部 mask 时走本次掩膜合并路径。
+        // 缓存命中仅意味着几何/掩膜可复用，图像像素仍必须刷新。
         void OrbFeatureExtractor::buildPyramid(const cv::Mat& gray,cv::InputArray externalMask,Pyramid& pyramid) {
             initialiseLevels(gray.size()); pyramid={};
             const bool reusable=externalMask.empty();
@@ -412,6 +435,7 @@ namespace cgmli {
             }
         }
 
+        // 按层尺度分配全局特征预算，整数化余量按确定顺序补足，使总数仍受 maxFeatures 约束。
         std::vector<int> OrbFeatureExtractor::levelBudgets(int count) const {
             if (count == 0) return {};
             std::vector<int> budgets(count, 0);
@@ -450,6 +474,8 @@ namespace cgmli {
             return z * options_.azimuthBins + a;
         }
 
+        // 标准方向用圆形 patch 内灰度质心的一阶矩 atan2 计算，结果单位为度。
+        // camera-aware 重力极点的方向改在参考平面估计，不直接复用该图像质心角。
         float OrbFeatureExtractor::orientation(const cv::Mat& image, const cv::Point2f& pixel) const {
             const int cx = cvRound(pixel.x), cy = cvRound(pixel.y);
             double momentX = 0, momentY = 0;
@@ -464,6 +490,7 @@ namespace cgmli {
             return cv::fastAtan2(static_cast<float>(momentY), static_cast<float>(momentX));
         }
 
+        // 层坐标回原图使用像素中心映射，含 +0.5/-0.5；不能只乘名义 scaleFactor^octave。
         cv::Point2f OrbFeatureExtractor::levelToBase(const cv::Point2f& pixel, int octave) const {
             const double scale = levelScales_.at(size_t(octave));
             if (options_.descriptorMode == OrbExtractorOptions::DescriptorMode::Standard)
@@ -473,6 +500,7 @@ namespace cgmli {
             return cv::Point2f(static_cast<float>((pixel.x + 0.5) * sx - 0.5),
                 static_cast<float>((pixel.y + 0.5) * sy - 0.5));
         }
+        // 原图回层坐标是同一半像素映射的逆，使用取整层尺寸导出的 x/y 比率。
         cv::Point2f OrbFeatureExtractor::baseToLevel(const cv::Point2f& pixel, int octave) const {
             const double scale = levelScales_.at(size_t(octave));
             if (options_.descriptorMode == OrbExtractorOptions::DescriptorMode::Standard)
@@ -482,6 +510,8 @@ namespace cgmli {
                 static_cast<float>((pixel.y + 0.5) / sy - 0.5));
         }
 
+        // 检测主过程：每层 FAST 网格 → 高阈值强响应优先 → 几何失败补候选/低阈值补覆盖 → 球面与图像格均衡。
+        // 不能在几何验证前直接截断到最终预算，否则畸变区域拒绝会吞掉目标特征数量。
         void OrbFeatureExtractor::detectImpl(const Pyramid& pyramid,std::vector<cv::KeyPoint>& keypoints,
             std::vector<KeypointGeometry>& retainedGeometry) {
             const auto milliseconds=[](const auto& start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
@@ -502,6 +532,8 @@ namespace cgmli {
                 if(!cv::countNonZero(pyramid.cellMasks[level])) {
                     lastTiming_.emptyMaskCells+=size_t(cellCount); continue;
                 }
+                // 每层目标先换成单细格可用配额，上限 maxFeaturesPerCell 独立于候选池 candidatesPerCell。
+                // 候选池较大是为几何拒绝和全局均衡留余量，不代表全部会输出。
                 const int targetPerCell = std::min(options_.maxFeaturesPerCell,
                     std::max(1, budgets[level] / cellCount + (budgets[level] % cellCount != 0)));
                 const float scale = static_cast<float>(levelScales_[level]);
@@ -517,6 +549,7 @@ namespace cgmli {
                 auto& geometryMemo=geometryMemoScratch_; geometryMemo.clear();
                 auto& memoIndices=geometryMemoIndexScratch_[level];
                 if(options_.adaptiveGeometryCandidates) { memoIndices.create(imageSize,CV_32SC1); memoIndices.setTo(-1); }
+                // 自适应模式先只取少量几何有效候选，层容量不足时再倍增至原候选上限；关闭自适应时直接使用全上限参考路径。
                 int geometryQuota=options_.adaptiveGeometryCandidates?std::min(options_.candidatesPerCell,std::max(2,targetPerCell)):options_.candidatesPerCell;
 #ifdef CGMLI_ENABLE_CUDA_ORB
                 if(pyramid.cuda) {
@@ -543,6 +576,8 @@ namespace cgmli {
                     // on textured regions. Cell-local NMS remains the reference.
                     const auto rawStarted=std::chrono::steady_clock::now();
                     rawFastScratch_.clear();
+                    // 共享全层 NMS 之后，格边缘仍需原始 FAST 分数恢复格内 NMS。
+                    // 仅扫描带 3px 环形支持的边界条带可减少 raw 扫描工作，交叉条带重复点随后去重。
                     if(options_.boundaryFast) {
                         // Only borders (and their immediate neighbours) require raw
                         // scores. Each strip includes the FAST circle's 3px halo.
@@ -574,6 +609,7 @@ namespace cgmli {
                     lastTiming_.fastNmsScanMs+=milliseconds(nmsStarted);
                     ++lastTiming_.fastCalls;
                     const auto boundaryStarted=std::chrono::steady_clock::now();
+                    // 只缓存格边缘及相邻位置的原始分数；内部点可直接使用全层 NMS 结果，边界点必须重新按格内邻域判断。
                     size_t uniqueBoundary=0;
                     for(const auto point:rawFastScratch_) {
                         const int x=cvRound(point.pt.x),y=cvRound(point.pt.y);
@@ -627,6 +663,7 @@ namespace cgmli {
                 // EVERY fine cell, then spend low-threshold work on coverage gaps.
                 const int coarseCols=std::min(cols,std::max(1,int(std::ceil(std::sqrt(double(budgets[level])*width/height)))));
                 const int coarseRows=std::min(rows,std::max(1,(budgets[level]+coarseCols-1)/coarseCols));
+                // 低阈值调用预算按最终层配额定义的粗格覆盖分配；细格仍保留高阈值全扫描。
                 std::vector<size_t> coarseSupport(size_t(coarseCols)*coarseRows,0);
                 const auto region=[&](int row,int col) {
                     const int x=std::min(coarseCols-1,int((col+0.5)*coarseCols/cols));
@@ -640,6 +677,7 @@ namespace cgmli {
                 if(retainedPixels.size()<size_t(cellCount)) retainedPixels.resize(size_t(cellCount));
                 for(auto& cell:retainedPixels) cell.clear();
                 size_t selectableCapacity=0;
+                // 细格处理可被高阈值、低阈值及扩容轮重复调用；retainedPixels 防止重复入池，memo 同时记成功与失败。
                 const auto processCell=[&](int row,int col,bool lowOnly,bool expanding=false) {
                     // Cached from the actual safe mask, including external-mask paths.
                     // No admissible center means neither threshold can yield a feature.
@@ -648,6 +686,8 @@ namespace cgmli {
                         std::min(options_.cellSize, width - col * options_.cellSize),
                         std::min(options_.cellSize, height - row * options_.cellSize));
                     const cv::Rect roi(core.x - 3, core.y - 3, core.width + 6, core.height + 6);
+                    // 候选响应排序不依赖几何结果；按强到弱逐点验证直到取得 geometryQuota 个有效候选。
+                    // CPU ROI 坐标需加 roi 偏移，整层共享与设备候选已经处于层坐标，不能重复加偏移。
                     auto localCandidates = [&](int threshold,int& geometricallyValid) -> const std::vector<Candidate>& {
                         auto& points=fastScratch; points.clear(); auto& valid=validCandidateScratch_; valid.clear();
                         valid.reserve(size_t(options_.candidatesPerCell));
@@ -685,6 +725,8 @@ namespace cgmli {
                             if(!pyramid.cuda && !sharedCandidates) point.pt += cv::Point2f(static_cast<float>(roi.x), static_cast<float>(roi.y));
                             if (point.pt.x < core.x || point.pt.x >= core.x + core.width ||
                                 point.pt.y < core.y || point.pt.y >= core.y + core.height || !safePoint(mask, point.pt)) continue;
+                            // 同一层同像素的几何判定在本次检测中只算一次，低阈值与扩容轮重复访问可直接复用。
+                            // 缓存失败也有意义，可避免反复在掩膜边缘构造无效 patch。
                             int memoIndex=-1;
                             if(options_.adaptiveGeometryCandidates) {
                                 int& index=memoIndices.at<int>(cvRound(point.pt.y),cvRound(point.pt.x));
@@ -715,6 +757,7 @@ namespace cgmli {
                                 if (!samplingWarpImpl(base, warp, aligned,&ray)) continue;
                                 // A pole's texture rotation is not known until its patch is rectified.
                                 // Enclose all possible rotations so unusable candidates do not consume quotas.
+                                // 极点方向尚未知，先以任意旋转包围支持检查；否则一个后来会出界的 patch 可能提前耗掉检测配额。
                                 const bool pole = isCameraAware() && !aligned;
                                 const Eigen::Vector2d centre(point.pt.x, point.pt.y);
                                 if (options_.samplingMode == OrbExtractorOptions::SamplingMode::SparseBox) {
@@ -782,6 +825,8 @@ namespace cgmli {
                 // Replenish high-threshold batches before spending low-threshold
                 // work merely because the first small batch underestimated capacity.
                 // Never truncate to the final 800 points before geometry validation.
+                // 先扩大已扫描高阈值点中的有效候选池，仍短缺时才增加低阈值工作。
+                // 扩容只补充未入池像素，保留先前确定的身份和排序。
                 while(options_.adaptiveGeometryCandidates && selectableCapacity<size_t(budgets[level]) && geometryQuota<options_.candidatesPerCell) {
                     geometryQuota=std::min(options_.candidatesPerCell,2*geometryQuota); ++lastTiming_.geometryExpansionRounds;
                     for(int row=0;row<rows;++row) for(int col=0;col<cols;++col) processCell(row,col,false,true);
@@ -793,8 +838,11 @@ namespace cgmli {
                     if(!attempted[i]) { processCell(int(deferred[i])/cols,int(deferred[i])%cols,true); attempted[i]=1; }
                 for(auto value:attempted) if(!value) ++lastTiming_.budgetSkippedCells;
                 const auto balanceStarted=std::chrono::steady_clock::now();
+                // 分布均衡优先低负载球面方向与图像网格，再按响应择优；分组堆只保留等负载组的最强代表。
                 std::vector<int> cellOccupancy(cols * rows, 0);
                 struct Ranked { int index,binLoad,cellLoad; };
+                // 堆排序键依次是球面格负载、图像格负载、响应及稳定索引。
+                // binOccupancy 跨层保留，cellOccupancy 每层重置，因此方向均衡是全金字塔累计的。
                 const auto worse=[&](const Ranked& a,const Ranked& b) {
                     if(a.binLoad!=b.binLoad) return a.binLoad>b.binLoad;
                     if(a.cellLoad!=b.cellLoad) return a.cellLoad>b.cellLoad;
@@ -835,6 +883,7 @@ namespace cgmli {
                     // Occupancy only increases: old heap keys are lower bounds.
                     // Refresh stale heads lazily, preserving the original global
                     // bin/cell/response ordering without rescanning every candidate.
+                    // 堆内负载快照可能过时，但负载只增不减；弹出时更新旧键再入堆，直到拿到真实最小键。
                     while(!ranking.empty()) {
                         auto head=ranking.top(); ranking.pop(); const auto& c=candidates[head.index];
                         if(cellOccupancy[c.cell]>=options_.maxFeaturesPerCell) continue;
@@ -852,6 +901,7 @@ namespace cgmli {
                     auto point = selectedCandidate.keypoint;
                     if (options_.descriptorMode == OrbExtractorOptions::DescriptorMode::Standard)
                         point.angle = orientation(image, baseToLevel(point.pt, static_cast<int>(level)));
+                    // 最终检测关键点与 retainedGeometry 同序追加，使联合描述时可按行复用 warp、层坐标和球面格。
                     keypoints.push_back(point);
                     retainedGeometry.push_back(selectedCandidate.geometry);
                 }
@@ -859,6 +909,8 @@ namespace cgmli {
             }
         }
 
+        // 描述先再次验证层/中心/几何，再同步压缩关键点和描述子行。
+        // 一次 detectAndCompute 可复用刚检测的 warp，分开的 detect/compute 不持久复用当帧几何。
         void OrbFeatureExtractor::computeImpl(const cv::Mat& gray,const Pyramid& pyramid,
             std::vector<cv::KeyPoint>& keypoints,cv::OutputArray descriptors,
             const std::vector<KeypointGeometry>* detectedGeometry) {
@@ -892,6 +944,7 @@ namespace cgmli {
                 geometry.push_back(prepared);
             }
             keypoints.swap(valid);
+            // 没有合法描述点时释放输出，不留下上一帧描述子；下游允许某个相机零特征但要求总束仍有可用点。
             if (keypoints.empty()) { descriptors.release(); return; }
 #ifdef CGMLI_ENABLE_CUDA_ORB
             if(pyramid.cuda) { computeCuda(pyramid,keypoints,descriptors,geometry); return; }
@@ -912,6 +965,8 @@ namespace cgmli {
                     const cv::Mat& integral = invalidIntegral[point.octave];
                     if (options_.samplingMode == OrbExtractorOptions::SamplingMode::SparseBox) {
                         if (!detail::sparseSupportValid(image.size(), integral, centre, warp)) continue;
+                        // 默认稀疏路径只建所需层灰度积分图，采 375 个去重位置生成 256 bit；无需每点分配矫正图块。
+                        // 重力极点先在参考平面估计纹理角，旋转 warp 后重新验证支持范围。
                         cv::Mat& intensities = intensityScratch_[size_t(point.octave)];
                         if (!intensityReady[point.octave]) {
                             const bool compact=options_.compactGrayIntegral && image.total()<=size_t(std::numeric_limits<int>::max()/255);
@@ -940,6 +995,8 @@ namespace cgmli {
                         // Resample from the source, avoiding a second interpolation of the first tile.
                         if (!detail::rectifyPatch(image, integral, centre, warp, patch)) continue;
                     }
+                    // 可选高斯参考路径先在参考平面重采样整块，再平滑与按整数采样表比较。
+                    // 重力极点重新旋转 warp 后从原图再采样，避免在旧矫正块上二次插值。
                     detail::smoothRectifiedPatch(patch, filtered);
                     const int samplingScale = detail::patchSamplingScale(filtered);
                     const int patchCentre = detail::kOrbTileRadius * samplingScale;
@@ -970,6 +1027,8 @@ namespace cgmli {
         }
 
 #ifdef CGMLI_ENABLE_CUDA_ORB
+        // CPU 先检查每 patch 支持范围，GPU describe 返回逐项 valid；压缩时同步移动 keypoint 和 descriptor 行。
+        // 设备行视图采用同序压缩索引，与 CPU 最终保留行保持一致。
         void OrbFeatureExtractor::computeCuda(const Pyramid& pyramid,std::vector<cv::KeyPoint>& keypoints,
             cv::OutputArray descriptors,const std::vector<KeypointGeometry>& geometry) {
             std::vector<detail::OrbCudaPatch> patches;
@@ -1018,6 +1077,8 @@ namespace cgmli {
         void OrbFeatureExtractor::compute(cv::InputArray image, std::vector<cv::KeyPoint>& keypoints, cv::OutputArray descriptors) {
             detectAndCompute(image, cv::noArray(), keypoints, descriptors, true);
         }
+        // 联合入口共享当帧金字塔与候选几何；有外部关键点时跳过检测但仍允许描述筛掉不合法点。
+        // CUDA 失败的回退和 timing 清理在此集中管理，调用方以最终行序为准。
         void OrbFeatureExtractor::detectAndCompute(cv::InputArray image, cv::InputArray mask,
             std::vector<cv::KeyPoint>& keypoints, cv::OutputArray descriptors,
             bool useProvidedKeypoints) {
@@ -1030,10 +1091,13 @@ namespace cgmli {
                 throw std::logic_error("Set ORB camera gravity before detecting/describing each frame");
             Pyramid pyramid; std::vector<KeypointGeometry> geometry;
 #ifdef CGMLI_ENABLE_CUDA_ORB
+            // GPU 快路径要求 camera-aware、无外部 mask 且图像尺寸与标定一致；仍需逐帧设置重力。
+            // 只有设备描述阶段可使用设备图像，pyramid.images 的 Mat 槽本身不持有 GPU 像素视图。
             if(options_.useCuda && isCameraAware() && mask.empty() && gray.size()==cameraValidMask_.size()) {
                 const bool cacheHit=staticMasksReady_;
                 prepareStaticCaches();
                 if(cuda_) {
+                    // GPU 使用局部 working 关键点，完整成功后 swap 发布；发生 OrbCudaError 时禁用设备路径并回到 CPU 流程。
                     auto working=useProvidedKeypoints?keypoints:std::vector<cv::KeyPoint>{};
                     try {
                         pyramid.cuda=cuda_.get();
@@ -1079,6 +1143,7 @@ namespace cgmli {
             lastTiming_.descriptorMs=milliseconds(descriptorStarted);
         }
 
+        // 统计返回关键点按层、图像格与球面格的占用，不参与检测选择，也不作为前端 tracking coverage 的验收值。
         OrbDistribution OrbFeatureExtractor::distribution(const std::vector<cv::KeyPoint>& keypoints) const {
             OrbDistribution result; result.perLevel.resize(options_.pyramidLevels, 0);
             result.directionBins.resize(options_.balanceBearings ? options_.azimuthBins * options_.zBins : 1, 0);

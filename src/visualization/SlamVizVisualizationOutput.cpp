@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 桌面 SlamViz 流适配器。
+ * 把已接受轨迹、当前图像和 LiDAR 调试数据编码为独立流；sensor 时间用于对齐展示。
+ * publishTrajectory 使用替换语义更新历史，不能从 UI 点数推断后端有效因子数。
+ */
 #include "visualization/SlamVizVisualizationOutput.hpp"
 
 #include <glog/logging.h>
@@ -16,6 +22,7 @@ struct CloudPoint {
 static_assert(offsetof(CloudPoint,r)==12 && offsetof(CloudPoint,b)==14, "SlamViz XYZRGB layout");
 using Cloud = std::vector<CloudPoint>;
 
+// 按模式决定注册的流种类；VIO 不需要把未参与估计的原始 LiDAR 扫描伪装成地图。
 slamviz::Options options(SlamMode mode,bool window) {
     slamviz::Options result;
     result.window=window;
@@ -29,6 +36,7 @@ slamviz::Header header(slamviz::StreamId id, slamviz::Timestamp time) {
 
 slamviz::Vec3 vec(const Eigen::Vector3d& v) { return {v.x(),v.y(),v.z()}; }
 
+// 显式转换 Eigen 四元数到显示接口字段，避免把构造/存储顺序误认为相同。
 slamviz::Quaternion rotation(const Eigen::Quaterniond& q) {
     return {q.x(),q.y(),q.z(),q.w()};
 }
@@ -91,6 +99,7 @@ SlamVizVisualizationOutput::SlamVizVisualizationOutput(ViParameters& parameters,
         <<" camera_track_streams="<<cameras<<" lidar_clouds="<<showLidar_;
 }
 
+// 集中注册流及空间/图像布局；流 ID 属于 viewer 生命周期，不是状态或地标 ID。
 slamviz::StreamId SlamVizVisualizationOutput::stream(slamviz::StreamKind kind, const std::string& name,
     const std::vector<slamviz::Channel>& channels) {
     slamviz::StreamId id{};
@@ -99,6 +108,7 @@ slamviz::StreamId SlamVizVisualizationOutput::stream(slamviz::StreamKind kind, c
     return id;
 }
 
+// 统一处理显示提交结果；输出不可用不会构造任何新测量或替换后端验收结果。
 bool SlamVizVisualizationOutput::submitted(slamviz::Result result) {
     if(result==slamviz::Result::invalid && !warned_) {
         warned_=true;
@@ -107,6 +117,7 @@ bool SlamVizVisualizationOutput::submitted(slamviz::Result result) {
     return result==slamviz::Result::ok;
 }
 
+// 将 OpenCV 图像包装成显示图像，通道/步长必须匹配，调用方保持本次提交期间数据有效。
 void SlamVizVisualizationOutput::publishImage(slamviz::Timestamp stamp, const std::string& name,
     const cv::Mat& image) {
     if(image.empty() || (image.type()!=CV_8UC1 && image.type()!=CV_8UC3)) return;
@@ -121,6 +132,7 @@ void SlamVizVisualizationOutput::publishImage(slamviz::Timestamp stamp, const st
         it->second.lastStamp=stamp;
 }
 
+// 将候选、内点/外点、地图和平面等各层数据分别编码，不混成一个“全部有效”的点云。
 void SlamVizVisualizationOutput::publishLidar(const ViVisualizer::LidarDebugData& data,
     slamviz::Timestamp stamp, slamviz::State& state) {
     if(data.map && data.map!=lastMap_) {
@@ -189,6 +201,7 @@ void SlamVizVisualizationOutput::publishLidar(const ViVisualizer::LidarDebugData
     }
 }
 
+// 将同一接受时刻的数据发到对应流，轨迹替换与图像更新独立进行，UI 不参与状态验收。
 void SlamVizVisualizationOutput::present(const ViVisualizer::VisualizationData& data) {
     if(!data.timestamp) return;
     const auto stamp=static_cast<slamviz::Timestamp>(data.timestamp->toNSec());

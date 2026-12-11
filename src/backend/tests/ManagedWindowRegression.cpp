@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <cstdlib>
 
 using namespace cgmli;
 using namespace cgmli::backend;
@@ -1482,7 +1483,23 @@ void vinsKeyframeAnchorsAndSecondNew() {
         require(window.valid(error),"keyframe policy leaves coherent graph");
     }
 }
-void vinsDepthMigrationKeepsMatureTrack() {
+void vinsDepthMigrationKeepsMatureTrack(bool newest=false) {
+    struct Preference {
+        std::string previous;bool existed=false;
+        static void set(const char* value) {
+#ifdef _WIN32
+            _putenv_s("CGMLI_ABLATION_NEWEST_MIGRATION_ANCHOR",value);
+#else
+            if(*value)setenv("CGMLI_ABLATION_NEWEST_MIGRATION_ANCHOR",value,1);
+            else unsetenv("CGMLI_ABLATION_NEWEST_MIGRATION_ANCHOR");
+#endif
+        }
+        explicit Preference(bool newest) {
+            const char* p=std::getenv("CGMLI_ABLATION_NEWEST_MIGRATION_ANCHOR");
+            if(p){existed=true;previous=p;}set(newest?"1":"0");
+        }
+        ~Preference(){set(existed?previous.c_str():"");}
+    } preference(newest);
     Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
     FixedLagBackend backend(options);initialize(backend,f);std::string error;
     for(uint64_t i=1;i<=3;++i) {append(backend,f,i);poseConstraints(backend,StateId(i));}
@@ -1495,7 +1512,7 @@ void vinsDepthMigrationKeepsMatureTrack() {
     const auto point=backend.window().landmark(LandmarkId(1));
     require(point&&point->metadata.initialized&&point->pointWorld,
         "VINS migration keeps a supported mature depth instead of demoting it to a seed");
-    require(point->metadata.anchor==KeypointIdentifier(2,0,0)
+    require(point->metadata.anchor==KeypointIdentifier(newest?3:2,newest?1:0,0)
         &&(point->pointWorld.value()-f.points[0]).norm()<2e-5,"migrated geometry uses the first surviving measured ray");
     const auto& graph=backend.window().graph();
     require(!graph.blocks.count(BlockKey::pose(StateId(1)))&&!graph.blocks.count(BlockKey::speedBias(StateId(1)))
@@ -1503,7 +1520,8 @@ void vinsDepthMigrationKeepsMatureTrack() {
     require(graph.prior&&std::none_of(graph.prior->keys().begin(),graph.prior->keys().end(),
         [](BlockKey key){return key.kind==BlockKind::Landmark;}),"old depth is eliminated rather than transported into the new prior");
     const auto view=backend.window().landmarks().find({3,1,0});
-    require(view&&view->use==ObservationUse::LiveFactor&&view->factorId!=oldFactor&&!graph.factors.count(oldFactor)
+    const auto rebuiltView=backend.window().landmarks().find(newest?KeypointIdentifier(2,0,0):KeypointIdentifier(3,1,0));
+    require(view&&rebuiltView&&rebuiltView->use==ObservationUse::LiveFactor&&rebuiltView->factorId!=oldFactor&&!graph.factors.count(oldFactor)
         &&!backend.window().landmarks().consumed(view->key),"surviving observations are explicitly rebuilt with fresh cost IDs");
     require(result.marginalization->retiredLandmarks.empty()&&result.retiredVisualPoints.empty()
         &&result.marginalization->resetLandmarks.size()==1,"migrated tracks must not receive retirement receipts");
@@ -1665,6 +1683,7 @@ void vinsMigrationRejectsSingularAnchorCandidate() {
 void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& cases) {
     cases.push_back({"marginalization","vinsKeyframeAnchorsAndSecondNew",[]() { vinsKeyframeAnchorsAndSecondNew(); }});
     cases.push_back({"marginalization","vinsDepthMigrationKeepsMatureTrack",[]() { vinsDepthMigrationKeepsMatureTrack(); }});
+    cases.push_back({"marginalization","vinsMigrationNewestAnchorAblation",[]() { vinsDepthMigrationKeepsMatureTrack(true); }});
     cases.push_back({"marginalization","vinsMigrationKeepsSurvivingAnchor",[]() { vinsMigrationKeepsSurvivingAnchor(); }});
     cases.push_back({"marginalization","vinsMigrationRepeatedAndUnsupported",[]() { vinsMigrationRepeatedAndUnsupported(); }});
     cases.push_back({"marginalization","vinsMigrationSphericalTimingGeometry",[]() { vinsMigrationSphericalTimingGeometry(); }});

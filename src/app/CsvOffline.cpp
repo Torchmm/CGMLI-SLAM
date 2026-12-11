@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 图像清单与 IMU CSV 的顺序回放适配器，仅支持 VIO。
+ * CSV 时间要求整数纳秒，图像路径相对于清单目录；IMU 提前供应到图像校正时间后 20 ms。
+ * 输入耗尽后排空异步估计，再停线程与导出；不能把输入 EOF 当作最后一帧已完成。
+ */
 #include "CsvOffline.hpp"
 #include <pipeline/ThreadedSlam.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -14,6 +20,7 @@
 #include <vector>
 
 namespace {
+// 解析含引号的 CSV 字段，支持双引号转义；逗号只在引号外作为分隔。
 std::vector<std::string> fields(const std::string& line) {
     std::vector<std::string> result; std::string value; bool quoted=false;
     for(size_t i=0;i<line.size();++i) {
@@ -37,6 +44,7 @@ bool row(std::ifstream& file,std::vector<std::string>& values) {
     if(file.bad()) throw std::runtime_error("CSV input read failed");
     return false;
 }
+// 整数字符串直接转纳秒，避免大绝对时间经 double 秒往返损失低位精度。
 cgmli::Time timestamp(const std::string& text) {
     if(text.empty() || !std::all_of(text.begin(),text.end(),[](unsigned char c){return std::isdigit(c)!=0;}))
         throw std::invalid_argument("CSV timestamps must be unsigned integer nanoseconds");
@@ -59,6 +67,7 @@ cv::Mat readImage(const std::filesystem::path& path) {
 }
 }
 
+// 同一控制循环交错供应 IMU 与图像；后台求解可继续执行，但导出前必须排空未完成工作。
 int runCsvOffline(int argc,char** argv,cgmli::ViParameters& parameters,
     std::shared_ptr<cgmli::ViVisualizer::Output> visualization,const std::atomic<bool>* stop) {
     try {

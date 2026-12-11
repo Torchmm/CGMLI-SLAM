@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：BackendTypes.cpp
+ * 后端公共数据契约：逻辑参数键、参数所有权、因子生命周期、求解预算和已接受快照。
+ * StateId 代表不可随时间偏移优化而改变的物理 IMU 时刻；BlockKey 使图拷贝不依赖原缓冲区地址。
+ * T_WB 将机体系 B 映射到世界 W；IMU 偏置仍在传感器系 S，固定 T_BS 的杠杆臂由 IMU 适配层处理。
+ * 标定与重力方向是全局共享块，不随某一帧退出而删除；数值 constant 仅代表本轮冻结。
+ */
 #include "BackendTypes.hpp"
 #include "GravityDirection.hpp"
 #include <common/Parameters.hpp>
@@ -70,6 +77,7 @@ kinematics::Transformation blockPose(const ParameterBlock& p) {
     if (p.value.size()!=7) throw std::invalid_argument("pose block size must be seven");
     return kinematics::Transformation(p.value.head<3>(), Eigen::Quaterniond(p.value[6],p.value[3],p.value[4],p.value[5]));
 }
+// 跨层契约检查：验证每个块、因子参数尺寸与依赖键以及已有先验引用，防止进入 Ceres 后才发现悬空逻辑依赖。
 bool BackendGraph::valid(std::string* why) const {
     // Check shared invariants independently of a particular window selection. Pending
     // factors may lack buffers; active factors must have every ordered dependency.

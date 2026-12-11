@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 多相机关联的纯提案层：读取 Estimator 的保留窗口，在私有 MultiFrame 中整理轨迹身份，输出 VisualUpdateBatch，调用方负责原子接纳。
+ * propose 分为测量校验/历史选择、射线和描述子缓存、并行匹配、确定性归并和身份分配；triangulate 单独处理种子逆距离初始化。
+ * 同一关键点只能属于一个 landmark，同一 landmark 在同一帧同一相机只占一个槽；不同既有 ID 不静默合并。
+ * 几何使用全球面单位 bearing 与正半射线，不以相机 z>0 代替宽角相机有效域；T_WC=T_WB*T_BC。
+ * Options 的 stagedMatching 是提案内部的选择性任务扩展，区别于 Frontend 当前显式调用的 MatureMap/SeedMap/MotionStereo 三阶段。
+ */
 #include "FrontendAssociation.hpp"
 #include <backend/FrameStore.hpp>
 #include <backend/WindowVisualFactor.hpp>
@@ -16,26 +24,24 @@
 #include <sstream>
 #include <queue>
 #include <functional>
+#include <iterator>
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include <visual/features/OrbMatchCuda.hpp>
 #endif
-
 namespace cgmli {
     namespace frontend_association {
         namespace {
             using Transform = kinematics::Transformation;
             using Slot = std::tuple<LandmarkId, uint64_t, size_t>;
             using Candidate = FeatureMatchDebug;
-
             bool usablePixel(const cameras::CameraBase& camera, const Eigen::Vector2d& pixel) {
-                // CameraBase::isMasked is protected for camera implementations. Frontend
-                // clients validate through the public dimensions/mask API, including finite
-                // coordinates before any float-to-integer conversion or mask indexing.
+// CameraBase::isMasked is protected for camera implementations. Frontend
+// clients validate through the public dimensions/mask API, including finite
+// coordinates before any float-to-integer conversion or mask indexing.
                 if (!pixel.allFinite() || pixel.x() < 0 || pixel.y() < 0
                     || pixel.x() >= camera.imageWidth() || pixel.y() >= camera.imageHeight()) return false;
                 return !camera.hasMask() || camera.mask().at<uchar>(int(pixel.y()), int(pixel.x())) != 0;
             }
-
             bool bearing(const MultiFrame& frame, const KeypointIdentifier& key, Eigen::Vector3d& out) {
                 if (key.frameId != frame.id() || key.cameraIndex >= frame.numFrames()
                     || key.keypointIndex >= frame.numKeypoints(key.cameraIndex)) return false;
@@ -51,8 +57,8 @@ namespace cgmli {
                 Eigen::Vector3d ray;
                 if (!bearing(frame, key, ray)) return false;
                 const Eigen::Vector3d delta = T_WC.C().transpose() * (point - T_WC.r());
-                // Positive distance along a half-ray, NOT positive optical z. EUCM/fisheye
-                // observations in the valid rear hemisphere must remain usable.
+// Positive distance along a half-ray, NOT positive optical z. EUCM/fisheye
+// observations in the valid rear hemisphere must remain usable.
                 if (!delta.allFinite() || delta.norm() < 1e-10 || delta.dot(ray) <= 0.0) return false;
                 return std::atan2(delta.cross(ray).norm(), delta.dot(ray)) <= limit;
             }
@@ -61,8 +67,76 @@ namespace cgmli {
                 return (StateId(key.frameId) == current ? T_WB : estimator.pose(StateId(key.frameId)))
                     * estimator.extrinsics(StateId(key.frameId), key.cameraIndex);
             }
+            enum class StereoSupport { Weak, Verified, Contradictory };
+            StereoSupport stereoSupport(const Eigen::Vector3d& rayA,const Transform& T_A,
+                const Eigen::Vector3d& rayB,const Transform& T_B,const Options& options) {
+                if (!rayA.allFinite() || !rayB.allFinite() || rayA.squaredNorm()<1e-12 || rayB.squaredNorm()<1e-12)
+                    return StereoSupport::Weak;
+                const Eigen::Vector3d a=T_A.C()*rayA.normalized(), b=T_B.C()*rayB.normalized();
+                const Eigen::Vector3d delta=T_B.r()-T_A.r();
+                const double cosAngle=std::clamp(a.dot(b),-1.0,1.0);
+                const double normSquare=a.cross(b).squaredNorm();
+                if (delta.squaredNorm()<1e-16 || normSquare<std::pow(std::sin(options.minimumParallax),2))
+                    return StereoSupport::Weak;
+                const double qa=a.dot(delta), qb=b.dot(delta);
+                const double depthA=(qa-cosAngle*qb)/normSquare;
+                const double depthB=(cosAngle*qa-qb)/normSquare;
+                if (depthA<options.minimumDepth || depthB<options.minimumDepth) return StereoSupport::Contradictory;
+                if (depthA>options.maximumDepth || depthB>options.maximumDepth) return StereoSupport::Weak;
+                const auto fitsHalfRay=[&](const Eigen::Vector3d& point,const Eigen::Vector3d& unit) {
+                    return std::atan2(point.cross(unit).norm(),point.dot(unit))<=options.maximumAngularError;
+                };
+// The production inverse-range chart is anchored on a measured ray.
+                if (!fitsHalfRay(depthA*a-delta,b) || !fitsHalfRay(delta+depthB*b,a))
+                    return StereoSupport::Contradictory;
+                return StereoSupport::Verified;
+            }
+            void validateRecovery(const RecoveryMatching& r) {
+                if (r.boundedSeedSearch && (!r.sourceLimit || !r.queriesPerPair || r.candidatesPerQuery<2
+                    || !std::isfinite(r.nearDepthM) || r.nearDepthM<=0
+                    || !std::isfinite(r.farDepthM) || r.farDepthM<=r.nearDepthM
+                    || !std::isfinite(r.minimumTranslationSlackM) || r.minimumTranslationSlackM<0
+                    || !std::isfinite(r.maximumTranslationSlackM) || r.maximumTranslationSlackM<r.minimumTranslationSlackM
+                    || !std::isfinite(r.translationSlackMps) || r.translationSlackMps<0
+                    || !std::isfinite(r.rotationSlackRad) || r.rotationSlackRad<0
+                    || !std::isfinite(r.maximumEnvelopeRad) || r.maximumEnvelopeRad<=0 || r.maximumEnvelopeRad>1.57))
+                    throw std::invalid_argument("Invalid recovery seed search options");
+                if (r.retainSupportedSeeds && (!std::isfinite(r.largeCaptureGapSeconds) || r.largeCaptureGapSeconds<=0
+                    || !std::isfinite(r.maximumSeedExtensionSeconds) || r.maximumSeedExtensionSeconds<0))
+                    throw std::invalid_argument("Invalid recovery seed retention options");
+            }
         }
-
+        TrackEvidence trackEvidence(const Estimator& estimator,LandmarkId id,const Options& options) {
+            TrackEvidence out;
+            const auto& window=estimator.window();
+            const auto* metadata=window.landmarks().find(id);
+            if (!metadata) return out;
+            out.finite=metadata->initialized;
+            const auto& observations=window.landmarks().ofLandmark(id);
+            uint64_t previousEpoch=0;
+            for (auto it=observations.begin();it!=observations.end();++it) {
+                const auto& key=*it;
+                const auto state=window.epochs().find(StateId(key.frameId));
+                if (state==window.epochs().end() || state->second.visual==backend::SensorHealth::Invalid) continue;
+                if (previousEpoch!=key.frameId) {
+                    previousEpoch=key.frameId;
+                    ++out.observedEpochs;
+                    if (state->second.visual==backend::SensorHealth::Valid) ++out.validatedEpochs;
+                }
+                if (out.finite || out.consistentStereo) continue;
+                for (auto next=std::next(it); next!=observations.end() && next->frameId==key.frameId; ++next) {
+                    if (next->cameraIndex==key.cameraIndex) continue;
+                    const auto* a=window.landmarks().find(key);
+                    const auto* b=window.landmarks().find(*next);
+                    if (a && b && stereoSupport(a->bearing,estimator.extrinsics(StateId(key.frameId),key.cameraIndex),
+                        b->bearing,estimator.extrinsics(StateId(next->frameId),next->cameraIndex),options)==StereoSupport::Verified) {
+                        out.consistentStereo=true;
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
         void Options::validate() const {
             if ((searchMode!=SearchMode::Guided && searchMode!=SearchMode::Wide && searchMode!=SearchMode::Appearance)
                 || !maxSourceFrames || !maxNewLandmarks || !mapDescriptorsPerLandmark || mapDescriptorsPerLandmark > 8
@@ -88,8 +162,8 @@ namespace cgmli {
                     || input.descriptorProfile(c) != frozen.descriptorProfile(c)
                     || input.numKeypoints(c) != frozen.numKeypoints(c)) return false;
                 const auto& a = input.descriptors(c); const auto& b = frozen.descriptors(c);
-                // OpenCV clone() may collapse an empty 0x32 Mat to a default empty Mat.
-                // Empty cameras are legal in a rig; the zero keypoint count already agrees.
+// OpenCV clone() may collapse an empty 0x32 Mat to a default empty Mat.
+// Empty cameras are legal in a rig; the zero keypoint count already agrees.
                 if (a.empty() != b.empty() || (!a.empty()
                     && (a.size() != b.size() || a.type() != b.type() || cv::norm(a, b, cv::NORM_INF) != 0))) return false;
                 for (size_t i = 0; i < input.numKeypoints(c); ++i) {
@@ -113,11 +187,15 @@ namespace cgmli {
                 }
             }
         }
-        Plan propose(const Estimator& estimator, const Options& requested,const MultiFrame* descriptorSource,
+        Plan propose(const Estimator& estimator,const Options& options,const MultiFrame* descriptorSource,
             const kinematics::Transformation* currentPose) {
+            return propose(estimator,options,descriptorSource,RecoveryMatching{},currentPose);
+        }
+        Plan propose(const Estimator& estimator,const Options& requested,const MultiFrame* descriptorSource,
+            const RecoveryMatching& recovery,const kinematics::Transformation* currentPose) {
             const auto started = std::chrono::steady_clock::now();
             const auto milliseconds = [](const auto& beginning) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - beginning).count(); };
-            requested.validate(); auto options=requested;
+            requested.validate(); validateRecovery(recovery); auto options=requested;
             const bool matureOnly=options.phase==Options::Phase::MatureMap;
             const bool seedsOnly=options.phase==Options::Phase::SeedMap;
             const bool motionOnly=options.phase==Options::Phase::MotionStereo;
@@ -144,7 +222,7 @@ namespace cgmli {
             for (auto it = estimator.window().order().rbegin(); it != estimator.window().order().rend(); ++it) {
                 if (*it == currentId) continue;
                 if (estimator.window().epochs().at(*it).visual == backend::SensorHealth::Invalid) continue;
-                const auto frame = estimator.associationFrame(*it); if (!frame) continue; // IMU/LiDAR-only epochs are legal.
+                const auto frame = estimator.associationFrame(*it); if (!frame) continue;
                 if (frame->numFrames() != current->numFrames()) throw std::invalid_argument("Association rig size changed");
                 for (size_t c = 0; c < frame->numFrames(); ++c) {
                     features::OrbFrontendFeatures::validateDescriptors(*frame, c);
@@ -164,8 +242,25 @@ namespace cgmli {
                 plan.finitePoints.emplace(item.first, world);
             }
             const auto& points = plan.finitePoints;
-            // Seeds absent from every selected source are no longer useful for this
-            // association horizon. Reclaim only tracking metadata, never optimized evidence.
+            const bool recoverySearch=recovery.boundedSeedSearch && recovery.translationUncertain;
+            std::map<LandmarkId,TrackEvidence> evidence;
+            if (recoverySearch || recovery.rankSeedContinuations || recovery.retainSupportedSeeds)
+                for (const auto& item:estimator.window().landmarks().landmarks())
+                    evidence.emplace(item.first,trackEvidence(estimator,item.first,options));
+            const auto tier=[&](LandmarkId id) {
+                const auto it=evidence.find(id);
+                return it==evidence.end()?0:it->second.tier();
+            };
+            const auto secondsSince=[&](const MultiFrame& frame) {
+                return (current->timestamp()-frame.timestamp()).toSec();
+            };
+            const bool captureGap=!plan.sources.empty() && secondsSince(*plan.sources.rbegin()->second)>recovery.largeCaptureGapSeconds;
+            std::set<uint64_t> recoverySources;
+            if (recoverySearch) for (auto it=plan.sources.rbegin(); it!=plan.sources.rend()
+                && recoverySources.size()<recovery.sourceLimit; ++it) recoverySources.insert(it->first.value());
+// Seeds absent from every selected source are no longer useful for this
+// association horizon. Reclaim only tracking metadata, never optimized evidence.
+// 容量预算同时限制观测槽与轨迹槽；只有从未优化/消费的 tracking-only 种子才可在此退役回收。
             size_t observationSlots = estimator.window().remainingObservationCapacity();
             size_t landmarkSlots = estimator.window().remainingLandmarkCapacity();
             std::set<LandmarkId> retiredSeedIds;
@@ -182,14 +277,18 @@ namespace cgmli {
                         && !observation->factorId && !estimator.isObservationConsumed(key);
                 }
                 const double untrackedSeconds=double(current->timestamp().toNSec()-lastObservationNs)*1e-9;
-                const bool expired=options.seedMaxUntrackedSeconds>0 && untrackedSeconds>options.seedMaxUntrackedSeconds;
+                bool expired=options.seedMaxUntrackedSeconds>0 && untrackedSeconds>options.seedMaxUntrackedSeconds;
+                if (expired && recovery.retainSupportedSeeds && captureGap && recent && tier(item.first)>=2
+                    && untrackedSeconds<=options.seedMaxUntrackedSeconds+recovery.maximumSeedExtensionSeconds) {
+                    expired=false;
+                }
                 if ((!recent || expired) && trackingOnly) {
                     plan.batch.retiredLandmarks.push_back(item.first); ++landmarkSlots;
                     retiredSeedIds.insert(item.first); --plan.trackingSeeds;
                     if(expired) ++plan.expiredSeeds;
                     observationSlots += observations.size();
-                    // A timed-out seed can still occur in an old source image.
-                    // Clear only this private proposal, never the authoritative store.
+// A timed-out seed can still occur in an old source image.
+// Clear only this private proposal, never the authoritative store.
                     for(const auto& key:observations) {
                         auto source=plan.sources.find(StateId(key.frameId));
                         if(source!=plan.sources.end()) {
@@ -204,21 +303,27 @@ namespace cgmli {
             if(options.maxTrackingSeeds) plan.admittedTrackLimit=std::min(plan.admittedTrackLimit,
                 plan.trackingSeeds>=options.maxTrackingSeeds?size_t(0):options.maxTrackingSeeds-plan.trackingSeeds);
             plan.mapPreparationMs = milliseconds(mapStarted); const auto raysStarted = std::chrono::steady_clock::now();
+// 按帧/相机一次准备不可变数据：世界相机位姿、单位 bearing、32 字节字布局及逐点启用门。
+// 并行任务只读取这些快照，不从工作线程访问 Estimator。
             struct PreparedCamera {
                 Transform T_WC;
+                Eigen::Vector3d leverWorld;
                 features::OrbBearings bearings;
                 features::OrbWordRows words;
                 features::OrbTrainIndex trainIndex;
-                std::vector<uint8_t> queryEnabled, trainEnabled,queryPriorities;
+                std::vector<uint8_t> queryEnabled, trainEnabled,queryPriorities, evidenceTiers;
             };
             std::map<uint64_t, std::vector<PreparedCamera>> prepared;
             const auto prepare = [&](const MultiFrame& frame) {
                 auto& cameras = prepared[frame.id()]; cameras.resize(frame.numFrames());
                 const auto pose = frame.id()==currentId.value()?plan.associationPose:estimator.pose(StateId(frame.id()));
                 for (size_t c = 0; c < frame.numFrames(); ++c) {
-                    auto& value = cameras[c]; value.T_WC = pose * estimator.extrinsics(StateId(frame.id()), c);
+                    auto& value = cameras[c]; const auto extrinsics=estimator.extrinsics(StateId(frame.id()), c);
+                    value.T_WC = pose * extrinsics;
+                    if (recoverySearch) value.leverWorld=pose.C()*extrinsics.r();
                     value.bearings.resize(frame.numKeypoints(c)); value.queryEnabled.resize(frame.numKeypoints(c));
                     value.queryPriorities.resize(frame.numKeypoints(c));
+                    if (recoverySearch) value.evidenceTiers.resize(frame.numKeypoints(c));
                     value.words.resize(frame.numKeypoints(c));
                     if (frame.id() == current->id()) {
                         Eigen::VectorXd intrinsics;frame.geometry(c)->getIntrinsics(intrinsics);
@@ -234,6 +339,7 @@ namespace cgmli {
                         value.queryEnabled[k] = !consumed || observed;
                         const LandmarkId identity(frame.landmarkId(c,k));
                         value.queryPriorities[k]=identity.isInitialised()?1:0;
+                        if (recoverySearch) value.evidenceTiers[k]=uint8_t(tier(identity));
                         const auto metadata=estimator.window().landmarks().find(identity);
                         if(frame.id()!=current->id() && metadata && !metadata->initialized && !retiredSeedIds.count(identity))
                             plan.sourceSeedIds.insert(identity);
@@ -246,7 +352,13 @@ namespace cgmli {
             plan.rayPreparationMs = milliseconds(raysStarted);
             const auto& immutable = prepared;
             struct Job { const MultiFrame* source; size_t q, t; bool stereo; };
-            struct Result { std::vector<Candidate> matches; features::OrbMatchStatistics statistics; std::exception_ptr error; double guidanceMs = 0; };
+            struct Result {
+                std::vector<Candidate> matches;
+                features::OrbMatchStatistics statistics;
+                std::exception_ptr error;
+                double guidanceMs = 0;
+                bool recoveryJob=false;
+            };
             std::vector<Job> jobs;
             for (const auto& source : plan.sources) for (size_t q = 0; q < current->numFrames(); ++q)
                 for (size_t t = 0; t < current->numFrames(); ++t) jobs.push_back({ source.second.get(),q,t,false });
@@ -283,12 +395,15 @@ namespace cgmli {
                 candidates.insert(candidates.end(), result.matches.begin(), result.matches.end());
                 };
             const auto parallelFor = [&](size_t count, const auto& operation) {
+// 任务索引由 relaxed 原子递增分发；每任务只写自己的 Result 槽。主线程也参与执行，所有 worker join 后才归并异常和匹配。
                 std::atomic<size_t> next{ 0 }; std::vector<std::thread> workers;
                 const auto work = [&]() { for (;;) { const size_t i = next.fetch_add(1, std::memory_order_relaxed); if (i >= count) break; operation(i); } };
                 try { for (size_t t = 1; t < std::min(options.matchingThreads, count); ++t) workers.emplace_back(work); work(); }
                 catch (...) { for (auto& worker : workers) worker.join(); throw; }
                 for (auto& worker : workers) worker.join();
                 };
+// 成熟地图通道按 landmark 收集多个历史代表，再针对每个目标相机选视角和距离较近的代表。
+// 同身份代表共享组号，ratio 的次近邻仍须来自另一地图点。
             if ((plan.stagedUsed || matureOnly) && !seedsOnly && !motionOnly) {
                 struct Representative { KeypointIdentifier key; double score; };
                 std::map<LandmarkId, std::vector<KeypointIdentifier>> observations;
@@ -310,7 +425,7 @@ namespace cgmli {
                     const float searchRadius=options.okvisTracking
                         ?float(3+.5*(intrinsics[0]+intrinsics[1])*(options.imuPrediction?.06:.34)):options.searchRadiusPixels;
                     for (const auto& point : observations) {
-                        const auto& world = points.at(point.first); const Eigen::Vector3d pc = T_CW.C() * world + T_CW.r();
+                        const auto& world = points.at(point.first); const Eigen::Vector3d pc = appearance?Eigen::Vector3d::UnitZ().eval():Eigen::Vector3d(T_CW.C() * world + T_CW.r());
                         Eigen::Vector2d projection=Eigen::Vector2d::Zero();
                         if (!pc.allFinite() || pc.norm() < 1e-10) continue;
                         if(!appearance) {
@@ -322,27 +437,29 @@ namespace cgmli {
                                     || projection.y()>current->geometry(t)->imageHeight()+searchRadius) continue;
                             } else if(status!=cameras::ProjectionStatus::Successful || !usablePixel(*current->geometry(t),projection)) continue;
                         }
-                        const Eigen::Vector3d currentView = (world - trainCache.T_WC.r()).normalized();
+                        const Eigen::Vector3d currentView = appearance?Eigen::Vector3d::UnitZ().eval():Eigen::Vector3d((world - trainCache.T_WC.r()).normalized());
                         const Eigen::Vector3d expectedBearing = pc.normalized();
-                        const double distance = (world - trainCache.T_WC.r()).norm();
+                        const double distance = appearance?1.0:(world - trainCache.T_WC.r()).norm();
                         std::vector<Representative> representatives;
                         for (const auto& key : point.second) {
                             const auto& pose = immutable.at(key.frameId).at(key.cameraIndex).T_WC;
                             const Eigen::Vector3d delta = world - pose.r(); const double range = delta.norm();
                             if (range < 1e-10) continue;
-                            const double score = 1 - std::clamp(currentView.dot(delta / range), -1.0, 1.0) + std::abs(std::log(distance / range));
+                            const double score = appearance?0.0:1 - std::clamp(currentView.dot(delta / range), -1.0, 1.0) + std::abs(std::log(distance / range));
                             representatives.push_back({ key,score });
                         }
-                        std::sort(representatives.begin(), representatives.end(), [](const auto& a, const auto& b) {
+// 无预测按历史新近程度选代表，不依赖不可信的当前视角/距离。
+                        std::sort(representatives.begin(), representatives.end(), [appearance](const auto& a, const auto& b) {
+                            if(appearance && a.key.frameId!=b.key.frameId)return a.key.frameId>b.key.frameId;
                             return a.score != b.score ? a.score < b.score : a.key < b.key;
                             });
                         for (size_t r = 0; r < std::min(options.mapDescriptorsPerLandmark, representatives.size()); ++r) {
                             const auto& key = representatives[r].key; const auto& frame = *plan.sources.at(StateId(key.frameId));
                             auto kp = frame.keypoints(key.cameraIndex)[key.keypointIndex];
-                            // Map descriptors are synthetic queries in the TARGET
-                            // camera. Keep validation pixels inside its mask;
-                            // search centres may legitimately be outside it.
-                            kp.pt=options.okvisTracking?current->keypoints(t).front().pt:
+// Map descriptors are synthetic queries in the TARGET
+// camera. Keep validation pixels inside its mask;
+// search centres may legitimately be outside it.
+                            kp.pt=(options.okvisTracking||appearance)?current->keypoints(t).front().pt:
                                 cv::Point2f(float(projection.x()),float(projection.y()));
                             keys.push_back(kp);projections.emplace_back(float(projection.x()),float(projection.y()));
                             words.push_back(immutable.at(key.frameId).at(key.cameraIndex).words[key.keypointIndex]);
@@ -354,10 +471,10 @@ namespace cgmli {
                     features::OrbMatchGuidance guidance;
                     guidance.cudaSession=cudaMatcher;
                     if(descriptorSource) guidance.deviceTrain=descriptorSource->cudaDescriptorRows(t);
-                    // Use the projection neighborhood for descriptor ambiguity tests.
-                    // Applying the final tight angular gate here would often leave only
-                    // one neighbor and make strict ratio tests impossible. Validate the
-                    // winning finite-point bearing before claiming it below.
+// Use the projection neighborhood for descriptor ambiguity tests.
+// Applying the final tight angular gate here would often leave only
+// one neighbor and make strict ratio tests impossible. Validate the
+// winning finite-point bearing before claiming it below.
                     guidance.useSphericalGeometry = false;
                     guidance.queryCamera = current->geometry(t); guidance.trainCamera = current->geometry(t);
                     guidance.queryBearings = &rays; guidance.trainBearings = &trainCache.bearings;
@@ -384,8 +501,10 @@ namespace cgmli {
                     for (const auto& match : result.matches) mapClaimed[match.second.cameraIndex][match.second.keypointIndex] = 1;
                 }
             }
-            // Reliability is target-camera local. One weak camera must not force every
-            // other camera to repeat all historical cross-camera searches.
+// Reliability is target-camera local. One weak camera must not force every
+// other camera to repeat all historical cross-camera searches.
+// 成熟支持是否充足按目标相机分别判断，并且仅在 stagedUsed 时启用 mapReady。
+// 显式 MatureMap 阶段仍会匹配成熟点，但 stagedMatching=false 时不自动触发这些弱相机扩展门。
             std::vector<uint8_t> mapReady(current->numFrames(), 0);
             plan.stageMapMatches.resize(current->numFrames(), 0);
             for (size_t c = 0; c < mapClaimed.size(); ++c) if (current->numKeypoints(c)) {
@@ -393,6 +512,8 @@ namespace cgmli {
                 plan.stageMapMatches[c] = count;
                 mapReady[c] = plan.stagedUsed && count >= std::min<size_t>(10, options.minimumStageMatchesPerCamera);
             }
+// 普通时间/立体任务：时间匹配使用预测相对位姿，同刻 stereo 使用固定物理基线及双向重叠掩膜。
+// SeedMap 仅启用旧未初始化身份；MotionStereo 的时间通道仅同相机，立体通道允许不同相机。
             const auto collect = [&](const MultiFrame& source, size_t q, size_t t, bool stereo, Result& result) {
                 const auto guidanceStarted = std::chrono::steady_clock::now();
                 if (source.descriptors(q).empty() || current->descriptors(t).empty()) return;
@@ -408,8 +529,8 @@ namespace cgmli {
                 const auto& T_WQ = queryCache.T_WC;
                 const auto& T_WT = trainCache.T_WC;
                 guidance.T_train_query = T_WT.inverse() * T_WQ;
-                // Same-epoch stereo keeps physical rig geometry in every stage.
-                // Appearance recovery only removes uncertain temporal motion gates.
+// Same-epoch stereo keeps physical rig geometry in every stage.
+// Appearance recovery only removes uncertain temporal motion gates.
                 guidance.useSphericalGeometry=stereo || !appearance;
                 if (stereo) {
                     if (!current->hasOverlap(t, q) || !current->hasOverlap(q, t)) {
@@ -444,8 +565,8 @@ namespace cgmli {
                     Eigen::Vector2d projected;
                     if (!appearance && point != points.end()) {
                         const Eigen::Vector3d& world = point->second;
-                        // Vector3 multiplication rotates directions only in this project.
-                        // A finite map point requires the complete affine transformation.
+// Vector3 multiplication rotates directions only in this project.
+// A finite map point requires the complete affine transformation.
                         const Eigen::Vector3d pc = T_CW.C() * world + T_CW.r();
                         if (current->geometry(t)->project(pc, &projected) != cameras::ProjectionStatus::Successful
                             || !usablePixel(*current->geometry(t), projected)) {
@@ -453,6 +574,85 @@ namespace cgmli {
                         }
                         guidance.predictedTrainPixels[i] = cv::Point2f(float(projected.x()), float(projected.y()));
                     }
+                }
+                if (recoverySearch && !stereo && !appearance) {
+                    result.recoveryJob=recoverySources.count(source.id())!=0;
+                    const Eigen::Matrix3d rotation=guidance.T_train_query.C();
+                    const Eigen::Vector3d lever=T_WT.C().transpose()*(queryCache.leverWorld-trainCache.leverWorld);
+                    const double elapsed=secondsSince(source);
+                    std::vector<size_t> seedQueries;
+                    for (size_t k=0;k<guidance.queryEnabled.size();++k) if (guidance.queryEnabled[k]
+                        && queryCache.evidenceTiers[k]<3) {
+                        guidance.queryEnabled[k]=0;
+                        if (result.recoveryJob && queryCache.bearings[k].allFinite()) seedQueries.push_back(k);
+                    }
+                    const auto& queryPoints=source.keypoints(q);
+                    const auto& trainPoints=current->keypoints(t);
+                    std::sort(seedQueries.begin(),seedQueries.end(),[&](size_t a,size_t b) {
+                        if (queryCache.evidenceTiers[a]!=queryCache.evidenceTiers[b])
+                            return queryCache.evidenceTiers[a]>queryCache.evidenceTiers[b];
+                        if (queryPoints[a].response!=queryPoints[b].response)
+                            return queryPoints[a].response>queryPoints[b].response;
+                        return a<b;
+                    });
+                    if (seedQueries.size()>recovery.queriesPerPair) seedQueries.resize(recovery.queriesPerPair);
+// One matcher sees both populations. Seed masks change geometry only
+// for uninitialized rows; mature rows use the usual symmetric test.
+// Pixel prediction, Hamming, octave, ratio and reciprocal filtering
+// stay inside the existing CPU/CUDA matcher.
+                    guidance.allowedPairs=cv::Mat::zeros(int(queryPoints.size()),int(trainPoints.size()),CV_8UC1);
+                    const double baseline=guidance.T_train_query.r().stableNorm();
+                    const bool rotationOnly=baseline<=options.matcher.minimumBaseline;
+                    const Eigen::Vector3d translation=rotationOnly ? Eigen::Vector3d::Zero().eval()
+                        : (guidance.T_train_query.r()/baseline).eval();
+                    const double epipolarSine=std::sin(options.matcher.epipolarThresholdRadians);
+                    const double rotationCosine=std::cos(options.matcher.rotationThresholdRadians);
+                    std::vector<double> trainPlaneNorm(trainPoints.size());
+                    if (!rotationOnly) for (size_t k=0;k<trainPoints.size();++k)
+                        trainPlaneNorm[k]=trainCache.bearings[k].cross(translation).norm();
+                    for (size_t i=0;i<queryPoints.size();++i) if (guidance.queryEnabled[i]) {
+                        if (!queryCache.bearings[i].allFinite()) { guidance.queryEnabled[i]=0; continue; }
+                        const Eigen::Vector3d rotated=rotation*queryCache.bearings[i];
+                        const Eigen::Vector3d normal=translation.cross(rotated);
+                        const double queryPlaneNorm=normal.norm();
+                        auto* row=guidance.allowedPairs.ptr<uchar>(int(i));
+                        for (size_t j=0;j<trainPoints.size();++j) if (guidance.trainEnabled[j]
+                            && trainCache.bearings[j].allFinite()) {
+                            row[j]=rotationOnly ? rotated.dot(trainCache.bearings[j])>=rotationCosine
+                                : queryPlaneNorm>=1e-12 && trainPlaneNorm[j]>=1e-12
+                                    && std::abs(trainCache.bearings[j].dot(normal))
+                                        <=epipolarSine*std::min(queryPlaneNorm,trainPlaneNorm[j]);
+                        }
+                    }
+                    std::vector<std::pair<double,size_t>> eligible;
+                    eligible.reserve(trainPoints.size());
+                    for (const auto i:seedQueries) {
+                        const auto envelope=detail::seedSearchEnvelope(rotation*queryCache.bearings[i],lever,elapsed,recovery);
+                        eligible.clear();
+                        for (size_t j=0;j<trainPoints.size();++j) {
+                            if (!guidance.trainEnabled[j] || !trainCache.bearings[j].allFinite()) continue;
+                            if (options.matcher.maxOctaveDifference>=0 &&
+                                std::abs(static_cast<long long>(queryPoints[i].octave)-trainPoints[j].octave)
+                                    > options.matcher.maxOctaveDifference) continue;
+                            const double score=envelope.score(trainCache.bearings[j]);
+                            if (score>=-1.0) eligible.emplace_back(-score,j);
+                        }
+                        if (eligible.size()>recovery.candidatesPerQuery) {
+                            const auto limit=eligible.begin()+recovery.candidatesPerQuery;
+                            std::nth_element(eligible.begin(),limit,eligible.end());
+                            eligible.resize(recovery.candidatesPerQuery);
+                        }
+                        auto* row=guidance.allowedPairs.ptr<uchar>(int(i));
+                        for (const auto& item:eligible) row[item.second]=1;
+                        if (!eligible.empty()) {
+                            guidance.queryEnabled[i]=1;
+                        }
+                    }
+                    guidance.useSphericalGeometry=false;
+                }
+                if (std::none_of(guidance.queryEnabled.begin(),guidance.queryEnabled.end(),[](uint8_t enabled) { return enabled!=0; })) {
+                    result.guidanceMs=milliseconds(guidanceStarted);
+                    return;
                 }
                 std::vector<cv::DMatch> matches;
                 result.guidanceMs = milliseconds(guidanceStarted);
@@ -463,9 +663,9 @@ namespace cgmli {
                 for (const auto& match : matches) result.matches.push_back({ {source.id(),q,size_t(match.queryIdx)},
                     {current->id(),t,size_t(match.trainIdx)},match.distance });
                 };
-            // Workers read owned snapshots only; no worker reads or mutates the estimator.
-            // Merge in job order, then sort by the original distance/key ordering so thread
-            // scheduling cannot change track ownership or tie resolution.
+// Workers read owned snapshots only; no worker reads or mutates the estimator.
+// Merge in job order, then sort by the original distance/key ordering so thread
+// scheduling cannot change track ownership or tie resolution.
             const auto runJobs = [&](const std::vector<size_t>& indices) {
                 parallelFor(indices.size(), [&](size_t item) {
                     const auto index = indices[item];
@@ -475,6 +675,8 @@ namespace cgmli {
                 for (auto index : indices) accumulate(results[index]);
                 plan.seedJobs += indices.size();
                 };
+// 内部 staged 调度先做主任务，再对弱目标相机扩展历史及跨相机搜索。
+// C版在尺度稳定且已观察到图像运动后启用分阶段扩展；启动期间使用完整匹配。
             std::vector<size_t> primary, remaining, stereo;
             const bool deferStereo=plan.stagedUsed && options.deferHealthyStereo &&
                 plan.trackingSeeds>=options.minimumStageMatchesPerCamera*current->numFrames();
@@ -512,9 +714,9 @@ namespace cgmli {
                         counts[c] = covered[c].size(); const unsigned mask = sectors[c];
                         existingCounts[c]=existingCovered[c].size();
                         const bool twoSectors = mask && (mask & (mask - 1));
-                        // New texture candidates do not certify continuation of the
-                        // map/seed identities. Retain a small independent existing-ID
-                        // floor before suppressing historical recovery for this camera.
+// New texture candidates do not certify continuation of the
+// map/seed identities. Retain a small independent existing-ID
+// floor before suppressing historical recovery for this camera.
                         weak[c] = counts[c] < options.minimumStageMatchesPerCamera || !twoSectors
                             || existingCounts[c]<std::min<size_t>(10,options.minimumStageMatchesPerCamera);
                     }
@@ -540,7 +742,7 @@ namespace cgmli {
                 }
                 plan.stageFallbackReason = "sufficient_support";
                 if (rotation > 0.10) {
-                    // IMU-predicted turns can move features between any camera pair.
+// IMU-predicted turns can move features between any camera pair.
                     plan.stageFallbackReason = "rotation"; plan.broadJobs = remaining.size();
                     plan.broadFallback = !remaining.empty(); runJobs(remaining);
                 }
@@ -551,8 +753,8 @@ namespace cgmli {
                         if (weak[job.t] && (job.q == job.t || StateId(job.source->id()) == latestSource)) expansion.push_back(i);
                         else deferred.push_back(i);
                     }
-                    // First recover same-camera history and newest cross-camera handoffs
-                    // for deficient targets. Do not cull temporal pairs by FOV overlap.
+// First recover same-camera history and newest cross-camera handoffs
+// for deficient targets. Do not cull temporal pairs by FOV overlap.
                     plan.expansionJobs = expansion.size(); runJobs(expansion);
                     std::vector<unsigned> expandedSectors;
                     weak = weakCoverage(plan.stageExpandedMatches, expandedSectors,plan.stageExpandedExistingMatches);
@@ -589,19 +791,25 @@ namespace cgmli {
             std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
                 return std::tie(a.distance, a.first, a.second) < std::tie(b.distance, b.first, b.second);
                 });
+// 归并后先按距离和端点排序，建立关键点所有权与 (landmark,frame,camera) 槽占用。
+// 这种确定顺序使线程执行时序不影响最终轨迹身份。
             std::map<KeypointIdentifier, LandmarkId> assigned;
             std::set<Slot> occupied;
-            // Only selected feature frames can be candidate endpoints. Avoid
-            // rebuilding two trees from every observation in the whole window.
+            std::map<LandmarkId,std::vector<KeypointIdentifier>> currentViews;
+// Only selected feature frames can be candidate endpoints. Avoid
+// rebuilding two trees from every observation in the whole window.
             const auto indexFrame=[&](StateId id) {
                 for(const auto& key:estimator.window().landmarks().inFrame(id)) {
                     const auto& observation=*estimator.window().landmarks().find(key);
                     if(retiredSeedIds.count(observation.landmark)) continue;
                     assigned.emplace(key,observation.landmark);
-                    // attach() can add only CURRENT observations. Historical keys
-                    // already have immutable ownership in assigned; duplicating all
-                    // their camera slots into a second tree adds no admission check.
-                    if(key.frameId==current->id()) occupied.emplace(observation.landmark,key.frameId,key.cameraIndex);
+// attach() can add only CURRENT observations. Historical keys
+// already have immutable ownership in assigned; duplicating all
+// their camera slots into a second tree adds no admission check.
+                    if(key.frameId==current->id()) {
+                        occupied.emplace(observation.landmark,key.frameId,key.cameraIndex);
+                        if (recovery.rankSeedContinuations) currentViews[observation.landmark].push_back(key);
+                    }
                 }
             };
             indexFrame(currentId); for(const auto& source:plan.sources) indexFrame(source.first);
@@ -626,13 +834,26 @@ namespace cgmli {
                     frame(key).keypoints(key.cameraIndex)[key.keypointIndex].octave);
                 return noise;
                 };
+            const auto currentStereo=[&](const KeypointIdentifier& a,const KeypointIdentifier& b) {
+                if (a.frameId!=current->id() || b.frameId!=current->id() || a.cameraIndex==b.cameraIndex)
+                    return StereoSupport::Weak;
+                const auto& from=immutable.at(current->id()).at(a.cameraIndex);
+                const auto& to=immutable.at(current->id()).at(b.cameraIndex);
+                return stereoSupport(from.bearings[a.keypointIndex],from.T_WC,
+                    to.bearings[b.keypointIndex],to.T_WC,options);
+            };
+// 附加既有身份只能写当前帧未占用关键点；成熟点在 OKVIS 非 MatureMap 阶段还需通过 4px 投影检查。
+// 每成功附加一个观测消耗一槽，并同步私有帧的 landmarkId。
             const auto attach = [&](LandmarkId id, const KeypointIdentifier& key) {
                 if(key.frameId==current->id() && occupied.count({id,key.frameId,key.cameraIndex}) && plan.sourceSeedIds.count(id))
                     ++plan.seedSlotConflicts;
                 if (!observationSlots || key.frameId != current->id() || assigned.count(key)
-                    || occupied.count({ id,key.frameId,key.cameraIndex })) return false;
+                    || occupied.count({ id,key.frameId,key.cameraIndex })) {
+                    return false;
+                }
                 const auto point = points.find(id);
-                if(point!=points.end() && options.okvisTracking && !matureOnly) {
+// 无预测的时间关联不得被旧预测的投影残差再次裁剪，几何验证交给后续位姿/三角化。
+                if(point!=points.end() && options.okvisTracking && !matureOnly && !appearance) {
                     Eigen::Vector2d projection,pixel;const auto& camera=frame(key).geometry(key.cameraIndex);
                     const auto T_CW=immutable.at(current->id()).at(key.cameraIndex).T_WC.inverse();
                     if(!frame(key).getKeypoint(key.cameraIndex,key.keypointIndex,pixel)
@@ -641,33 +862,71 @@ namespace cgmli {
                 }
                 if (point != points.end() && !appearance && !options.okvisTracking) {
                     if (!fits(frame(key), key, immutable.at(current->id()).at(key.cameraIndex).T_WC,
-                        point->second, options.maximumAngularError)) return false;
+                        point->second, options.maximumAngularError)) {
+                        return false;
+                    }
+                }
+                if (recovery.rankSeedContinuations && point==points.end()) {
+                    const auto views=currentViews.find(id);
+                    if (views!=currentViews.end() && std::any_of(views->second.begin(),views->second.end(),
+                        [&](const auto& view) { return currentStereo(view,key)==StereoSupport::Contradictory; })) {
+                        return false;
+                    }
                 }
                 plan.batch.observations.push_back({ id,key,noiseAt(key) }); assigned[key] = id;
                 --observationSlots;
                 occupied.emplace(id, key.frameId, key.cameraIndex);
+                if (recovery.rankSeedContinuations) currentViews[id].push_back(key);
                 ++load[cellFor(key)];
                 if(plan.sourceSeedIds.count(id)) plan.extendedSeedIds.insert(id);
                 frame(key).setLandmarkId(key.cameraIndex, key.keypointIndex, id.value()); return true;
                 };
-            // Existing tracks receive their current measurements before new seeds can
-            // consume any observation budget. The distance ordering within each pass stays deterministic.
-            for (const auto& candidate : candidates) {
+// Existing tracks receive their current measurements before new seeds can
+// consume any observation budget. The distance ordering within each pass stays deterministic.
+            const auto extend=[&](const Candidate& candidate) {
                 const auto a = assigned.find(candidate.first), b = assigned.find(candidate.second);
-                if (a != assigned.end() && b == assigned.end()) attach(a->second, candidate.second);
-                else if (b != assigned.end() && a == assigned.end()) attach(b->second, candidate.first);
-            }
+                if (a != assigned.end() && b == assigned.end()) {
+                    attach(a->second,candidate.second);
+                } else if (b != assigned.end() && a == assigned.end()) {
+                    attach(b->second,candidate.first);
+                }
+            };
+            if (recovery.rankSeedContinuations) {
+// Snapshot priority before mutating ownership. Equal priority keeps
+// the original Hamming order and tie break.
+                std::array<std::vector<size_t>,4> byTier;
+                for (size_t i=0;i<candidates.size();++i) {
+                    const auto& candidate=candidates[i];
+                    const auto a=assigned.find(candidate.first), b=assigned.find(candidate.second);
+                    const int quality=std::max(a==assigned.end()?0:tier(a->second),b==assigned.end()?0:tier(b->second));
+                    byTier.at(quality).push_back(i);
+                }
+                for (auto it=byTier.rbegin();it!=byTier.rend();++it)
+                    for (const auto i:*it) extend(candidates[i]);
+            } else for (const auto& candidate:candidates) extend(candidate);
+// 新身份至少需要两个可接纳观测；锚点的槽也由后端插入而计入预算。
+// 若第二端附加失败，回滚本次身份、锚点和槽预算，保留提案一致性。
             const auto admit=[&](const Candidate& candidate) {
                 auto a = assigned.find(candidate.first), b = assigned.find(candidate.second);
                 if (a != assigned.end() && b != assigned.end()) {
                     if(a->second!=b->second) ++plan.identityConflicts;
-                    return false; // Never merge distinct identities silently.
+                    return false;
                 }
-                if (a != assigned.end()) { attach(a->second, candidate.second); return false; }
-                if (b != assigned.end()) { attach(b->second, candidate.first); return false; }
-                // Once a camera has reliable finite-map support, preserve existing
-                // IDs first and replenish only spatial gaps. Weak/bootstrap/recovery
-                // targets retain the full admission path. Never gate extensions here.
+                if (a != assigned.end()) {
+                    attach(a->second,candidate.second);
+                    return false;
+                }
+                if (b != assigned.end()) {
+                    attach(b->second,candidate.first);
+                    return false;
+                }
+                if (recovery.rankSeedContinuations
+                    && currentStereo(candidate.first,candidate.second)==StereoSupport::Contradictory) {
+                    return false;
+                }
+// Once a camera has reliable finite-map support, preserve existing
+// IDs first and replenish only spatial gaps. Weak/bootstrap/recovery
+// targets retain the full admission path. Never gate extensions here.
                 const auto covered=[&](const KeypointIdentifier& key) {
                     if(key.frameId!=current->id() || !options.replenishSeedGaps || !mapReady[key.cameraIndex]) return false;
                     const auto cell=cellFor(key);
@@ -684,7 +943,7 @@ namespace cgmli {
                 }
                 const LandmarkId id(next++);
                 plan.batch.landmarks.push_back({ id,candidate.first,std::nullopt,noiseAt(candidate.first) });
-                --observationSlots; // The backend also inserts the anchor measurement.
+                --observationSlots;
                 assigned[candidate.first] = id; occupied.emplace(id, candidate.first.frameId, candidate.first.cameraIndex);
                 frame(candidate.first).setLandmarkId(candidate.first.cameraIndex, candidate.first.keypointIndex, id.value());
                 if(candidate.first.frameId==current->id()) ++load[cellFor(candidate.first)];
@@ -695,10 +954,12 @@ namespace cgmli {
                     plan.batch.landmarks.pop_back(); ++observationSlots;
                     return false;
                 }
+                if (recovery.rankSeedContinuations && candidate.first.frameId==current->id())
+                    currentViews[id].push_back(candidate.first);
                 return true;
             };
-            // Existing identities were extended first. Balance only new identities
-            // across per-camera 4x4 cells; distances still order each cell's queue.
+// Existing identities were extended first. Balance only new identities
+// across per-camera 4x4 cells; distances still order each cell's queue.
             std::vector<std::vector<size_t>> cells(cellCount);
             for(size_t i=0;i<candidates.size();++i) cells[cellFor(candidates[i].second)].push_back(i);
             using CellEntry=std::tuple<size_t,float,size_t>;
@@ -722,8 +983,8 @@ namespace cgmli {
                 if (!keys.count(observation.key)) return false;
                 plan.current->setLandmarkId(observation.key.cameraIndex, observation.key.keypointIndex, 0); return true;
                 }), observations.end());
-            // Rejecting a proposed anchor invalidates that entire new track. Removing the
-            // last non-anchor view also discards it, avoiding one-view seed accumulation.
+// Rejecting a proposed anchor invalidates that entire new track. Removing the
+// last non-anchor view also discards it, avoiding one-view seed accumulation.
             std::set<LandmarkId> supported, orphaned;
             for (const auto& observation : observations) supported.insert(observation.landmark);
             const auto clear = [&](const KeypointIdentifier& key) {
@@ -754,6 +1015,8 @@ namespace cgmli {
             }
             reject(plan, rejected);
         }
+// 时间偏移需要相机内同轨迹的前后测量；只选未消费、视觉健康的历史同相机观测。
+// 两端均有 imageTiming 时用原始曝光时间，否则用帧束时间估计球面切向速度；拒绝间隔/角速度过大的样本，不以不同相机差分。
         void prepareBearingVelocities(const Estimator& estimator,Plan& plan) {
             const auto& store=estimator.window().landmarks();
             std::map<LandmarkId,backend::LandmarkInsertion*> inserted;
@@ -784,6 +1047,7 @@ namespace cgmli {
                 const uint64_t t0=(before && now?before->originalTimestamp:history->timestamp()).toNSec();
                 const uint64_t t1=(before && now?now->originalTimestamp:plan.current->timestamp()).toNSec();
                 if (t1<=t0) continue;
+// 时间差来自同一相机的真实来源曝光时间；若一端没有来源时间，双端同时退回束时间，避免混合时间基准。
                 const double dt=double(t1-t0)*1e-9;
                 if (dt<0.001 || dt>0.5) continue;
                 Eigen::Vector3d a,b;
@@ -793,10 +1057,14 @@ namespace cgmli {
                 const double angle=std::atan2(sine,cosine);
                 if (angle>0.5 || angle/dt>8.0) continue;
                 const double scale=(sine>1e-8?angle/sine:1.0)/dt;
-                // Extrapolate forward along the measured track. The residual uses
-                // (referenceTimeOffset - td), so reference is tied to the fixed
-                // bundle time, not to the estimated td at observation creation.
+// Extrapolate forward along the measured track. The residual uses
+// (referenceTimeOffset - td), so reference is tied to the fixed
+// bundle time, not to the estimated td at observation creation.
+// 当前端 b 的速度在 b 的切空间：scale*(cos(angle)*b-a)。
+// 若前端 a 同时是新建种子锚点，则另存 scale*(b-cos(angle)*a)，这是 a 切空间的速度，不能与当前端公式互换。
                 view.options.bearingVelocity=scale*(cosine*b-a);
+// 参考偏移取来源相机时间减束均值 offsetNs 的相反数，单位秒。
+// 后端按 referenceTimeOffset-td 校正 bearing，不是直接用估计 td 给每个新观测改参考时间。
                 view.options.referenceTimeOffset=now?-double(now->offsetNs)*1e-9:0.0;
                 if (newPoint!=inserted.end() && newPoint->second->anchor==previous) {
                     newPoint->second->options.bearingVelocity=scale*(b-cosine*a);
@@ -804,6 +1072,8 @@ namespace cgmli {
                 }
             }
         }
+// 沿稳定锚定半射线初始化逆距离；合并新旧全部未消费观测，并预判即将边缘化的历元。
+// 只写 initialization/seedAnchors 等批次字段，最终点/因子仍由后端接纳。
         void triangulate(const Estimator& estimator, Plan& plan, const Options& options, const Transform& T_WB, bool allowTemporal, bool currentKeyframe) {
             const StateId currentId(plan.current->id());
             std::optional<StateId> victim;
@@ -832,6 +1102,8 @@ namespace cgmli {
                 for (const auto& observation : plan.batch.observations) timing.emplace(observation.key,&observation.options);
                 for (const auto& point : plan.batch.landmarks) timing.emplace(point.anchor,&point.options);
             }
+// 把每条观测的相机中心和单位方向缓存到世界系。
+// 估计相机时间偏移时先校正测得 bearing，再进入世界；同一观测跨候选深度只算一次。
             struct WorldRay { Eigen::Vector3d origin, direction; bool valid = false; };
             std::map<KeypointIdentifier, WorldRay> worldRays;
             std::map<std::pair<StateId, size_t>, Transform> poses;
@@ -883,24 +1155,25 @@ namespace cgmli {
                         && (!replacement || key.frameId>replacement->frameId || (key.frameId==replacement->frameId && key<*replacement))) replacement=&key;
                     if(replacement) {
                         anchorKey=*replacement;
-                        // Seed reference selection transports no optimized rho or prior.
-                        // The backend applies it atomically after these raw views exist.
+// Seed reference selection transports no optimized rho or prior.
+// The backend applies it atomically after these raw views exist.
                         auto update=std::find_if(plan.batch.seedAnchors.begin(),plan.batch.seedAnchors.end(),[&](const auto& value) { return value.id==item.first; });
                         if(update==plan.batch.seedAnchors.end()) plan.batch.seedAnchors.push_back({item.first,anchorKey});
                         else update->anchor=anchorKey;
                     }
                 }
                 const bool transient=!stable(anchorKey);
+// 若找不到可保留的稳定锚点，只延续原始轨迹身份并推迟逆距离升级；不会为了本帧凑点而把临时观测变成优化变量。
                 if (transient) { ++plan.deferredPromotions; continue; }
                 if (estimator.window().promotionWouldBeMarginalized(anchorKey, all)) {
-                    // A retained anchor alone is insufficient: a fresh outgoing view
-                    // would attach a live factor and make OLD consume this new rho.
-                    // Keep the ID and raw views as a seed until that view has left.
+// A retained anchor alone is insufficient: a fresh outgoing view
+// would attach a live factor and make OLD consume this new rho.
+// Keep the ID and raw views as a seed until that view has left.
                     ++plan.deferredPromotions; ++plan.deferredEvictionSupport; continue;
                 }
-                // Without accepted metric temporal motion, promote only a track whose
-                // complete support is one capture's known rig baseline. Historical stereo
-                // must not smuggle an unverified current observation into a map factor.
+// Without accepted metric temporal motion, promote only a track whose
+// complete support is one capture's known rig baseline. Historical stereo
+// must not smuggle an unverified current observation into a map factor.
                 if (!allowTemporal && std::any_of(all.begin(), all.end(), [&](const auto& key) {
                     return key.frameId != anchorKey.frameId;
                     })) continue;
@@ -910,10 +1183,11 @@ namespace cgmli {
                 bool allValid = true;
                 for (const auto& view : all) { const auto& value = ray(view); if (!value.valid) { allValid = false; break; } retainedRays.push_back(&value); }
                 if (!allValid) continue;
+// 即将剔除一帧时，要求剔除后剩余视线仍有非零基线和足够视差，防止刚升级的点立即失去量程支持。
                 if (victim) {
-                    // The impending eviction must leave actual range support, not just
-                    // two copies of one ray. Otherwise promotion immediately followed by
-                    // demotion spends work and injects a short-lived measurement model.
+// The impending eviction must leave actual range support, not just
+// two copies of one ray. Otherwise promotion immediately followed by
+// demotion spends work and injects a short-lived measurement model.
                     bool supported = false;
                     for (size_t i = 0; i < all.size() && !supported; ++i) if (all[i].frameId != victim->value())
                         for (size_t j = i + 1; j < all.size(); ++j) if (all[j].frameId != victim->value()) {
@@ -923,6 +1197,8 @@ namespace cgmli {
                         }
                     if (!supported) { ++plan.deferredPromotions; continue; }
                 }
+// 遍历与锚定射线的两视线组合，选通过所有保留视图检查且视差最大的深度。
+// 点严格取 origin+depth*direction，rho=1/depth 是欧氏距离倒数，不是相机 z 深度倒数。
                 double bestParallax = 0.0, bestDepth = 0.0;
                 for (const auto& key : all) {
                     if (key == anchorKey || (!allowTemporal && key.frameId != anchorKey.frameId)) continue;
@@ -935,24 +1211,26 @@ namespace cgmli {
                     const double depth = (direction.dot(baseline) - cosine * otherDirection.dot(baseline)) / denominator;
                     const double otherDepth = (cosine * direction.dot(baseline) - otherDirection.dot(baseline)) / denominator;
                     if (depth<options.minimumDepth || depth>options.maximumDepth || otherDepth < options.minimumDepth) continue;
-                    // The inverse-range chart constrains the point to the original anchor
-                    // bearing; a midpoint of skew rays would violate this representation.
+// The inverse-range chart constrains the point to the original anchor
+// bearing; a midpoint of skew rays would violate this representation.
                     const Eigen::Vector3d point = origin + depth * direction; bool valid = true;
                     for (const auto* view : retainedRays) {
-                        // Equivalent all-view half-ray/angular test in world coordinates.
-                        // No repeated camera inversion/back-projection for each depth hypothesis.
+// Equivalent all-view half-ray/angular test in world coordinates.
+// No repeated camera inversion/back-projection for each depth hypothesis.
                         const Eigen::Vector3d delta = point - view->origin; const double dot = delta.dot(view->direction);
                         if (!delta.allFinite() || delta.norm() < 1e-10 || dot <= 0
                             || (!options.okvisTracking && std::atan2(delta.cross(view->direction).norm(), dot) > options.maximumAngularError)) {
                             valid = false; break;
                         }
                     }
+// OKVIS 模式对全部视图使用原图投影误差严格 <4px；这里与删除成熟外点的 >4px 条件有边界差别。
+// 计时修正后的实测射线也投回图像，使误差仍保持像素单位。
                     if(valid && options.okvisTracking) for(size_t j=0;j<all.size();++j) {
                         const auto& key=all[j];const auto camera=cache.at(StateId(key.frameId))->geometry(key.cameraIndex);
                         const auto T_CW=poses.at({StateId(key.frameId),key.cameraIndex}).inverse();
                         Eigen::Vector2d predicted,measured;
-                        // Project the timing-corrected measured ray as well as
-                        // the point, retaining the original pixel error units.
+// Project the timing-corrected measured ray as well as
+// the point, retaining the original pixel error units.
                         if(camera->project(T_CW.C()*point+T_CW.r(),&predicted)!=cameras::ProjectionStatus::Successful
                             || camera->project(T_CW.C()*retainedRays[j]->direction,&measured)!=cameras::ProjectionStatus::Successful
                             || (predicted-measured).norm()>=4) {valid=false;break;}
@@ -965,14 +1243,17 @@ namespace cgmli {
                 const int z=std::clamp(int((bearing.z()+1)*2),0,3);
                 promotions.push_back({item.first,1.0/bestDepth,bestParallax,size_t(z*8+azimuth)});
             }
+// 只有已有至少 60 个有限点且允许米制 temporal 时，健康跟踪预算才限制新 rho 数。
+// 当前 Frontend 把两个成熟点预算设为 0，代表关闭这些限制，种子数量预算仍可独立生效。
             size_t limit=promotions.size(),active=0;
             for(const auto& entry:estimator.window().landmarks().landmarks()) if(entry.second.initialized) ++active;
-            // Bootstrap/recovery retains its original support. Only bound new rho
-            // creation during established metric tracking; existing factors survive.
+// Bootstrap/recovery retains its original support. Only bound new rho
+// creation during established metric tracking; existing factors survive.
             if(allowTemporal && plan.finitePoints.size()>=60) {
                 if(options.maxPromotionsPerFrame) limit=std::min(limit,options.maxPromotionsPerFrame);
                 if(options.maxActiveInitialized) limit=std::min(limit,active>=options.maxActiveInitialized?size_t(0):options.maxActiveInitialized-active);
             }
+// 若升级预算受限，优先稀疏的世界 bearing 方位格，再优先大视差，最后 ID 打破平局，避免新点全挤在同一方向。
             std::array<size_t,32> occupancy{};
             for(size_t accepted=0;accepted<limit;++accepted) {
                 auto best=limit==promotions.size()?promotions.begin()+accepted:std::min_element(promotions.begin()+accepted,promotions.end(),[&](const auto& a,const auto& b) {
@@ -990,9 +1271,9 @@ namespace cgmli {
                 }
             }
             plan.deferredPromotionBudget+=promotions.size()-limit;
-
         }
-
+// 关键帧判据按同相机公共 landmark 的旋转补偿 bearing 视差统计；每身份只贡献一次。
+// 同时看最近关键帧累计运动和上一保留帧低运动，避免慢速位移被持续判成静止。
         KeyframeDecision decideKeyframe(const Estimator& estimator, const MultiFrame& current,
             const kinematics::Transformation& currentPose, const FrontendParameters& settings, bool trackingAccepted)
         {
@@ -1007,6 +1288,7 @@ namespace cgmli {
                 if (!result.previous.isInitialised()) result.previous = *it;
                 if (estimator.isKeyframe(*it)) { result.reference = *it; break; }
             }
+// 窗口不足三帧或没有上一视觉帧时直接选择 bootstrap 关键帧；后续才应用低运动/公共轨迹条件。
             if (estimator.numFrames() < 3 || !result.previous.isInitialised()) {
                 result.keyframe = true; result.reason = "bootstrap"; return result;
             }
@@ -1020,6 +1302,7 @@ namespace cgmli {
                     const auto observation = estimator.window().landmarks().find(key);
                     if (observation) oldKeys.emplace(std::make_pair(observation->landmark, key.cameraIndex), key.keypointIndex);
                 }
+// 同一 landmark 在多个相机有共同观测时只保留最小旋转补偿角作为一票，避免多视图重复拉高视差。
                 std::map<LandmarkId, double> independent;
                 for (size_t c = 0; c < current.numFrames(); ++c) {
                     const Eigen::Matrix3d R = (currentPose * estimator.extrinsics(StateId(current.id()), c)).C().transpose()

@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：
+ * 相机感知描述子的 CPU 高斯参考采样工具。warp 将参考平面偏移映到金字塔层像素，采样块包含 ORB 31x31 与高斯边界。
+ * 伸展时提高重采样分辨率，在滤波之前避免跳过原图像素；有效域检查覆盖整个变形包围盒与双线性支持，而不只检查 256 对端点。
+ * invalidMaskIntegral 统计无效像素，高斯参考后端与默认 SparseBox 具有不同平滑语义，profile 必须区分。
+ */
+
 #pragma once
 #include <Eigen/Core>
 #include <opencv2/core.hpp>
@@ -20,6 +27,7 @@ namespace cgmli {
             inline constexpr double kOrbSigma = 2.0;
             inline constexpr int kOrbMaximumSupersampling = 8;
 
+            // 只求 2x2 奇异值以筛选伸展/条件数，较小值由 |det|/sigma_max 得到，减轻相近特征值相减的误差。
             inline Eigen::Vector2d singularValues2x2(const Eigen::Matrix2d& matrix) {
                 // Singular values only: no U/V matrices or iterative SVD. Compute
                 // the small value through |det(A)|/sigma_max to avoid cancellation.
@@ -32,6 +40,7 @@ namespace cgmli {
                 return Eigen::Vector2d(largest,std::min(largest,std::abs(determinant)/largest));
             }
 
+            // 由最大伸展决定参考块的过采样密度，确保滤波前源图间隔不超过一像素；减去微小容差避免纯旋转被舍入成额外倍率。
             inline int samplingResolution(const Eigen::Matrix2d& warp) {
                 if (!warp.allFinite()) return 0;
                 const Eigen::Matrix2d covariance = warp * warp.transpose();
@@ -60,6 +69,8 @@ namespace cgmli {
                 return integral;
             }
 
+            // 检查变形后的四角包围盒和完整双线性边界，再用无效像素积分验证包围区域无孔。
+            // 这是保守充分条件，可能丢掉包围盒内有孔但实际采样避开的 patch。
             inline bool warpedSupportValid(const cv::Size& size, const cv::Mat& invalidIntegral,
                 const Eigen::Vector2d& centre, const Eigen::Matrix2d& warp, double radius = kOrbTileRadius) {
                 if (!centre.allFinite() || !warp.allFinite() || !std::isfinite(radius) || radius <= 0 ||
@@ -96,6 +107,7 @@ namespace cgmli {
                 return true;
             }
 
+            // 从原灰度图双线性采样参考切平面块，伸展大时过采样；输出 float 图像供后续高斯平滑与纹理定向。
             inline bool rectifyPatch(const cv::Mat& image, const cv::Mat& invalidIntegral,
                 const Eigen::Vector2d& centre, const Eigen::Matrix2d& warp, cv::Mat& patch) {
                 if (!warpedSupportValid(image.size(), invalidIntegral, centre, warp)) return false;

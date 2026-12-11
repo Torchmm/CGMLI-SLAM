@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 前端继承接口：检测/关联初始化与 IMU 传播等虚函数契约。
+ * 具体关联报告定义在 frontend/Frontend.hpp：区分 committed、trackingAccepted 与 metricPose。
+ * inliers 等诊断字段的实际赋值口径由 Frontend.cpp 决定，不能仅凭名称解释为 RANSAC 内点。
+ */
 
 
 #ifndef INCLUDE_CGMLI_VIOFRONTENDINTERFACE_HPP_

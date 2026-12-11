@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 回放生产者的线程接口、选项和统计。
+ * 回调必须在启动前注册；statistics 在 join 后读取。阻塞回调需要接收端先解除阻塞，
+ * 因此提前结束时必须遵循 requestStop → 接收端关队列 → stopStreaming 的关闭关系。
+ */
 #pragma once
 #include "HiltiBinReader.hpp"
 #include <common/Parameters.hpp>

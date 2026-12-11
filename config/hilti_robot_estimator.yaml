@@ -158,6 +158,9 @@ imu_parameters:
   max_sample_gap: 0.05
 
 frontend_parameters:
+  # 匹配引导：imu / constant_velocity / none；不关闭后端 IMU。
+  # constant_velocity 历史不足时退化为 none；none 保留固定双目几何。
+  matching_prediction: "imu"
   max_num_keypoints: 300
   # S2 parallax and accumulated motion drive keyframes; low pixel coverage alone
   # must not evict the oldest mature anchors during a stationary interval.

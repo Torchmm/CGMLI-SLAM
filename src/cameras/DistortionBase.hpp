@@ -1,4 +1,10 @@
 
+/*
+ * 中文阅读导引：
+ * 镜头畸变抽象接口，只处理归一化二维成像平面坐标，不包含焦距/主点，也不包含外参。
+ * distort 的点雅可比是二维到二维，参数雅可比列序由具体模型给出；undistort 是逆映射，失败需由投影层继续处理。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_DISTORTIONBASE_HPP_
 #define INCLUDE_CGMLI_CAMERAS_DISTORTIONBASE_HPP_
 

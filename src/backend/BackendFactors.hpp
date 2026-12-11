@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：BackendFactors.hpp
+ * 后端通用因子工厂：把参数参考值和速度静止约束包装为 FactorRecord，供窗口管理器装图。
+ * 参数先验使用块自身的局部坐标，速度静止项只约束 SpeedBias 的世界系速度前三维；
+ * 传入的平方根信息矩阵直接白化残差，统计门限作用于白化后的平方范数。
+ */
 #pragma once
 #include "BackendTypes.hpp"
 

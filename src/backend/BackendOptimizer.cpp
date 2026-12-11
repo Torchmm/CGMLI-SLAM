@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：BackendOptimizer.cpp
+ * 固定窗口非线性求解器：从 BackendGraph 的逻辑键建立临时 Ceres 借用视图，执行统计剔除、求解、验收和回滚。
+ * 位姿块为 [p_WB,q_xyzw]，真正的局部增量由 LeftSE3Manifold 定义；速度偏置为 [v_W,bg_S,ba_S]。
+ * NIS 在鲁棒核之前计算，删除超限因子后允许有限次 refit；所有轮次共享迭代和求解时间预算。
+ * 默认 0.04 秒是后端求解调用预算，不包括装图、统计门控、边缘化和应用回调，也不限制前端局部 refine 的独立预算。
+ */
 #include "BackendOptimizer.hpp"
 #include "BackendProblem.hpp"
 #include "VisualBatchAudit.hpp"
@@ -24,6 +31,8 @@ namespace cgmli {
             // Only scalar landmarks that appear exclusively in supported visual
             // factors can be eliminated independently. Supported retained
             // factors share the same device iteration as the visual factors.
+            // 在线 GPU Schur 只接受可独立消去的标量路标；不支持的 retained 因子可在主机线性化并汇合。
+            // 候选步有独立原值备份，退出前未标记接受则恢复；几何、损失与正规方程一致性检查失败交由上层回退。
             bool solveVisualSchur(BackendGraph& graph,detail::SolveWorkspace& workspace,double huberScale,
                 int maxIterations,int minIterations,int threads,double seconds,bool scoped,
                 ::ceres::Solver::Summary& result,OnlineSchurTiming& timing,std::string& reason) {
@@ -391,6 +400,8 @@ namespace cgmli {
             for(const auto& gradient:out.gradients) if(!gradient.allFinite()) { out.message="nonfinite audit gradient"; return out; }
             out.success=true; return out;
         }
+        // 统计门控直接评估白化残差，不先经过 Huber/Cauchy；否则异常观测可能被鲁棒衰减掩盖。
+        // 并行线程仅记录判定，汇合后按稳定条目顺序改生命周期；无效/非有限评估导致失败而非伪造有限误差。
         bool BackendOptimizer::statisticalGate(const std::vector<GateEntry>& entries,size_t& rejected,std::string& error,int threads,
             ResidualStatisticsArray* evaluated,ResidualStatisticsArray* admitted,double* statisticsMs,
             std::vector<FactorId>* rejectedLidar) const {
@@ -475,6 +486,8 @@ namespace cgmli {
         SolveReport BackendOptimizer::optimize(BackendGraph& graph, const SolutionValidator& validator, const SolveBudget& requested) const {
             return optimizeImpl(graph,validator,requested,true);
         }
+        // 独立的两帧轻量通道：仅选与最近两状态有关的因子，冻结其余块，并要求当前视觉和两段 IMU 桥接支持。
+        // 提交 pose 与速度时不改偏置；此通道不是 FixedLagBackend::refineFrontendState 的单最新帧局部优化。
         SolveReport BackendOptimizer::optimizeLatestTwo(BackendGraph& graph,const SolveBudget& requested,
             const LandmarkStore* observations,StateId previous,StateId latest) const {
             const std::array<BlockKey,4> freeBlocks{BlockKey::pose(previous),BlockKey::speedBias(previous),
@@ -591,6 +604,8 @@ namespace cgmli {
             }
             return out;
         }
+        // 求解事务主体：按请求覆盖预算，备份数值，建立借用工作区，执行门控/求解/refit，再做数值与用户验收。
+        // 因子删除后的下一轮须对新的活动集合重新评估基线；拒绝或异常时依靠恢复路径撤销候选数值。
         SolveReport BackendOptimizer::optimizeImpl(BackendGraph& graph,const SolutionValidator& validator,
             const SolveBudget& requested,bool validateInput,const LandmarkStore* observations,StateId currentFrame) const {
             SolveReport out;
@@ -609,6 +624,8 @@ namespace cgmli {
             if (validateInput && !graph.valid(&out.message)) return out;
             const auto checkpointStarted=std::chrono::steady_clock::now();
             out.validationMs=std::chrono::duration<double,std::milli>(checkpointStarted-validationStarted).count();
+            // 数值检查点保存所有参数和因子生命周期，不复制不可变 cost 对象。
+            // RAII 析构兜底恢复；显式失败先销毁借用参数内存的 Ceres 工作区，再恢复值与标记。
             struct NumericCheckpoint {
                 struct Block { ParameterBlock* parameter; size_t offset; };
                 struct Factor { FactorRecord* record; FactorLifecycle lifecycle; std::string reason; };
@@ -694,6 +711,8 @@ namespace cgmli {
             uint64_t newest=0;
             for(const auto& item:graph.blocks) if(item.first.kind==BlockKind::Pose) newest=std::max(newest,item.first.id);
             out.factorProfiled=VLOG_IS_ON(1) || (newest && newest%30==0);
+            // 预算耗尽后仍可接受最后可用状态，但必须确有残差/先验支持，并再次通过标定和应用质量验收。
+            // accepted 是这些门控之后的事务结论；SolverFinished/TimeBudget/IterationBudget 只是停止原因。
             const auto acceptCandidate=[&](SolveTermination termination,const std::string& message) {
                 // A limit is not a numerical failure. Accept only a usable Ceres
                 // state whose CLEANED graph still passes every normal quality gate.
@@ -721,6 +740,8 @@ namespace cgmli {
                 checkpoint.committed=true; out.accepted=true; out.termination=termination; out.message=message;
                 return out;
             };
+            // 每轮使用共享剩余预算，提前留一部分迭代给可能的外点清理后重拟合。
+            // timeRemaining 仅扣求解时间；门控、构图、轮间验证耗时另计，不能据此推断整帧实时墙钟。
             for (int pass = 0; pass <= options_.maxOutlierRefits; ++pass) {
                 // Reserve some of the remaining iteration allowance for possible outlier refits.
                 // The initial pass can therefore stop below maxIterations even without outliers.
@@ -1046,6 +1067,8 @@ namespace cgmli {
                 // Iteration zero describes initialization, not a completed LM update. Charge at
                 // least one unit per pass so an immediate convergence cannot fund unlimited refits.
                 for (const auto& iteration : summary.iterations) if (iteration.iteration > 0) ++usedIterations;
+                // 即使 Ceres 立即收敛，完成的一轮也至少扣一个迭代额度，避免零步收敛产生无限 refit。
+                // 实际 Ceres 迭代数另作报告，预算扣减量与报告量可能不同。
                 remaining -= std::max(1, usedIterations); out.iterations += usedIterations;
                 if (!pass) out.initialCost = summary.initial_cost;
                 out.finalCost = summary.final_cost;
@@ -1059,6 +1082,8 @@ namespace cgmli {
                 // Remove live outliers even when there is no time to refit. Window
                 // maintenance archives them BEFORE any marginalization linearization.
                 ResidualStatisticsArray survivingResiduals;
+                // 在图的接受数值处重新求未鲁棒化的白化残差并删除超限 live 因子。
+                // 即使余量不足以 refit 也要清理这些因子；随后对清理后的图做连通性/质量验收。
                 if (!gate(rejected,out.postSolveResiduals,out.postNisMs,out.lidarPostRejected,&survivingResiduals)) return rollback(out.message);
                 const auto postStatisticsStarted=std::chrono::steady_clock::now();
                 if(!priorStatistics(out.postSolveResiduals)) return rollback("invalid optimized historical prior residual statistics");
@@ -1070,6 +1095,8 @@ namespace cgmli {
                     LOG(INFO)<<"[Backend][Refit] pass="<<pass<<" budget="<<budget<<" remaining="<<remaining
                         <<" post_rejected="<<rejected<<" solver="<<out.linearSolverUsed<<" sparse_backend="<<out.sparseBackend
                         <<" initial_cost="<<summary.initial_cost<<" final_cost="<<summary.final_cost;
+                // 是否再拟合由外点数、求解时间、迭代与 refit 次数四者共同决定。
+                // 停止后报告 unrefittedOutliers 使调用层知道清理后没有再优化，而不是将外点偷偷恢复。
                 const bool iterationsEnded=remaining<=0;
                 const bool refitsEnded=pass==options_.maxOutlierRefits;
                 if(!rejected || out.ceresTimeBudgetReached || iterationsEnded || refitsEnded) {

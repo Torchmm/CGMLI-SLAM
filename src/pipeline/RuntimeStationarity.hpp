@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 运行期静止检测与 ZUPT 门控，区别于启动期初始化。
+ * IMU 检查使用实际时间窗口及左右包围样本；可选视觉确认只比较同相机同轨迹的原始像素。
+ * 视觉静止判据不使用当前估计速度、深度、重力或投影，避免用待检验的状态自证静止。
+ */
 #pragma once
 #include <factor/ImuError.hpp>
 #include <visual/MultiFrame.hpp>
@@ -34,6 +40,7 @@ inline bool validRuntimeZupt(const ZuptParameters& p) {
 inline bool runtimeZuptActive(const ViParameters& p) {
     return p.imu.use&&p.imu.zupt.enabled&&(usesVision(p.mode)||!p.imu.zupt.require_visual_confirmation);
 }
+// 保存同一相机中的持久轨迹 ID 与原始像素；不做重力对齐或相机模型 warp。
 inline RuntimeVisualFrame captureRuntimeVisualFrame(const MultiFrame& frame) {
     RuntimeVisualFrame result;result.timestamp=frame.timestamp();result.cameraCount=frame.numFrames();
     result.activeCameraCount=frame.cameraSystem().numUsedCameras();
@@ -46,6 +53,8 @@ inline RuntimeVisualFrame captureRuntimeVisualFrame(const MultiFrame& frame) {
     }
     return result;
 }
+// 先要求连续 IMU 窗口通过方差/均值/重力范数检验，再按配置决定是否还需要视觉静止证据。
+// 若缺参考图像或共同轨迹不足，不能把“没有看到运动”解释为静止。
 inline RuntimeStationarityResult detectRuntimeStationarity(const ImuMeasurementDeque& samples,
     const ImuParameters& imu,const Time& time,const RuntimeVisualFrame* current,
     const std::deque<RuntimeVisualFrame>& acceptedHistory) {
@@ -76,6 +85,7 @@ inline RuntimeStationarityResult detectRuntimeStationarity(const ImuMeasurementD
     if(!cgmli::ceres::ImuError::initPose(interval,unused,limits,&result.imu)) {
         result.reason="imu_"+result.imu.reason;return result;
     }
+    // 此配置为 false 时仅依赖 IMU 静止判据；后面的视觉共同轨迹检查不会执行。
     if(!p.require_visual_confirmation) {result.stationary=true;result.reason="imu_stationary";return result;}
     if(!current||!current->cameraCount) {result.reason="visual_unavailable";return result;}
     const RuntimeVisualFrame* reference=nullptr;double closest=std::numeric_limits<double>::infinity();

@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 匹配器对外契约。query/train 是描述子行索引，cv::DMatch 距离是 256 bit Hamming，不是像素或角度误差。
+ * T_train_query 将查询相机点送到目标相机；图像掩膜、逐点开关、成对掩膜及预测窗口共同决定合法候选集合。
+ * OrbTrainIndex 和 guidance 中的缓存指针不拥有其数据，拥有者必须活过整个 matchGuided；设备行对象则用 shared_ptr 延长生命周期。
+ * 比值测试需要两个不同身份的邻居，单候选默认拒绝；跨相机同刻匹配还需要预先计算的有向 FOV 重叠掩膜。
+ */
+
 #pragma once
 
 #include <cameras/CameraBase.hpp>

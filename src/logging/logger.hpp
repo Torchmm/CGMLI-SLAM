@@ -1,3 +1,8 @@
+/**
+ * 【中文阅读导航】
+ * 日志辅助定义与输出约定。
+ * 日志级别、线程输出与计时仅用于诊断；理解性能时区分墙钟时间、并行调用之和和条件采样。
+ */
 #pragma once
 
 // Include before Windows.h to avoid its ERROR macro colliding with glog.

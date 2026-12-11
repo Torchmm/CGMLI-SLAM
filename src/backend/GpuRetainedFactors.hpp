@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：GpuRetainedFactors.hpp
+ * 设备端保留变量和冻结因子的轻量布局：预积分量、偏置参考、白化矩阵及先验块列索引。
+ * 这些结构是一次求解的数值快照，不拥有后端图或测量生命周期；offset 指参数数组，column/width 指局部正规方程。
+ */
 #pragma once
 
 #include <vector>

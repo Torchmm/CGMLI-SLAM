@@ -1,3 +1,10 @@
+/**
+ * 【中文阅读导航】
+ * 离线程序入口与生命周期管理。
+ * 读取配置后选择 BIN 或 CSV 数据源，连接输入回调、估计器及可视化。
+ * 生产者只负责送数据；控制线程调用 processFrame，退出时先解除阻塞再 join。
+ * 本文件的进度/墙钟时间不是传感器时间，accepted_updates 也不是几何内点数量。
+ */
 #include "CsvOffline.hpp"
 #include <offline/HiltiDatasetReader.hpp>
 #include <common/ViParametersReader.hpp>
@@ -126,6 +133,8 @@ int inspect(const fs::path& path) {
     return 0;
 }
 
+// 创建转换数据读取器和估计器，注册回调，控制主循环推进并安全收尾。
+// 生产者的 completion 仅反映输入进度，publications 反映接受状态数量。
 int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& output,
     cgmli::ViParameters& parameters, std::shared_ptr<cgmli::ViVisualizer::Output> visualization,
     const std::atomic<bool>* stop) {
@@ -239,6 +248,8 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
 }
 
 template <class Replay>
+// 统一处理 headless/桌面显示：有窗口时 UI 主循环与回放线程分工，
+// 异常先跨线程保存，退出时 join 后再在调用方重抛。
 int runReplay(const fs::path& config,bool headless,bool forceViewer,Replay replayInput) {
     cgmli::ViParameters parameters{};
     cgmli::ViParametersReader reader(config.u8string());
@@ -294,6 +305,7 @@ int runReplay(const fs::path& config,bool headless,bool forceViewer,Replay repla
 #endif
 }
 
+// 命令行分发与日志资源作用域；LocalFileLog 必须活到错误捕获之后，保留失败证据。
 int application(int argc,char** argv) {
     google::InitGoogleLogging(argv[0]); FLAGS_logtostderr=true;
     struct LoggingShutdown { ~LoggingShutdown() { google::ShutdownGoogleLogging(); } } shutdown;

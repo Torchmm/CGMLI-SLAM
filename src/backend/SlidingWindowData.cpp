@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：SlidingWindowData.cpp
+ * 滑窗测量与视觉轨迹事务实现：批量关联、种子建立、深度初始化、因子挂接、退出以及结果导出。
+ * 新深度从未初始化种子提升为图中带界 rho；锚点本身隐式定义三维点，其余合格观测才建立残差。
+ * 各 Impl 在外层检查点内修改，批次结束统一激活 pending 和验证索引，避免逐特征复制整窗；
+ * 已 consumed/Absorbed 的证据受专门规则保护，不能通过普通删除/再绑定绕过历史信息生命周期。
+ */
 #include "SlidingWindowManager.hpp"
 #include "WindowVisualFactor.hpp"
 #include <visual/MultiFrame.hpp>
@@ -14,6 +21,8 @@ bool SlidingWindowManager::applyVisualUpdates(const VisualUpdateBatch& batch,std
     if(!staged.applyVisualUpdatesImpl(batch,error) || !staged.valid(error)) return false;
     *this=std::move(staged); return true;
 }
+// 批量更新顺序遵循数据依赖：移除/退出旧对象，建种子与观测，改种子锚，最后初始化深度。
+// 延迟激活 pending，避免尚未完成的中间状态被因子注册看见；外层候选检查点负责整批失败回滚。
 bool SlidingWindowManager::applyVisualUpdatesImpl(const VisualUpdateBatch& batch,std::string& error) {
     // Restore on every return/exception; the owner still discards this private
     // checkpoint on failure. Promotion must not rescan the full graph per seed.
@@ -103,6 +112,8 @@ bool SlidingWindowManager::reanchorSeedImpl(LandmarkId id,const KeypointIdentifi
     point->second.anchor=anchor; point->second.anchorBearing=view->bearing;
     return true;
 }
+// 种子提升为成熟逆距离变量：检查 rho 边界与未消费观测，创建唯一图参数，再挂接可用视觉约束。
+// 初始化不能使同一历史 bearing 既留在冻结先验又重新作为独立新证据。
 bool SlidingWindowManager::initializeLandmarkImpl(LandmarkId id,double rho,std::string& error) {
     // Promotion adds an optimization coordinate, not a synthetic depth observation.
     // Depth/gauge observability still has to come from real multi-view measurements
@@ -192,6 +203,8 @@ bool SlidingWindowManager::removeObservationImpl(const KeypointIdentifier& key,s
 bool SlidingWindowManager::retireLandmark(LandmarkId id,std::string& error) {
     VisualUpdateBatch batch; batch.retiredLandmarks.push_back(id); return applyVisualUpdates(batch,error);
 }
+// 成熟路标退出需消去其 rho 并保留对其他状态的信息；清理非线性因子后同步观测 use/consumed 索引。
+// 简单擦除路标记录不等于正确完成信息生命周期。
 bool SlidingWindowManager::retireLandmarksImpl(const std::vector<LandmarkId>& ids,std::string& error) {
     // Eliminate the requested rho blocks jointly: a previous marginal prior may
     // couple them, so independently deleting residuals or summing separate priors
@@ -229,6 +242,8 @@ bool SlidingWindowManager::setLandmarkQuality(LandmarkId id,double quality,int c
     if(point==landmarks_.landmarks_.end() || !std::isfinite(quality) || quality<0) return false;
     point->second.quality=quality; point->second.classification=classification; return true;
 }
+// 三维点始终由当前接受图的锚位姿、共享标定、时间补偿 bearing 与 rho 派生，
+// 不是 LandmarkStore 中另一份可写 XYZ；这确保输出几何与优化版本一致。
 bool SlidingWindowManager::pointWorld(const BackendGraph& graph,const LandmarkStore& store,LandmarkId id,
     Eigen::Vector3d& point,std::string& error) const {
     const auto landmark=store.find(id);
@@ -316,6 +331,8 @@ void SlidingWindowManager::synchronizeFrame(StateId id,MultiFrame& target) const
         target.setLandmark(key.cameraIndex,key.keypointIndex,point.point,point.isInitialised);
     }
 }
+// 同时校验图与测量仓库之间的契约：帧/观测存在性、路标锚、rho 与 initialized 状态、
+// 活因子绑定及 absorbed 证据保护。仅检查 Ceres 参数维度不足以保证窗口生命周期一致。
 bool SlidingWindowManager::valid(std::string& error) const {
     if(!graph_.valid(&error) || !landmarks_.valid(error)) return false;
     if(order_.size()!=frames_.epochs_.size() || order_.size()!=frames_.records_.size()) {

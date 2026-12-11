@@ -1,0 +1,215 @@
+%YAML:1.0
+---
+# Candidate stereo calibration for parking01 (2026-12-10).
+# Based on wuhan_parking01_estimator.yaml with candidate right-camera T_SC.
+# Source: results/log_analysis_20261210_134552/candidate_extrinsics.json
+# Left camera, intrinsics and distortion retain the original calibration.
+# Run note: LVIO can run Wuhan parking01 with gravity-direction estimation disabled.
+# Baseline length remains 0.4 m. Diagnostic candidate for trajectory comparison.
+# i2Nav-Robot parking01: MID360 + external ADIS16465, full sequence with calibrated stereo.
+# B=S=ADIS16465 FLU; converted once with C=diag(1,-1,-1).
+# Measurements, IMU-relative extrinsics and ground-truth body all use FLU.
+# Input: H:/数据集/武汉大学/parking01/converted_mid360_adis16465_flu
+# Source: https://github.com/i2Nav-WHU/i2Nav-Robot
+# Adapted to the current selectively restored estimator. No second IMU-axis conversion.
+slam_mode: "lvio" # lio: MID360+IMU; vio: stereo+IMU; lvio: stereo+MID360+IMU.
+
+# Original optical-camera coordinates -> ADIS16465 FLU.
+cameras:
+  - camera_label: "left"
+    source_camera: "left_cam"
+    rostopic: "/avt_camera/left/image/compressed"
+    frame_id: "left_cam"
+    cam_model: "pinhole"
+    # Rational8 with k4=k5=k6=0 exactly represents the original five coefficients.
+    distortion_type: "radialtangential8"
+    image_dimension: [ 1600, 1200 ]
+    focal_length: [ 1064.895, 1065.2546 ]
+    principal_point: [ 801.4049, 624.68780000000004 ]
+    distortion_coefficients: [ -0.15160000000000001, 0.094200000000000006, 0.00016899999999999999, -0.00014200000000000001, -0.0229, 0, 0, 0 ]
+    T_SC: [ 0.0054919195601124638, -0.0020691363523113828, 0.99998277859886209, 0.089999999999999997, -0.99998050684616668, 0.0029593224002088959, 0.0054980304306235343, 0.20000000000000001, -0.0029706476111610886, -0.99999348052159176, -0.0020528436577435635, 0.053999999999999999, 0, 0, 0, 1 ]
+    camera_type: "color"
+    slam_use: "cgmli"
+  - camera_label: "right"
+    source_camera: "right_cam"
+    rostopic: "/avt_camera/right/image/compressed"
+    frame_id: "right_cam"
+    cam_model: "pinhole"
+    # Rational8 with k4=k5=k6=0 exactly represents the original five coefficients.
+    distortion_type: "radialtangential8"
+    image_dimension: [ 1600, 1200 ]
+    focal_length: [ 1063.2367999999999, 1063.4469999999999 ]
+    principal_point: [ 804.06709999999998, 630.01900000000001 ]
+    distortion_coefficients: [ -0.1517, 0.095899999999999999, -0.00010399999999999999, -1.8e-05, -0.023800000000000002, 0, 0, 0 ]
+    T_SC: [ 0.018182634213811964, 1.4011558360580414e-05, 0.99983468214336468, 0.10443490474467845, -0.99982797476355478, -0.0036626851409650605, 0.018182563564225235, -0.19973883997138758, 0.003662334399758313, -0.99999329224811995, -5.2588116138717572e-05, 0.054702384041344171, 0, 0, 0, 1 ]
+    camera_type: "color"
+    slam_use: "cgmli"
+
+camera_parameters:
+  timestamp_tolerance: 0.005
+  # Source headers are start-of-exposure times, unchanged; exposure delay may vary.
+  image_delay: 0.0
+  online_calibration:
+    do_extrinsics: false
+    estimate_camera_rig_translation: false
+    estimate_td_camera: true
+    td_camera_initial_s: 0.0
+    sigma_td_camera_s: 0.005
+    max_td_change_s: 0.025
+    do_extrinsics_final_ba: false
+    sigma_r: 0.01
+    sigma_alpha: 0.01
+    sigma_r_final_ba: 0.01
+    sigma_alpha_final_ba: 0.01
+
+frontend_parameters:
+  # imu / constant_velocity / none，仅切换匹配引导，后端 IMU 不变。
+  # 常速历史不足时退化为 none；无预测仍保留固定双目几何。
+  matching_prediction: "constant_velocity"
+  max_num_keypoints: 500
+  keyframe_parallax: 0.015
+  keyframe_translation: 0.10
+  keyframe_rotation: 0.10
+  keyframe_min_shared_tracks: 20
+  keyframe_low_motion_translation: 0.015
+  keyframe_low_motion_rotation: 0.015
+  parallelise_detection: true
+  num_matching_threads: 4
+  orb_pyramid_levels: 8
+  orb_scale_factor: 1.2
+  orb_fast_threshold: 20
+  orb_layer_fast: true
+  orb_boundary_fast: false
+  orb_adaptive_geometry: true
+  orb_grouped_balancing: true
+  orb_batch_descriptor_coordinates: true
+  pose_analytic_absolute_jacobians: true
+  orb_cuda_matcher: false
+  orb_cuda_early_integral: false
+  require_keyframe_anchor_for_promotion: true
+  max_tracking_seeds: 1000
+  seed_max_untracked_seconds: 0.5
+  orb_min_fast_threshold: 7
+  orb_virtual_focal_length: 0.0
+  orb_matching_threshold: 64
+
+
+imu_parameters:
+  zupt:
+    enabled: true
+    require_visual_confirmation: false
+    duration_s: 1.0
+    maximum_accel_std: 0.5
+    maximum_gyro_std: 0.05
+    maximum_mean_angular_speed: 0.05
+    maximum_gravity_error: 0.7
+    velocity_sigma_mps: 0.03
+  use: true
+  T_BS: [ 1.0, 0.0, 0.0, 0.0,
+          0.0, 1.0, 0.0, 0.0,
+          0.0, 0.0, 1.0, 0.0,
+          0.0, 0.0, 0.0, 1.0 ]
+  a_max: 160.0
+  g_max: 35.0
+  # Engineering comparison baseline: same noise values as hilti_robot_estimator.yaml.
+  # These are NOT measured ADIS16465 Allan parameters; no data scaling/filtering.
+  sigma_g_c: 0.00013548849713483453
+  sigma_a_c: 0.00067717845838848858
+  sigma_gw_c: 2.6867875817855036e-06
+  sigma_aw_c: 4.8555923907289822e-06
+  sigma_bg: 0.01
+  sigma_ba: 0.1
+  g0: [ 0.0, 0.0, 0.0 ]
+  a0: [ 0.0, 0.0, 0.0 ]
+  g: 9.81
+  estimate_gravity_direction: false
+  sigma_gravity_direction_rad: 0.1
+  s_a: [ 1.0, 1.0, 1.0 ]
+  max_sample_gap: 0.05
+
+
+estimator_parameters:
+  vins_landmark_migration: true
+  # Retain 10 image-frame states. A new image group temporarily occupies slot 11;
+  # optimize, then marginalize the oldest or second-newest frame back to 10.
+  # IMU samples provide inter-frame factors, never a separate frame quota.
+  window_size: 10
+  # Start with local VIO for debugging, without vocabulary/global-BA dependence.
+  do_loop_closures: false
+  do_final_ba: false
+  # Enable to limit cumulative Ceres Solve time; frontend/gate/build/marginalization are excluded.
+  enforce_realtime: true
+  realtime_min_iterations: 2
+  realtime_max_iterations: 12
+  realtime_time_limit: 0.04 # 40 ms of nonlinear solve time across the initial pass and outlier refits.
+  realtime_num_threads: 4
+  # Kept valid if global processing is explicitly enabled later.
+  full_graph_iterations: 30
+  full_graph_num_threads: 4
+  p_dbow: 0.6
+  backend_max_retries: 1
+  visual_nis_threshold: 9.210340371976184
+  skip_pre_nis_when_tracking_healthy: true # Keep the full post-solve gate before marginalization.
+  lightweight_non_keyframes: true # Refine the two newest poses and velocities before removing the penultimate frame.
+  lvio_force_margin_old: false # In LVIO, retire the oldest state whenever the window overflows.
+  # When enabled, fall back to a full solve if the newest IMU edge has post-solve NIS above 60.
+  lightweight_new_imu_nis_gate: false
+  max_consecutive_lightweight_frames: 10 # Run a full solve after this many consecutive lightweight solves. 0 disables them.
+  parallel_marginalization_accumulation: true # Use bounded thread-local normal equations on larger systems.
+  max_imu_interval_seconds: 10.0
+  incremental_imu: true
+  preserve_oldest_visual_information: true
+  preserve_lidar_information: false # Discard outgoing fixed-map LiDAR factors after window solve.
+  # Small state separator: compare with false (SPARSE_SCHUR) on the same input.
+  backend_dense_schur: true
+  cache_visual_pairs: true
+  # cpu, cuda (legacy), hybrid (CPU trial cost), schur (experimental), or audit.
+  backend_visual_batch: "schur" # Lowest backend latency in the GTX 1050 Ti replay comparison.
+  max_visual_imu_rotation_error: 0.2
+  max_visual_imu_position_error: 0.5
+  max_visual_imu_position_error_rate: 2.0
+
+output_parameters:
+  display_matches: true
+  display_overhead: true
+  display_lidar: true
+lidar:
+  rostopic: "/rslidar_points"
+  frame_id: "mid360"
+  # MID360 -> ADIS FLU: C4 * official MID360->ADIS FRD matrix (SO(3) projected).
+  T_SL: [ 0.99997668813819585, 0.005481177273423809, -0.0040718393709742607, 0, -0.0054987327282422054, 0.99997558146163124, -0.0043128202903996863, 0, 0.0040481006100483614, 0.0043351097069422133, 0.99998240969793073, 0.159, 0, 0, 0, 1 ]
+  point_timestamp: "float64_absolute_seconds"
+  header_timestamp: "last_point"
+  # Converter uses synchronized ROS header + offset_time, output last-point header.
+  # No extra scan-duration shift or empirical clock offset.
+  td_lidar_s: 0.0
+  # MID360 ~200k points/s; cover observed delayed startup plus queued history.
+  point_ring_capacity: 4000000
+  voxel_size_m: 0.6
+  voxel_max_level: 2
+  voxel_initial_capacity: 4096
+  map_radius_m: 100.0
+  voxel_allowed_error_m: 0.025
+  plane_min_points: 6
+  plane_max_eigenvalue_m2: 0.0025
+  plane_max_eigenvalue_ratio: 0.25
+  bootstrap_static_duration_s: 0.5
+  lidar_range_sigma_m: 0.015
+  lidar_angle_sigma_rad: 0.001
+  map_uncertainty_floor_m: 0.015
+  map_motion_error_limit_m: 0.03
+  plane_search_radius_min_m: 0.3
+  plane_search_range_ratio: 0.024
+  plane_search_radius_max_m: 1.5
+  point_plane_sigma_m: 0.06
+  nis_threshold: 6.634896601
+  max_plane_points: 160
+  enforce_full_rank_for_mapping: false
+  online_calibration:
+    do_extrinsics: false
+    estimate_translation: false
+    estimate_td_lidar: false
+    sigma_rotation_rad: 0.05
+    sigma_translation_m: 0.05
+    sigma_td_lidar_s: 0.005
+    max_td_deviation_s: 0.015

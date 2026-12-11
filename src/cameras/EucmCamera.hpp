@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 扩展统一相机 EUCM：rho=sqrt(beta*(x*x+y*y)+z*z)，以 alpha*rho+(1-alpha)*z 为投影分母，可描述宽角有效域。
+ * 内参顺序 fu,fv,cu,cv,alpha,beta，无独立二维畸变层；不能套用针孔相机的 z>0 条件解释所有合法射线。
+ * 反投影检查根号定义域、分母及标定范围，输出归一化单位方向，并可返回对像素的 3x2 雅可比。
+ * 投影/外部参数/齐次重载各自按当前实现返回状态；上层还会进行 finite、掩膜和正半射线检查。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_EUCMCAMERA_HPP_
 #define INCLUDE_CGMLI_CAMERAS_EUCMCAMERA_HPP_
 
@@ -120,6 +128,7 @@ public:
 
     /// \brief overwrite all intrinsics - use with caution !
     /// \param[in] intrinsics The intrinsics as a concatenated vector.
+    // 写入参数向量并同步焦距倒数等标量缓存。已有 ORB LUT、金字塔掩膜及描述 profile 并不会在这里自动重建，调用者需管理标定生命周期。
     inline bool setIntrinsics(const Eigen::VectorXd& intrinsics)
     {
         if (intrinsics.cols() != NumIntrinsics && intrinsics.rows() != NumIntrinsics) {
@@ -206,6 +215,8 @@ public:
     /// @param[out] imagePoint The image point.
     /// @return     Get information about the success of the projection. See
     ///             \ref ProjectionStatus for more information.
+    // EUCM 无导数投影：使用椭球范数 rho 与混合分母计算归一坐标，再转成像素。
+    // 本实现的状态检查为图像边界与掩膜；它没有针孔版本的单独 z 符号分支，上层需继续验证有限性与半射线方向。
     inline ProjectionStatus project(
         const Eigen::Vector3d& point, Eigen::Vector2d* imagePoint) const
     {
@@ -237,6 +248,8 @@ public:
     /// @param[out] intrinsicsJacobian The Jacobian of the projection function w.r.t. the intinsics.
     /// @return     Get information about the success of the projection. See
     ///             \ref ProjectionStatus for more information.
+    // 带导数投影同时展开 rho 与混合分母对三维点的导数；内参后两列来自 alpha/beta 对分母的影响。
+    // pointJacobian 在函数体中直接解引用，调用者需提供有效输出对象；intrinsicsJacobian 可选。
     inline ProjectionStatus project(
         const Eigen::Vector3d& point, Eigen::Vector2d* imagePoint,
         Eigen::Matrix<double, 2, 3>* pointJacobian,
@@ -303,6 +316,8 @@ public:
     /// @param[out] intrinsicsJacobian The Jacobian of the projection function w.r.t. the intinsics.
     /// @return     Get information about the success of the projection. See
     ///             \ref ProjectionStatus for more information.
+    // 用参数向量替代对象内参求值，不修改相机标定及缓存；参数顺序与 getIntrinsics 完全一致。
+    // 像素边界与掩膜仍采用该相机对象的图像定义，外部标定与图像域需由调用者保持一致。
     inline ProjectionStatus projectWithExternalParameters(
         const Eigen::Vector3d& point, const Eigen::VectorXd& parameters,
         Eigen::Vector2d* imagePoint, Eigen::Matrix<double, 2, 3>* pointJacobian,
@@ -478,6 +493,7 @@ public:
     /// @param[in]  imagePoint The image point.
     /// @param[out] direction  The Euclidean direction vector.
     /// @return     true on success.
+    // 便捷入口转发到带可选雅可比的反投影实现，两个入口共享定义域和归一化行为。
     inline bool backProject(const Eigen::Vector2d& imagePoint,
         Eigen::Vector3d* direction) const
     {
@@ -489,6 +505,8 @@ public:
     /// @param[out] direction          The Euclidean direction vector.
     /// @param[out] pointJacobian      Jacobian of the back-projection function  w.r.t. the point.
     /// @return     true on success.
+    // 反投影先核对焦距与 alpha/beta 范围；w 是根号定义域，求雅可比时额外避开 w≈0 的奇异边缘。
+    // 形成 EUCM 射线后归一化，雅可比左乘 (I-b*b^T)/|ray|，因此输出导数已经属于单位球面。
     inline bool backProject(const Eigen::Vector2d& imagePoint,
         Eigen::Vector3d* direction,
         Eigen::Matrix<double, 3, 2>* pointJacobian) const

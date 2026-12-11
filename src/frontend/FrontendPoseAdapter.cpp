@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：
+ * 把 MultiFrame 的轨迹身份与相机 bearing 转为广义位姿求解输入，并把求解结果索引映射回观测。
+ * 绝对输入保留世界有限点与所有合法观测；相对输入每个 landmark 只投一票，并在相机对之间平衡选择，避免重复相机观测虚增独立支持。
+ * 传入实时 T_BC 后，求解器通用 S 标记实际代表机体 B；相对位姿无尺度时只更新世界旋转并保留预测平移。
+ * absoluteInformation 用像素噪声经反投影传播得到条件固定地图信息，切空间为后端 LEFT [rho,theta]，不同于求解器内部的平移加法图表。
+ */
 #include <frontend/FrontendPoseAdapter.hpp>
 #include <visual/MultiFrame.hpp>
 #include <common/Parameters.hpp>
@@ -9,11 +16,10 @@
 #include <map>
 #include <set>
 #include <tuple>
-
 namespace cgmli { namespace frontend_pose {
 bool Options::valid() const {
-    // Frontend input is ordered by observation/landmark identity, not match quality.
-    // PROSAC requires a quality ordering that this ingestion path does not provide.
+// Frontend input is ordered by observation/landmark identity, not match quality.
+// PROSAC requires a quality ordering that this ingestion path does not provide.
     return !solver.ransac.progressive_sampling
         && minimumAbsoluteInliers>=3 && minimumRelativeInliers>=6 && minimumLoopLandmarks>=3
         && std::isfinite(absoluteInlierRatio) && absoluteInlierRatio>0 && absoluteInlierRatio<=1
@@ -24,6 +30,21 @@ bool Options::valid() const {
         && std::isfinite(budgetPredictionInlierRatio) && budgetPredictionInlierRatio>0 && budgetPredictionInlierRatio<=1
         && std::isfinite(budgetPredictionRmsFraction) && budgetPredictionRmsFraction>0 && budgetPredictionRmsFraction<=1
         && std::isfinite(solver.angularThreshold) && solver.angularThreshold>0 && solver.angularThreshold<0.5;
+}
+bool constantVelocityPrediction(const kinematics::Transformation& previous,
+    const kinematics::Transformation& latest,double historySeconds,double predictionSeconds,
+    kinematics::Transformation& output) {
+    if(!std::isfinite(historySeconds)||historySeconds<=0||!std::isfinite(predictionSeconds)||predictionSeconds<0
+        ||!previous.T().allFinite()||!latest.T().allFinite()
+        ||std::abs(previous.q().squaredNorm()-1)>1e-6||std::abs(latest.q().squaredNorm()-1)>1e-6)return false;
+    const double ratio=predictionSeconds/historySeconds;
+    if(!std::isfinite(ratio))return false;
+// 相对旋转在世界系左乘；AngleAxis 取最短 SO(3) 分支，不能逐分量外推四元数。
+    const Eigen::AngleAxisd angular((latest.q()*previous.q().conjugate()).normalized());
+    const kinematics::Transformation candidate(latest.r()+ratio*(latest.r()-previous.r()),
+        Eigen::Quaterniond(Eigen::AngleAxisd(ratio*angular.angle(),angular.axis()))*latest.q());
+    if(!candidate.T().allFinite())return false;
+    output=candidate;return true;
 }
 bool absolutePredictionHealthy(const pose_solver::AbsolutePoseCorrespondences& data,
     const kinematics::Transformation& T_WB,const Options& o) {
@@ -41,6 +62,7 @@ bool absolutePredictionHealthy(const pose_solver::AbsolutePoseCorrespondences& d
     return count>=o.minimumAbsoluteInliers && double(count)>=o.budgetPredictionInlierRatio*data.size()
         && std::sqrt(squared/std::max(size_t(1),count))<=o.budgetPredictionRmsFraction*o.solver.angularThreshold;
 }
+// 优先读 Frame 反投影缓存，缺失则调用相机模型；像素边界/掩膜检查后，用 T_BC 把中心与方向送到 B。
 bool makeRay(const MultiFrame& frame,const KeypointIdentifier& key,const Extrinsics& extrinsics,
     pose_solver::GeneralizedRay& ray) {
     if(key.frameId!=frame.id() || extrinsics.size()!=frame.numFrames()
@@ -81,6 +103,19 @@ AbsoluteInput absoluteInput(const MultiFrame& frame,const std::map<LandmarkId,Ei
 }
 RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
     const Extrinsics& firstExtrinsics,const Extrinsics& secondExtrinsics) {
+    return relativeInput(first,second,firstExtrinsics,secondExtrinsics,false);
+}
+int relativeDescriptorDistance(const MultiFrame& first,const MultiFrame& second,const RelativeObservation& pair) {
+    const auto& a=first.descriptors(pair.first.cameraIndex);
+    const auto& b=second.descriptors(pair.second.cameraIndex);
+    if(a.empty() || b.empty() || a.cols!=b.cols || a.type()!=b.type() ||
+        pair.first.keypointIndex>=static_cast<size_t>(a.rows) ||
+        pair.second.keypointIndex>=static_cast<size_t>(b.rows)) return 256;
+    return static_cast<int>(cv::norm(a.row(static_cast<int>(pair.first.keypointIndex)),
+        b.row(static_cast<int>(pair.second.keypointIndex)),cv::NORM_HAMMING));
+}
+RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
+    const Extrinsics& firstExtrinsics,const Extrinsics& secondExtrinsics,bool rankDescriptors) {
     if(first.id()==second.id()) return {};
     using Ray=std::pair<KeypointIdentifier,pose_solver::GeneralizedRay>;
     using Groups=std::map<LandmarkId,std::vector<Ray>>;
@@ -99,10 +134,11 @@ RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
     for(const auto& item:a) {
         auto other=b.find(item.first); if(other==b.end()) continue;
         const Ray *bestA=nullptr,*bestB=nullptr;
-        std::tuple<size_t,bool,size_t,size_t,size_t,size_t> score;
+        std::tuple<int,size_t,bool,int,size_t,size_t,size_t,size_t> score;
         for(const auto& x:item.second) for(const auto& y:other->second) {
-            const auto candidate=std::make_tuple(used[{x.first.cameraIndex,y.first.cameraIndex}],
-                x.first.cameraIndex!=y.first.cameraIndex,x.first.cameraIndex,y.first.cameraIndex,
+            const int distance=rankDescriptors?relativeDescriptorDistance(first,second,{x.first,y.first,item.first}):0;
+            const auto candidate=std::make_tuple(distance/16,used[{x.first.cameraIndex,y.first.cameraIndex}],
+                x.first.cameraIndex!=y.first.cameraIndex,distance,x.first.cameraIndex,y.first.cameraIndex,
                 x.first.keypointIndex,y.first.keypointIndex);
             if(!bestA || candidate<score) { bestA=&x; bestB=&y; score=candidate; }
         }
@@ -113,6 +149,7 @@ RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
     }
     return output;
 }
+// 米制全位姿直接复合 firstPose*relative；纯旋转或中心无尺度解只复合旋转并保留 predicted.r。
 bool relativeWorldSeed(const kinematics::Transformation& firstPose,const kinematics::Transformation& predicted,
     const pose_solver::PoseSolverResult& result,bool rotationOnly,kinematics::Transformation& seed) {
     const auto valid=[](const kinematics::Transformation& pose) {
@@ -158,6 +195,8 @@ bool logarithm(const Eigen::Vector3d& predicted,const Eigen::Vector3d& observed,
     return value.allFinite();
 }
 }
+// 固定地图和外参条件下累加白化球面残差 J^T J，信息不含地图不确定性或边缘化相关性。
+// 像素 sigma 随 octave 放大，经相机反投影导数传播到 bearing 的二维切平面。
 bool absoluteInformation(const MultiFrame& frame,const Extrinsics& extrinsics,const AbsoluteInput& input,
     const pose_solver::PoseSolverResult& result,double pixelSigma,double pyramidScale,
     Eigen::Matrix<double,6,6>& information) {
@@ -193,6 +232,7 @@ bool absoluteInformation(const MultiFrame& frame,const Extrinsics& extrinsics,co
             value=whiten*tangent.transpose()*angular; return value.allFinite();
         };
         Eigen::Matrix<double,2,6> J;
+// 信息矩阵的数值微分明确使用后端 LeftSE3Manifold，列序为平移 rho 后旋转 theta。
         for(int column=0;column<6;++column) {
             const double h=column<3?1e-6*std::max(1.0,result.pose.r().norm()):1e-7;
             Eigen::Matrix<double,6,1> delta=Eigen::Matrix<double,6,1>::Zero();
@@ -208,6 +248,7 @@ bool absoluteInformation(const MultiFrame& frame,const Extrinsics& extrinsics,co
         if(!J.allFinite()) return false; total+=J.transpose()*J;
     }
     if(!total.allFinite() || total.diagonal().minCoeff()<=0) return false;
+// 先按对角尺度归一再验谱，退化时返回 false，不加人为阻尼填补不可观测方向。
     const Eigen::Matrix<double,6,1> scale=total.diagonal().cwiseSqrt().cwiseInverse();
     const Eigen::Matrix<double,6,6> normalized=scale.asDiagonal()*total*scale.asDiagonal();
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> spectrum(normalized);

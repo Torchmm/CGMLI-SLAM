@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 位姿求解统一类型与坐标约定。GeneralizedRay=origin+depth*direction，合法点要求 depth>0，方向覆盖完整单位球面。
+ * PoseSolverOptions 的角阈值/残差为弧度；PoseLib 的像素重投影阈值不在该包装中评分。
+ * PoseSolverResult::inliers 下标对应调用者原向量；绝对输出 T_WS，相对输出 T_S1S2，且仅 Success 有效。
+ * timing 部分统计为包含关系，scoring 与 refinement 不可直接相加当总耗时。
+ */
+
 #pragma once
 
 #include <cstddef>

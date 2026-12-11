@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 通用双射线快速三角化辅助实现：输入两相机中心 p1/p2 与同一坐标系中的方向 e1/e2，sigma 为角度噪声尺度。
+ * 通过 2x2 最近点方程求两条射线上的距离，再取最近点中点；不可逆或距离太小的分支返回启发式远点并单独标记 parallel。
+ * isValid 与 isParallel 各自描述角一致性与视差退化，不能将 parallel 直接等同于无效。
+ * 当前关联层的逆距离初始化另见 FrontendAssociation::triangulate，其点必须留在锚定射线上，不直接使用本中点算法。
+ */
+
 #include <frontend/stereo_triangulation.hpp>
 #include <kinematics/operators.hpp>
 #include <kinematics/Transformation.hpp>

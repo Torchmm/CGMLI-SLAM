@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 默认稀疏盒滤波描述后端：把 512 个端点在编译期去重为 375 个位置，用积分图计算变形后位置的局部均值，再恢复 256 个比较位。
+ * 盒半宽用参考高斯方差经 warp 后的对角分量近似，滤波相关/剪切被有意近似；它与高斯整块参考不是同一描述子 profile。
+ * 积分图坐标是像素单元边界，中心需加 0.5；分数边界双线性积分对应分段常量像素的精确面积积分。
+ * 支持域检查还覆盖重力极点纹理方向探针；任意方向包围圈用于方向尚未求出时的保守筛选。
+ */
+
 #pragma once
 #include <visual/features/OrbBriefPattern.hpp>
 #include <Eigen/Core>
@@ -15,6 +23,7 @@ namespace cgmli {
                 int pairs[256][2]{};
                 int count = 0;
             };
+            // 编译期给相同 (x,y) 建统一索引；保留每 bit 的有序端点映射，去重不会改变比较方向和 bit 打包顺序。
             constexpr SparseOrbPattern uniqueOrbPattern() {
                 SparseOrbPattern result;
                 int indices[31][31]{}; // index+1; bounded linear work at compile time.
@@ -32,12 +41,14 @@ namespace cgmli {
             inline constexpr SparseOrbPattern kSparseOrbPattern = uniqueOrbPattern();
             static_assert(kSparseOrbPattern.count == 375, "OpenCV ORB pattern must contain 375 unique positions");
 
+            // 根据 warp 的两行范数取二维盒宽，最小半宽 0.5 表示至少覆盖一个像素单元，避免压缩变形退化为点采样。
             inline Eigen::Vector2d sparseBoxHalfSize(const Eigen::Matrix2d& warp) {
                 // Uniform-box variance h^2/3 matches the diagonal of sigma_ref^2 W W^T,
                 // sigma_ref=2. Correlation/shear of the filter itself is intentionally approximated.
                 return Eigen::Vector2d(std::max(0.5, 3.4641016151377546 * warp.row(0).norm()),
                     std::max(0.5, 3.4641016151377546 * warp.row(1).norm()));
             }
+            // 在计算任何整数索引前检查有限坐标与整块支持边界；无效积分为零才接受，掩膜中间的洞也会被拒绝。
             inline bool sparseSupportValid(const cv::Size& size, const cv::Mat& invalidIntegral,
                 const Eigen::Vector2d& centre, const Eigen::Matrix2d& warp, bool anyRotation = false) {
                 if (!warp.allFinite() || !centre.allFinite() || invalidIntegral.type() != CV_64FC1 ||
@@ -74,6 +85,8 @@ namespace cgmli {
                       valid_(integral.type()==cv::traits::Type<Pixel>::value && integral.cols>=2 && integral.rows>=2
                           && half.allFinite() && half.minCoeff()>=0.5) {}
                 bool valid() const { return valid_; }
+                // 由四个分数前缀查询作矩形面积差，除以盒面积得到均值。
+                // 支持同时覆盖上下边界和右下端点，使用 cols-2/rows-2 限制双线性索引基点。
                 bool sample(const Eigen::Vector2d& pixel,float& value) const {
                     if(!valid_ || !pixel.allFinite()) return false;
                     const double x0=pixel.x()+0.5-half_.x(),x1=pixel.x()+0.5+half_.x();
@@ -107,6 +120,7 @@ namespace cgmli {
                 if(integral.type()==CV_32SC1) return BasicSparseBoxSampler<int>(integral,half).sample(pixel,value);
                 return SparseBoxSampler(integral,half).sample(pixel,value);
             }
+            // 重力极点使用参考圆盘上 29 个固定探针估计一阶灰度矩；若纹理矩相对总灰度太小则拒绝不稳定方向。
             template<class Pixel> inline bool sparseTextureOrientationTyped(const cv::Mat& integral, const Eigen::Vector2d& centre,
                 const Eigen::Matrix2d& warp, double& angleDegrees) {
                 const Eigen::Vector2d half = sparseBoxHalfSize(warp);
@@ -128,6 +142,8 @@ namespace cgmli {
                 return integral.type()==CV_32SC1?sparseTextureOrientationTyped<int>(integral,centre,warp,angleDegrees)
                     :sparseTextureOrientationTyped<double>(integral,centre,warp,angleDegrees);
             }
+            // 把 375 个参考点经同一 warp+centre 映到层图像，批矩阵或逐点两路径共享采样与比较语义。
+            // 先全部采样成功再清零 bits 并按表打包，任一支持失败则整体返回 false。
             template<class Pixel> inline bool sparseOrbDescriptorTyped(const cv::Mat& integral, const Eigen::Vector2d& centre,
                 const Eigen::Matrix2d& warp, std::array<uchar, 32>& bits,bool batchCoordinates=true) {
                 const Eigen::Vector2d half = sparseBoxHalfSize(warp);

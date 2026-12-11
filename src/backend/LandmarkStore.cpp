@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：LandmarkStore.cpp
+ * 路标几何身份和观测索引的拥有式存储；优化 rho 唯一存放在 BackendGraph，避免第二份可写深度。
+ * 按帧、路标、因子维护索引，consumed 记录已吸收入先验的观测身份；删除记录时仍须防止历史证据被再次当成新测量。
+ * TrackingOnly 为关联/候选信息，LiveFactor 对应当前非线性残差，Absorbed 表示证据已进入历史先验；锚点可隐式参与残差而没有独立 factorId。
+ */
 #include "LandmarkStore.hpp"
 #include <Eigen/LU>
 #include <cmath>
@@ -86,6 +92,8 @@ void LandmarkStore::eraseFrame(StateId id) {
     while(last!=absorbedKeys_.end() && last->frameId==id.value()) ++last;
     absorbedKeys_.erase(first,last);
 }
+// 将因子移除映射回观测状态：absorbed 决定证据是否已进入先验。
+// 索引清理与 consumed 身份保护一起执行，避免活跃 residual ID 与观测引用失配。
 void LandmarkStore::factorRemoved(uint64_t factor,bool absorbed) {
     auto it=byFactor_.find(factor); if(it==byFactor_.end()) return;
     const auto key=it->second;

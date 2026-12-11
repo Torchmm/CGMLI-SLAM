@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 头文件形式的调试证据采集工具。
+ * 只有安装了当前 caseDirectory 才创建文件，但数值断言无论是否输出产物都会生效。
+ * 相对导数误差用实际参考范数缩放，并加绝对容差处理零/抵消情况。
+ */
 #pragma once
 // Header-only instrumentation: standalone regression sources still link without
 // the debug runner. No artifact is created unless a runner installs a case scope.
@@ -26,6 +32,7 @@ inline std::ofstream artifactFile(const std::string& name) {
 }
 /// Upper-bound error metric. A failed/nonfinite measurement fails the case even
 /// when no runner is active; evidence is appended BEFORE raising the failure.
+// 先写数值证据再决定抛错，保证失败用例也能留下误差与容差记录。
 inline void recordError(const std::string& name,double error,double limit) {
     const bool passed=std::isfinite(error) && std::isfinite(limit) && error>=0 && error<=limit;
     if(!caseDirectory.empty()) {

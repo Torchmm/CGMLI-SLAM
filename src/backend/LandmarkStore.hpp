@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：LandmarkStore.hpp
+ * 路标几何身份和观测索引的拥有式存储；优化 rho 唯一存放在 BackendGraph，避免第二份可写深度。
+ * 按帧、路标、因子维护索引，consumed 记录已吸收入先验的观测身份；删除记录时仍须防止历史证据被再次当成新测量。
+ * TrackingOnly 为关联/候选信息，LiveFactor 对应当前非线性残差，Absorbed 表示证据已进入历史先验；锚点可隐式参与残差而没有独立 factorId。
+ */
 #pragma once
 #include "WindowDataTypes.hpp"
 #include <map>

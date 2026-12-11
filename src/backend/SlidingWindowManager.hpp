@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：SlidingWindowManager.hpp
+ * 固定窗口的拓扑与所有权管理器：维护 epoch 顺序、参数块、活动/待激活因子、帧和路标仓库。
+ * OLD 与 SECOND_NEW 决定退出状态，IMU 桥接、路标处理和 Schur 先验共同保持存活状态约束。
+ * 退出流程在候选图和候选测量仓库上完成，只有完整验证成功才替换原窗；逻辑键与 owner 决定级联删除范围。
+ */
 #pragma once
 #include "Marginalizer.hpp"
 #include "FrameStore.hpp"

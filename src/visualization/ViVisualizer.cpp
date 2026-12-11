@@ -1,3 +1,9 @@
+/**
+ * 【中文阅读导航】
+ * 可视化数据捕获与 OpenCV 调试图绘制。
+ * 提取时保存缩略特征副本，验收后关联轨迹/投影再绘制；展示中的 retained 不是几何内点证书。
+ * 绘图在输出副本上执行，不应反向改变估计状态、关键点编号或匹配结果。
+ */
 
 #include <kinematics/Transformation.hpp>
 
@@ -28,6 +34,7 @@ const cv::Scalar debugYellow(0,220,255), debugGreen(50,230,50), debugRed(60,60,2
 void debugText(cv::Mat& image,const std::string& text,int x,int y,double scale=0.45) {
   cv::putText(image,text,cv::Point(x,y),cv::FONT_HERSHEY_SIMPLEX,scale,debugWhite,1,cv::LINE_AA);
 }
+// 绘图前统一成可上色的图像副本，防止 cv::line/circle 等调试绘制修改输入灰度图。
 cv::Mat colorCopy(const cv::Mat& image) {
   cv::Mat result;
   if(image.empty()) return result;
@@ -36,6 +43,7 @@ cv::Mat colorCopy(const cv::Mat& image) {
   else result=image.clone();
   return result;
 }
+// 把多个面板按固定网格排版，并添加标题/图例；不同面板表达不同诊断集合。
 cv::Mat debugBoard(const std::vector<cv::Mat>& panels,const std::string& title,const std::string& legend) {
   if(panels.empty()) return {};
   const int columns=std::min(2,int(panels.size())),rows=(int(panels.size())+columns-1)/columns;
@@ -46,6 +54,8 @@ cv::Mat debugBoard(const std::vector<cv::Mat>& panels,const std::string& title,c
   return result;
 }
 using FeatureCamera=ViVisualizer::FeatureCamera;
+// 连接两个特征副本中指定索引的像素，使用调试匹配的 retained 标志区分显示。
+// 缩略图坐标缩放只影响展示，原图特征索引与几何门限保持不变。
 cv::Mat matchPanel(const FeatureCamera& left,const FeatureCamera& right,
     const std::vector<const FeatureMatchDebug*>& matches,const std::string& title) {
   cv::Mat result(250,640,CV_8UC3,cv::Scalar(16,16,16));
@@ -86,6 +96,7 @@ cv::Mat noMatchesPanel(const std::string& message) {
 }
 }
 
+// 捕获适合跨线程绘图的缩略图与特征信息；不改变原图及冻结特征索引。
 std::shared_ptr<const ViVisualizer::FeatureFrame> ViVisualizer::captureFeatures(const MultiFrame& frame) {
   auto result=std::make_shared<FeatureFrame>(); result->id=frame.id(); result->timestampNs=frame.timestamp().toNSec();
   result->cameras.resize(frame.numFrames());
@@ -101,6 +112,7 @@ std::shared_ptr<const ViVisualizer::FeatureFrame> ViVisualizer::captureFeatures(
   return result;
 }
 
+// 统一尺寸拼接各相机图像，空图像保留占位，不通过重排相机改变 rig 顺序。
 cv::Mat ViVisualizer::cameraMosaic(const std::vector<cv::Mat>& images,const std::string& title) {
   std::vector<cv::Mat> panels;
   for(size_t c=0;c<images.size();++c) {
@@ -115,6 +127,7 @@ cv::Mat ViVisualizer::cameraMosaic(const std::vector<cv::Mat>& images,const std:
   return debugBoard(panels,title,"Reprojection residuals: cyan projection to measured keypoint; backend accepted state");
 }
 
+// 绘制检测/匹配/投影等不同诊断层。颜色与连线代表对应调试集合，不能统一解释为有效约束。
 std::map<std::string,cv::Mat> ViVisualizer::drawFeatureDebug(const FeatureDebugData& data) {
   std::map<std::string,cv::Mat> views; if(!data.current) return views;
   const auto& frame=*data.current; const size_t cameras=frame.cameras.size();
@@ -181,6 +194,7 @@ std::map<std::string,cv::Mat> ViVisualizer::drawFeatureDebug(const FeatureDebugD
   return views;
 }
 
+// 依据接受轨迹绘制二维投影和窗口状态，自动选择显示范围；不是在此做轨迹对齐或优化。
 cv::Mat ViVisualizer::drawTrajectory(const VisualizationData& data) {
   std::vector<cv::Mat> panels;
   const Eigen::Vector3d current=data.trajectory.empty()?Eigen::Vector3d(data.T_WS.r()):data.trajectory.back().position;
@@ -216,6 +230,7 @@ cv::Mat ViVisualizer::drawTrajectory(const VisualizationData& data) {
     "gray=accepted history; yellow=active window (rings=keyframes); green=current; gravity-aligned local frame, no GT alignment");
 }
 
+// 将局部地图按当前 origin/显示范围栅格化，点颜色与抽样仅用于可读性。
 cv::Mat ViVisualizer::drawLidarMap(const VisualizationData& data) {
   if(!data.lidarDebug) return {};
   const auto& lidar=*data.lidarDebug;
@@ -268,6 +283,8 @@ cv::Mat ViVisualizer::drawLidarMap(const VisualizationData& data) {
       "Voxel height: blue low, orange high | cyan: deskewed scan at association pose | white ring: local origin");
 }
 
+// 分开展示点面几何与优化前后修正，匹配状态来自已准备的 LiDAR 调试数据。
+// 图像中的上/下方向由绘图投影定义，不能代替真实 W 系高度数值。
 cv::Mat ViVisualizer::drawLidarMatches(const VisualizationData& data) {
   if(!data.lidarDebug) return {};
   const auto& lidar=*data.lidarDebug;
@@ -371,6 +388,7 @@ cv::Mat ViVisualizer::drawLidarMatches(const VisualizationData& data) {
   return debugBoard({geometry,corrections},title.str(),legend.str());
 }
 
+// 按相机绘制接受后轨迹和投影信息，结果为独立显示图像，绘制不改观测集合。
 std::vector<cv::Mat> ViVisualizer::drawFeatureTrackImages(const VisualizationData& data) {
   if(!data.currentFrames || data.currentFrames->id()<lastTrailFrame_) return {};
   const auto& frame=*data.currentFrames; std::vector<cv::Mat> panels;
@@ -427,6 +445,7 @@ std::vector<cv::Mat> ViVisualizer::drawFeatureTrackImages(const VisualizationDat
   return panels;
 }
 
+// 把短时间历史轨迹投影到面板，追踪使用持久地标身份，而不是相邻帧关键点行号。
 cv::Mat ViVisualizer::drawTrackTrails(const VisualizationData& data) {
   auto panels=drawFeatureTrackImages(data);
   if(panels.empty()) return {};
@@ -445,10 +464,12 @@ ViVisualizer::ViVisualizer(ViParameters &parameters)
 ViVisualizer::~ViVisualizer() {
 }
 
+// 保存绘图所需相机系统和开关；这里不创建或改变估计器中的优化参数。
 void ViVisualizer::init(ViParameters &parameters) {
   parameters_ = parameters;
 }
 
+// 绘制调用者给定的两端图像/匹配，展示数据与后端几何内点验收分离。
 cv::Mat ViVisualizer::drawMatches(const VisualizationData& data,
                                    size_t image_number) {
 
@@ -561,6 +582,7 @@ cv::Mat ViVisualizer::drawMatches(const VisualizationData& data,
 }
 
 
+// 按输入关键点与可选背景生成检测诊断图，不执行新的特征检测或关联。
 cv::Mat ViVisualizer::drawKeypoints(const VisualizationData& data,
                                      size_t cameraIndex) {
 

@@ -1,3 +1,11 @@
+/*
+ * 中文阅读导引：
+ * 位姿求解内部数值工具：S2 对数残差及导数、PoseLib 四元数适配、Huber LM 与列尺度归一化可观测秩检查。
+ * 这里的增量使用 Transformation::oplus，即平移直接相加、旋转左乘；它不是后端含平移耦合项的完整 LEFT-SE3 图表。
+ * 球面对跖点的 log 不唯一，返回失败；合法宽角射线无需 z 归一化。
+ * LM 只在代价下降时写入候选，阻尼失败重试复用同一线性化；该内层过程不取代 PoseLib 的 RANSAC/LO 调度。
+ */
+
 #pragma once
 
 #include <visual/pose_solver/PoseSolverTypes.hpp>
@@ -31,6 +39,8 @@ namespace cgmli {
             }
             /// Derivative of the SAME S2 log used below, including normalization.
             /// The antipode has no unique logarithm and remains invalid.
+            // 对单位方向的球面 log 求解析导数，同时包含 predicted 的归一化雅可比。
+            // 小角使用稳定展开，反向对跖点没有唯一 log，按失败处理。
             inline bool sphericalLinearization(const Eigen::Vector3d& predicted,const Eigen::Vector3d& observed,
                 Eigen::Vector3d& residual,Eigen::Matrix3d& derivative) {
                 const double length=predicted.stableNorm();
@@ -119,6 +129,7 @@ namespace cgmli {
                 }
                 return values.allFinite();
             }
+            // 用与实际更新相同的 oplus 图表作六列扰动；两侧合法取中心差分，仅一侧合法时退到单侧差分。
             inline bool numericalJacobian(const Pose& pose, const Indices& ids, int rowsPerMatch,
                 const ResidualFunction& residual, const ConstraintFunction& constrain,
                 const Eigen::VectorXd& values, Eigen::MatrixXd& jacobian) {
@@ -148,6 +159,8 @@ namespace cgmli {
             }
             /// Multi-inlier Huber LM in the project's [translation,left-rotation] tangent.
             /// The outer LO schedule and stopping policy remain exclusively in PoseLib.
+            // Huber 权重按一条对应的整块残差范数计算，解析路径直接累加 6x6 法方程，数值路径作中心差分参考。
+            // 阻尼仅用于求步，不构造最终信息矩阵，也不替代可观测性检查。
             inline bool refine(Pose& pose, const Indices& ids, int rowsPerMatch, const PoseSolverOptions& o,
                 const ResidualFunction& residual, const ConstraintFunction& constrain,
                 const LinearizationFunction& linearize = {},PoseSolverTiming* timing=nullptr) {
@@ -163,6 +176,7 @@ namespace cgmli {
                     if(timing) ++timing->loIterations;
                     // A rejected damping trial leaves the linearization point and
                     // robust weights unchanged. Reuse H/g until a step is accepted.
+                    // 只有线性化点发生变化才重算 H/g 和 Huber 权重；单纯增大阻尼重试仍复用同一个线性模型。
                     if(!linearizationValid) {
                         normal.setZero(); gradient.setZero();
                         if(linearize) {
@@ -191,6 +205,7 @@ namespace cgmli {
                     if (gradient.lpNorm<Eigen::Infinity>() < 1e-12) break;
                     Matrix6 damped = normal;
                     damped.diagonal().array() += damping * (normal.diagonal().array() + 1e-12);
+                    // 解阻尼法方程得到 [平移,左旋转] 步长；步长非有限直接失败，极小步长提前停止。
                     const Vector6 delta = damped.ldlt().solve(-gradient);
                     if (!delta.allFinite()) return false;
                     // A vanishing damped step cannot improve representable cost;
@@ -202,6 +217,8 @@ namespace cgmli {
                         evaluate(candidate, ids, rowsPerMatch, residual, trial);
                     const double trialCost = valid ? huberCost(trial, rowsPerMatch, cutoff)
                         : std::numeric_limits<double>::infinity();
+                    // 真实非线性 Huber 代价下降才提交 pose，随后降低阻尼并使线性化失效。
+                    // 相对代价改善过小时可提前终止；拒绝步则只提高阻尼而不改变状态。
                     if (trialCost < cost) {
                         if(timing) ++timing->acceptedLoSteps;
                         const double improvement=cost-trialCost,previousCost=cost;
@@ -219,6 +236,7 @@ namespace cgmli {
                 }
                 return validPose(pose);
             }
+            // 验秩前按列范数缩放以平衡米与弧度，极小列直接置零，避免把无约束方向人为放大。
             inline bool observable(const Pose& pose, const Indices& ids, int rowsPerMatch, int rank,
                 const PoseSolverOptions& o, const ResidualFunction& residual,
                 const ConstraintFunction& constrain,const LinearizationFunction& linearize = {}) {

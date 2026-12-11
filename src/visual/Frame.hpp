@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 单相机帧容器：图像、相机几何、关键点、描述子、轨迹 ID 与导出地图坐标按关键点索引关联。
+ * 检测/描述可能删点，因而需在最终行序确定后重建关联数组；addStates 冻结之后不能再以重提取替换这些索引。
+ * cv::Mat 及标定/提取器指针具有共享所有权语义；反投影缓存只读共享，关键点或几何变化时失效。
+ * 设备描述子通过 shared_ptr 保持所有者存活，复制 Frame 的行为应以各复制函数为准，不能假定所有缓存都随普通复制继承。
+ */
+
 #ifndef INCLUDE_CGMLI_FRAME_HPP_
 #define INCLUDE_CGMLI_FRAME_HPP_
 
@@ -56,6 +64,8 @@ class Frame
 
   /// \brief Copy constructor
   /// @param[in] other The other frame.
+  // 普通复制构造只按本体显式列表复制图像/几何/提取器，关键点与关联数组不在这里复制。
+  // 后端冻结或提案复制测量应使用相应显式流程，不能把 Frame 拷贝视为完整快照。
   inline Frame(const Frame& other) : image_(other.image_), depthImage_(other.depthImage_),
     cameraGeometry_(other.cameraGeometry_), detector_(other.detector_),
     extractor_(other.extractor_)
@@ -146,6 +156,7 @@ class Frame
   /// \brief Detect keypoints. This uses virtual function calls.
   ///        That's a negligibly small overhead for many detections.
   /// \return The number of detected points.
+  // 检测先清空旧关键点、描述子和关联容器；此时关键点仍可在 describe 中被删除，所以不提前建立最终关联数组。
   inline int detect() {
       // make sure things are set to zero for safety
       keypoints_.clear();
@@ -169,6 +180,7 @@ class Frame
   /// \brief Describe keypoints. This uses virtual function calls.
   ///        That's a negligibly small overhead for many detections.
   /// \return The number of detected points.
+  // 描述器可能重排/删除关键点；返回后按最终关键点数统一建立 ID/坐标/初始化数组，所有旧关联清零。
   inline int describe() {
       cudaDescriptorRows_.reset();
       invalidateFeatureCaches();
@@ -192,6 +204,7 @@ class Frame
   /// \brief Compute the back projections. Caching them should speed up things like repeated
   /// triangulations.
   /// \return The number of back projected points.
+  // 逐关键点建立带有效标记的只读方向缓存；几何改变或关键点替换后必须重算。
   inline int computeBackProjections() {
       auto cache=std::make_shared<BackProjectionCache>();
       cache->rays.assign(keypoints_.size(),Eigen::Vector3d::Zero()); cache->valid.resize(keypoints_.size());
@@ -211,6 +224,7 @@ class Frame
 
   /// Share immutable camera-coordinate rays after an explicit feature copy.
   /// A reset on either frame detaches its pointer; no mutable cache alias escapes.
+  // 仅当相机对象及像素行序完全相同才共享缓存，不以关键点数量相等作为充分条件。
   inline bool shareBackProjections(const Frame& source) {
       if(this==&source) return bool(backProjectionCache_);
       backProjectionCache_.reset();
@@ -392,6 +406,8 @@ class Frame
   /// \brief Provide keypoints externally.
   /// @param[in] keypoints A vector of keyoints.
   /// \return whether or not the operation was successful.
+  // 外部替换关键点会清空描述子/profile/设备行及 bearing 缓存，并按新行序重置轨迹关联。
+  // 调用后需依次补最终描述子与 profile，再计算反投影，不能在后端冻结后这样重置。
   inline bool resetKeypoints(const std::vector<cv::KeyPoint> & keypoints) {
       keypoints_ = keypoints;
       descriptors_.release();
@@ -411,6 +427,7 @@ class Frame
   /// \brief provide descriptors externally
   /// @param[in] descriptors A vector of descriptors.
   /// \return whether or not the operation was successful.
+  // 这里仅安装 cv::Mat 浅共享视图，并清理设备描述/profile；不验证行数，由 OrbFrontendFeatures::validateDescriptors 统一把关。
   inline bool resetDescriptors(const cv::Mat & descriptors) {
       descriptors_ = descriptors;
       cudaDescriptorRows_.reset();
@@ -445,6 +462,7 @@ class Frame
   cv::Mat descriptors_;  ///< we store the descriptors using OpenCV's matrices
   std::shared_ptr<const features::detail::OrbCudaDescriptorRows> cudaDescriptorRows_;
   std::vector<uint64_t> landmarkIds_;  ///< landmark Id, if associated -- 0 otherwise
+  // 该容器本身不强制坐标语义，保存调用方导出的齐次点；当前后端同步帧时使用世界坐标，不能只凭下面历史成员注释推断在 C 中。
   std::vector<Eigen::Vector4d, Eigen::aligned_allocator<Eigen::Vector4d>> landmarks_; ///< pos in C.
   std::vector<bool> landmarkInitialisations_; ///< Store landmark initialisation stati.
 };

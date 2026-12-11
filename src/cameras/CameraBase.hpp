@@ -1,4 +1,12 @@
 
+/*
+ * 中文阅读导引：
+ * 统一相机几何接口：相机坐标三维点与原图像素之间的投影/反投影，以及点和内参雅可比。
+ * ProjectionStatus 区分几何无效、后方、图外、掩膜和成功，调用方应逐项解释，不能假定写出像素就表示有效观测。
+ * 掩膜遵循 OpenCV 的 0 无效/非零有效；backProject 输出方向的长度依模型而异，球面算法需显式归一化。
+ * 相机模型不包含世界/机体位姿；T_WB 与 T_BC 的组合由前后端负责，几何缓存依赖标定固定。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_CAMERABASE_HPP_
 #define INCLUDE_CGMLI_CAMERAS_CAMERABASE_HPP_
 

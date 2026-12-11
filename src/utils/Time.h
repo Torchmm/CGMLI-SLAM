@@ -1,3 +1,5 @@
+// 阅读导引：以无符号秒/纳秒保存绝对时间，时间差返回有符号 Duration；融合传感器时间应优先用整数纳秒比较。
+// Time/WallTime 属值类型无坐标系，时间纪元及传感器偏移由调用者决定；系统now与传感器回放时间不可混用。
 
 #ifndef INCLUDE_CGMLI_TIME_HPP_
 #define INCLUDE_CGMLI_TIME_HPP_
@@ -74,6 +76,8 @@ void normalizeSecNSecUnsigned(int64_t& sec, int64_t& nsec);
  * \brief Base class for Time implementations.  Provides storage, common functions and operator overloads.
  * This should not need to be used directly.
  */
+// CRTP 提供时间戳存储和算术，sec/nsec 公有；直接改字段会绕开规范化，调用者负责有效表示。
+// 相加 Duration 时用64位中间量进借位并检查范围；本接口不是任意有符号纪元时间容器。
 template<class T, class D>
 class TimeBase {
  public:
@@ -111,6 +115,8 @@ class TimeBase {
     return double(sec) + 1e-9 * double(nsec);
   }
 
+// 浮点秒用 floor 秒和 round 小数纳秒分开；当前函数不额外 normalize，
+// 因此应按真实实现理解边界舍入，要求精确保留纳秒的输入优先 fromNSec。
   T& fromSec(double t) {
     sec = uint32_t(floor(t));
     nsec = uint32_t(std::round((t - sec) * 1e9));
@@ -136,6 +142,8 @@ class TimeBase {
  *
  * cgmli::TimeBase provides most of its functionality.
  */
+// 声明保留系统/模拟时钟风格接口，但本工程 Time.cpp 只提供系统时钟；
+// setNow/waitForValid 的具体实现会抛未实现异常，不能仅按接口名假设支持回放时钟切换。
 class Time : public TimeBase<Time, Duration> {
  public:
   Time()
@@ -222,6 +230,8 @@ std::ostream &operator <<(std::ostream &os, const WallTime &rhs);
 
 
 template<class T, class D>
+// 整数纳秒按1e9商余拆分并规范化，避免先转double损失低位；
+// 此类型受双32位字段表示范围约束，不应拿来承载任意int64负纪元。
 T& TimeBase<T, D>::fromNSec(uint64_t t) {
     sec = int32_t(t / 1000000000);
     nsec = int32_t(t % 1000000000);
@@ -232,6 +242,7 @@ T& TimeBase<T, D>::fromNSec(uint64_t t) {
 }
 
 template<class T, class D>
+// 绝对时刻之差拆成有符号秒/纳秒，再交给 Duration 构造归一；不要用无符号toNSec直接相减表达负差。
 D TimeBase<T, D>::operator-(const T& rhs) const {
     return D(int32_t(sec) - int32_t(rhs.sec),
         int32_t(nsec) - int32_t(rhs.nsec));  // carry handled in ctor
@@ -243,6 +254,8 @@ T TimeBase<T, D>::operator-(const D& rhs) const {
 }
 
 template<class T, class D>
+// 把有符号Duration加到绝对Time上，使用64位秒/纳秒和再统一借位；
+// 若结果越出normalizeSecNSecUnsigned实现允许的范围则抛异常，不静默产生负绝对时刻。
 T TimeBase<T, D>::operator+(const D& rhs) const {
     int64_t sec_sum = int64_t(sec) + int64_t(rhs.sec);
     int64_t nsec_sum = int64_t(nsec) + int64_t(rhs.nsec);
@@ -272,6 +285,8 @@ bool TimeBase<T, D>::operator==(const T& rhs) const {
 }
 
 template<class T, class D>
+// 按秒再纳秒作字典序比较，不经过double；依赖调用者维护合理字段表示。
+// 各比较接口无时钟访问，不能自动识别两个值是否来自相同传感器时钟。
 bool TimeBase<T, D>::operator<(const T& rhs) const {
     if (sec < rhs.sec)
         return true;

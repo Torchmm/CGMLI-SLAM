@@ -1,4 +1,11 @@
 
+/*
+ * 中文阅读导引：
+ * 四参数等距畸变：由归一化半径 r 求 theta=atan(r)，再用 theta 的奇次多项式映射径向尺度。
+ * 输入输出均为归一化平面坐标；光轴 r→0 使用极限处理以避免除零，内参顺序为 k1/k2/k3/k4。
+ * 逆映射用有限次 Gauss-Newton 迭代，带导数版本返回逆函数雅可比；不能把这种畸变层本身等同于全球面相机模型。
+ */
+
 #ifndef INCLUDE_CGMLI_CAMERAS_EQUIDISTANTDISTORTION_HPP_
 #define INCLUDE_CGMLI_CAMERAS_EQUIDISTANTDISTORTION_HPP_
 
@@ -105,6 +112,8 @@ class EquidistantDistortion : public DistortionBase
   /// @param[in]  pointUndistorted The undistorted normalised (!) image point.
   /// @param[out] pointDistorted   The distorted normalised (!) image point.
   /// @return     True on success (no singularity)
+  // 等距径向投影：r=hypot(u,v)，theta=atan(r)，用 theta 的多项式求 theta_d，再按 theta_d/r 缩放。
+  // 光轴附近走极限分支，避免 r=0 的不定式。
   inline bool distort(const Eigen::Vector2d& pointUndistorted,
       Eigen::Vector2d* pointDistorted) const override final
   {
@@ -132,6 +141,8 @@ class EquidistantDistortion : public DistortionBase
   /// @param[out] pointJacobian     The Jacobian w.r.t. changes on the image point.
   /// @param[out] parameterJacobian The Jacobian w.r.t. changes on the intrinsics vector.
   /// @return     True on success (no singularity)
+  // 带导数入口沿同一正向公式计算二维坐标和 2x2 点雅可比；可选参数雅可比按本类 parameters_ 的列序展开。
+  // 点雅可比供针孔投影链式求导，也供 undistort 的局部逆迭代使用。
   inline bool distort(const Eigen::Vector2d& pointUndistorted,
       Eigen::Vector2d* pointDistorted,
       Eigen::Matrix2d* pointJacobian,
@@ -244,6 +255,8 @@ class EquidistantDistortion : public DistortionBase
   /// @param[out] pointJacobian     The Jacobian w.r.t. changes on the image point.
   /// @param[out] parameterJacobian The Jacobian w.r.t. changes on the intrinsics vector.
   /// @return     True on success (no singularity)
+  // 用外部参数向量展开同一畸变公式与导数，不覆写对象参数；适合优化器对候选标定求值。
+  // 上层像素导数还需乘 fu/fv，本层导数仅处于归一化成像平面。
   inline bool distortWithExternalParameters(
       const Eigen::Vector2d& pointUndistorted,
       const Eigen::VectorXd& parameters, Eigen::Vector2d* pointDistorted,
@@ -365,6 +378,8 @@ class EquidistantDistortion : public DistortionBase
   /// @param[in]  pointDistorted   The distorted normalised (!) image point.
   /// @param[out] pointUndistorted The undistorted normalised (!) image point.
   /// @return     True on success (no singularity)
+  // 无导数逆映射从畸变坐标出发，实际最多迭代 20 次；邻近英文的 5 次描述不代表这里的常量 n。
+  // 每轮以正向畸变误差构建 Gauss-Newton 增量，success 采用 1e-6 门限，1e-15 时提前结束；返回前仍写出估计值。
   inline bool undistort(const Eigen::Vector2d& pointDistorted,
       Eigen::Vector2d* pointUndistorted) const override final
   {
@@ -405,6 +420,8 @@ class EquidistantDistortion : public DistortionBase
     /// @param[out] pointUndistorted The undistorted normalised (!) image point.
     /// @param[out] pointJacobian    The Jacobian w.r.t. changes on the image point.
     /// @return     True on success (no singularity)
+  // 带导数逆映射同样执行最多五轮正向误差迭代，并以循环中保存的 E.inverse() 给出局部逆导数。
+  // 成功标记与提前终止分别采用实现中的误差门限；它不是全域解析逆或全局唯一性证明。
   inline bool undistort(const Eigen::Vector2d& pointDistorted,
       Eigen::Vector2d* pointUndistorted,
       Eigen::Matrix2d* pointJacobian) const override final

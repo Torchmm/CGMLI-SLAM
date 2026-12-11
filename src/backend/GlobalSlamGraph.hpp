@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：GlobalSlamGraph.hpp
+ * 与局部固定窗口分离的历史档案、回环和全局优化层；只消费已接受 StepReport，不反写局部边缘化图。
+ * ORB 外观候选须经归档三维点和广义相机几何验证，活动局部窗口内的关键帧不作为旧回环候选。
+ * 局部与全局位姿分别保存，全局修正通过参考帧变换传递；离线 BA 从原始视觉/IMU 测量重建，
+ * 避免把局部 Schur 先验和位姿图里程计再次当成独立测量叠加。
+ */
 #pragma once
 #include "ViSlamBackend.hpp"
 #include <frontend/FrontendPoseAdapter.hpp>

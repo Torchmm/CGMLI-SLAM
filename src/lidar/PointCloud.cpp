@@ -1,3 +1,5 @@
+// 阅读导引：校验通用 PointCloud2 式二进制布局并解码 Hilti/RoboSense 绝对点时间；不负责排序、外参或去畸变。
+// 先验证所有偏移/步长，再逐点读取；避免把未对齐字节地址直接转换成数值指针。
 #include "PointCloud.hpp"
 #include <algorithm>
 #include <cmath>
@@ -8,6 +10,7 @@
 
 namespace cgmli::lidar {
 namespace {
+// 用 memcpy 或反向字节复制读取标量，支持源端序与主机不同，也不要求字段地址满足 T 对齐。
 template<class T> T scalar(const uint8_t* bytes,bool bigEndian) {
     const uint16_t endianProbe=1;
     const bool nativeBigEndian=*reinterpret_cast<const uint8_t*>(&endianProbe)==0;
@@ -17,7 +20,8 @@ template<class T> T scalar(const uint8_t* bytes,bool bigEndian) {
     return result;
 }
 
-double pointScalar(const uint8_t* point,const CloudField& field,bool bigEndian) {
+double pointScalar(const uint8_t* point,const CloudField& field,bool bigEndian)
+{
     const auto data=point+field.offset;
     switch(field.datatype) {
     case 1: return scalar<int8_t>(data,bigEndian);
@@ -34,6 +38,8 @@ double pointScalar(const uint8_t* point,const CloudField& field,bool bigEndian) 
 
 struct Fields { const CloudField *x,*y,*z,*intensity,*ring,*timestamp; };
 
+// 先验证字段个数、非零 count、字段尾部不超 pointStep 且名称不重复；
+// 再取六个必需标量并强制绝对 timestamp 为 FLOAT64，防止大纪元时间被 float32 丢精度。
 Fields pointFields(const CloudLayout& layout,const std::vector<CloudField>& fields) {
     if (fields.size()>256) throw std::invalid_argument("invalid PointCloud2 field table");
     std::map<std::string,const CloudField*> byName;
@@ -63,6 +69,7 @@ size_t fieldBytes(uint32_t datatype) {
     }
 }
 
+// 以 uint64_t 乘积核对尺寸与字节数，rowStep 可大于 width·pointStep，但载荷必须恰好覆盖全部行。
 void validateCloudLayout(const CloudLayout& c,size_t bytes,size_t maximumPoints) {
     if(!c.height || !c.pointStep || uint64_t(c.width)*c.height>maximumPoints
         || uint64_t(c.rowStep)<uint64_t(c.width)*c.pointStep
@@ -73,6 +80,8 @@ void validatePointFields(const CloudLayout& layout,const std::vector<CloudField>
     (void)pointFields(layout,fields);
 }
 
+// 逐行按 rowStep/pointStep 定位；非有限 XYZ/强度/时间计入 invalid 并跳过。
+// ring 必须为0..65535整数、值必须可装入float；其他违反契约的输入以异常结束整个解码。
 std::vector<Point> decodePoints(const CloudLayout& c,const std::vector<CloudField>& fields,
     const std::vector<uint8_t>& payload,int64_t scanEndNs,size_t maximumPoints,size_t& invalid) {
     validateCloudLayout(c,payload.size(),maximumPoints);
@@ -93,6 +102,8 @@ std::vector<Point> decodePoints(const CloudLayout& c,const std::vector<CloudFiel
             throw std::invalid_argument("invalid LiDAR ring");
         if(std::max({std::abs(x),std::abs(y),std::abs(z),std::abs(intensity)})>maxFloat)
             throw std::invalid_argument("point cannot be represented in float32");
+// 绝对秒先用 long double 乘1e9并检查有符号64位范围，再四舍五入到纳秒。
+// 点时刻允许在扫描末头前1秒至后2毫秒范围；这是驱动布局契约，不是帧内相对时间。
         const long double ns=static_cast<long double>(seconds)*1000000000.0L;
         if(ns<0 || ns>=static_cast<long double>(std::numeric_limits<int64_t>::max()) ||
             ns-scanEndNs < -1000000000.0L || ns-scanEndNs > 2000000.0L)

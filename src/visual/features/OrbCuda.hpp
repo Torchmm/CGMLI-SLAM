@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：
+ * C++ 提取器与 nvcc 之间的纯数据接口。OrbCudaPatch 的 a/b/c/d 是参考平面到层像素的行主序变形，不是相机外参。
+ * begin 上传当帧并准备候选/积分，describe 接收 CPU 筛选后的 patch；返回主机指针由实例持有，应在下一次覆盖前消费。
+ * descriptorRows 返回带共享所有者的不可变设备行视图；一个相机实例的调用序列需由外部串行化。
+ */
+
 #pragma once
 
 #include <cstddef>

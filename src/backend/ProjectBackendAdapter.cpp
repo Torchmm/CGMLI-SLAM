@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：ProjectBackendAdapter.cpp
+ * 工程对象与通用后端的边界适配：从相机 rig/IMU/LiDAR 标定构造共享参数，从 MultiFrame 构造 epoch。
+ * 坐标组合应按变量名 T_AB（B 到 A）阅读；像素反投影统一归一化为单位 bearing，支持非针孔相机。
+ */
 #include "ProjectBackendAdapter.hpp"
 #include <cameras/NCameraSystem.hpp>
 #include <cameras/CameraBase.hpp>
@@ -27,6 +32,8 @@ RigCalibration makeRigCalibration(const cameras::NCameraSystem& cameras,
     const auto T_SC0=*cameras.T_SC(0);
     // Choose camera 0 as rig R. Factoring all T_BCi through this common transform
     // preserves calibrated inter-camera baselines during online extrinsic optimization.
+    // 参考 rig 选为相机0：T_BCi=T_BR*T_RCi。在线只优化共享 T_BR，
+    // 各相机固定 T_RCi 保留已有内基线，避免逐相机独立漂移；LiDAR 则单独使用 T_BL。
     out.T_BR=T_BS*T_SC0;
     for (size_t i=0;i<cameras.numCameras();++i) {
         if (!cameras.T_SC(i) || !cameras.cameraGeometry(i)) throw std::invalid_argument("missing camera calibration");

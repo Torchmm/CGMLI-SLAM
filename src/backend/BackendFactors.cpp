@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：BackendFactors.cpp
+ * 后端通用因子工厂：把参数参考值和速度静止约束包装为 FactorRecord，供窗口管理器装图。
+ * 参数先验使用块自身的局部坐标，速度静止项只约束 SpeedBias 的世界系速度前三维；
+ * 传入的平方根信息矩阵直接白化残差，统计门限作用于白化后的平方范数。
+ */
 #include "BackendFactors.hpp"
 #include "MarginalizationPrior.hpp"
 #include <ceres/sized_cost_function.h>
@@ -23,6 +29,8 @@ private:
     Eigen::Matrix3d S_;
 };
 }
+// 显式参数先验复用冻结参考残差，但以普通因子存在；只有与退出变量关联时才被 Schur 吸入 graph.prior。
+// S 的列数按切空间维度检查，参考残差设为零，故局部残差为 S*boxminus(x,ref)。
 FactorRecord makeParameterPrior(const ParameterBlock& ref, const Eigen::MatrixXd& S, FactorKind kind) {
     // Reuse the frozen-reference residual implementation, but submit it as a normal
     // explicit constraint. It is only absorbed into graph.prior when incident to eviction.

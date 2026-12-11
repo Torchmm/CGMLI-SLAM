@@ -1,3 +1,8 @@
+/**
+ * 【中文阅读导航】
+ * ROS 可视化输出接口与发布器所有权。
+ * 实现依赖 ROS 2 消息类型，核心估计器通过 ViVisualizer::Output 与其解耦。
+ */
 #pragma once
 
 #include <visualization/ViVisualizer.hpp>

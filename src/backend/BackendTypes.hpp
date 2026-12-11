@@ -1,3 +1,10 @@
+/*
+ * 中文阅读导引：BackendTypes.hpp
+ * 后端公共数据契约：逻辑参数键、参数所有权、因子生命周期、求解预算和已接受快照。
+ * StateId 代表不可随时间偏移优化而改变的物理 IMU 时刻；BlockKey 使图拷贝不依赖原缓冲区地址。
+ * T_WB 将机体系 B 映射到世界 W；IMU 偏置仍在传感器系 S，固定 T_BS 的杠杆臂由 IMU 适配层处理。
+ * 标定与重力方向是全局共享块，不随某一帧退出而删除；数值 constant 仅代表本轮冻结。
+ */
 #pragma once
 
 #include <cstddef>
@@ -51,6 +58,8 @@ struct BlockKey {
  * Copies duplicate the value buffer but share an immutable manifold implementation.
  * Do not resize/replace buffers while a Ceres Problem borrows their data pointers.
  */
+// 数值缓冲区由块拥有；ambient 是 cost 看到的存储维度，tangent 是正规方程和先验列维度。
+// owner 关联帧退出生命周期，constant 只冻结本次求解，两者不可混为一谈。
 struct ParameterBlock {
     BlockKey key;
     Eigen::VectorXd value;
@@ -102,6 +111,8 @@ struct ImuFactorReplay {
  * After submission, cost/loss objects must remain immutable and safe for concurrent
  * Evaluate calls when numThreads > 1. Only participates() records enter the problem.
  */
+// 因子同时携带不可变测量计算对象和可变生命周期元信息；keys 的顺序必须与 cost 参数块顺序一致。
+// Pending 依赖尚未齐备，Active 且健康合格才参与；Rejected/Marginalized 转入历史而非再次入图。
 struct FactorRecord {
     FactorId id = 0; // Assigned by SlidingWindowManager, never reused.
     FactorKind kind = FactorKind::Other;
@@ -161,6 +172,8 @@ struct BackendGraph {
 /// Numeric limits and storage budgets for the common CPU backend core.
 /// These defaults are not a measured end-to-end realtime guarantee; dense Schur/eigen
 /// work, factor construction, and application callbacks need separate profiling.
+// 预算和策略的默认值集中在此；视觉门限是二维白化残差的平方马氏距离，Huber scale 则是白化残差幅值。
+// maxIterations/maxSolverTimeSeconds 由多轮 refit 共享，不能按每轮各用一份预算理解。
 struct BackendOptions {
     size_t windowSize = 10; // Retained frame states; one extra insertion/optimization slot.
     size_t maxPendingFactors = 4096; // Upper bound for costs awaiting future dependencies.
@@ -224,6 +237,8 @@ struct ResidualStatistics {
 using ResidualStatisticsArray=std::array<ResidualStatistics,5>; // Visual, IMU, LiDAR, prior, other.
 enum class SolveTermination { Failure, SolverFinished, TimeBudget, IterationBudget, RefitBudget };
 const char* solveTerminationName(SolveTermination reason);
+// 报告区分求解终止原因与事务是否 accepted；耗尽预算不自动表示失败，也不自动表示可发布。
+// refit 会改变因子集合，因此跨轮 initialCost/finalCost 未必可直接比较，实际验收按每轮同集合基线执行。
 struct SolveReport {
     struct ImuEdgeNis {
         FactorId factor=0;

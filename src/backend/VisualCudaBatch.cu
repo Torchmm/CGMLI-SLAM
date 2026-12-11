@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：VisualCudaBatch.cu
+ * 视觉批量 CUDA 执行接口与设备工作区：上传参数/观测，计算球面残差、导数、正规方程和在线 Schur 步。
+ * 独立标量路标先消元，保留变量联合求解；设备常驻路径把当前状态与候选状态分开，接受后才交换。
+ * 主机读取、错误标志和维度检查是求解事务边界的一部分；失败由上层处理，设备候选不能直接等同于已接受后端状态。
+ */
 #include "VisualSphereBatchMath.hpp"
 #include "GpuRetainedFactorMath.hpp"
 #include <common/CudaArray.hpp>
@@ -430,6 +436,8 @@ bool VisualCudaBatch::evaluate(const std::vector<VisualBatchInput>& inputs,const
     return true;
 }
 
+// 首次拓扑设置构造每条二维残差的局部稀疏列，以及每个独立 rho 连接的 retained 列。
+// 要求每因子至多一个一维消元块；拓扑不变时复用索引，只更新值和流形 lift。
 bool VisualCudaBatch::linearizeSchur(const std::vector<VisualBatchInput>& factors,const std::vector<double>& values,
     std::size_t jacobianSize,const std::vector<DirectVisualLayout>& layout,const std::vector<double>& plus,
     int nr,int ne,bool newTopology) {
@@ -447,6 +455,8 @@ bool VisualCudaBatch::linearizeSchur(const std::vector<VisualBatchInput>& factor
         return reserve(buffer,size) && reserve(pinned,size);
     };
     std::vector<int> rows,columns,offsets,support;
+    // 拓扑缓存是一次工作区布局约定；换因子集/参数列时必须重建。
+    // pointColumns 去重后用于深度 Schur 的稀疏交叉更新，避免每个点扫描全部 retained 列。
     if(newTopology) {
         s.residentCount=0;
         rows.push_back(0); offsets.push_back(0);
@@ -500,6 +510,8 @@ bool VisualCudaBatch::linearizeSchur(const std::vector<VisualBatchInput>& factor
     };
     s.pending=true;
     s.parameterSize=values.size();
+    // 异步传输所用源内存由 pinned staging 持有，确保调用返回后设备仍能安全读取。
+    // CPU 可同时线性化不支持的 retained 因子，之后在 solveOnline 合并两个贡献。
     // Pinned copies keep topology and values alive through reduceOnline(),
     // without a pageable staging wait before the CPU starts its own factors.
     const bool ok=(!newTopology || (upload(s.rows,s.hostRows,rows) && upload(s.columns,s.hostColumns,columns) &&
@@ -510,6 +522,8 @@ bool VisualCudaBatch::linearizeSchur(const std::vector<VisualBatchInput>& factor
     return ok;
 }
 
+// 设备流水线：清零累加器→球面环境导数→局部 lift/鲁棒化→H/g 归并→原始代价与非法值检查。
+// 这些累加器属于当前线性化点，LM 改阻尼可复用，接受新点后需重新线性化。
 bool VisualCudaBatch::Impl::launchVisualLinearization() {
     const auto zero=[&](auto& buffer,std::size_t size) {
         return !size || cudaMemsetAsync(buffer.data(),0,size*sizeof(*buffer.data()),stream)==cudaSuccess;
@@ -527,6 +541,8 @@ bool VisualCudaBatch::Impl::launchVisualLinearization() {
     return cudaGetLastError()==cudaSuccess;
 }
 
+// 在设备视觉正规方程与可选主机 retained 因子 H/g 汇合后，按阻尼构造 Schur 系统并回代深度。
+// 步长受参数界限制；是否接受由候选代价比较决定，此函数得到的步本身不提交后端图。
 bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const double* retainedG,
     const std::vector<double>& lower,const std::vector<double>& upper,bool newPoint,VisualSchurStep& out) {
     out={};
@@ -561,6 +577,8 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
         (!s.residentCount && (!upload(s.lower,s.hostLower,lower.data(),n) || !upload(s.upper,s.hostUpper,upper.data(),n))))) {
         s.finishPending(); return false;
     }
+    // 先复制 retained 视觉块，再逐点减去带阻尼的深度 Schur 项，最后加主机/设备保留因子和状态阻尼。
+    // 阻尼只属于当前 LM 步，不是边缘化先验里保留的永久信息。
     initializeReduced<<<(size+127)/128,128,0,s.stream>>>(s.pose.data(),s.gradient.data(),nr,s.reduced.data());
     if(ne) subtractPointSchur<<<ne,128,0,s.stream>>>(s.cross.data(),s.diagonal.data(),s.gradient.data(),
         s.offsets.data(),s.support.data(),nr,lambda,s.reduced.data());
@@ -573,6 +591,8 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
         cusolverDnDpotrs(s.solver,CUBLAS_FILL_MODE_LOWER,nr,1,s.reduced.data(),nr,s.step.data(),nr,
             s.solverInfo.data()+1)!=CUSOLVER_STATUS_SUCCESS ||
         cudaMemsetAsync(s.metric.data()+1,0,sizeof(double),s.stream)!=cudaSuccess) { s.finishPending(); return false; }
+    // 保留步求出后先施加边界，再用该实际步回代 rho 并计算预测下降量。
+    // 有界截断后的步与无界线性解可能不同，验收必须使用实际候选的代价和预测量。
     clampStateStep<<<(nr+127)/128,128,0,s.stream>>>(s.step.data(),nr,s.lower.data(),s.upper.data());
     statePrediction<<<(nr+127)/128,128,0,s.stream>>>(s.pose.data(),s.gradient.data(),s.retainedH.data(),
         s.retainedG.data(),s.step.data(),nr,s.metric.data()+1);
@@ -582,6 +602,8 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
         return cudaMemcpyAsync(host,device,count*sizeof(*device),cudaMemcpyDeviceToHost,s.stream)==cudaSuccess;
     };
     bool ok=cudaGetLastError()==cudaSuccess;
+    // 常驻模式直接在设备复制当前参数为 candidate，按各自图表 Plus 写候选并评估真实联合代价。
+    // 仅返回标量指标和非法标志；acceptResident 才交换两缓冲区，避免每次试探下载完整状态。
     if(ok && s.residentCount) {
         ok=cudaMemsetAsync(s.metric.data()+3,0,sizeof(double),s.stream)==cudaSuccess &&
             cudaMemsetAsync(s.invalid.data()+1,0,sizeof(int),s.stream)==cudaSuccess &&
@@ -648,6 +670,8 @@ bool VisualCudaBatch::linearizeRetained() {
     return ok;
 }
 
+// 导出当前设备 H/g 和代价供主机线性化/审计使用；同步完成后才读取结果。
+// 输出是局部列正规方程，不可再次乘流形 PlusJacobian。
 bool VisualCudaBatch::readNormal(double* H,double* g,double& cost,double& residualSquaredNorm) {
     auto& s=*impl_;
     const int n=s.retained;
@@ -670,6 +694,8 @@ bool VisualCudaBatch::readNormal(double* H,double* g,double& cost,double& residu
     return true;
 }
 
+// 设备常驻求解上传变量图表、局部列索引与边界；当前值与候选值分开存储，
+// 试探评估失败/被拒绝时不能覆盖已接受值。
 bool VisualCudaBatch::configureResident(const std::vector<GpuVariable>& variables,const std::vector<double>& lower,const std::vector<double>& upper) {
     auto& s=*impl_;
     const int n=s.retained+s.eliminated;

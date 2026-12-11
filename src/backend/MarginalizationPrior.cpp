@@ -1,3 +1,9 @@
+/*
+ * 中文阅读导引：MarginalizationPrior.cpp
+ * 冻结历史信息的平方根先验，保存参考值、局部维度和 A/r0，而不再持有被消去的原始测量。
+ * 残差 r=r0+A*boxminus(x,x_ref)，A^T A 与 A^T r0 对应保留子空间的信息矩阵和梯度。
+ * 历史线性化不随新状态重做；当前流形 boxminus 的导数仍须计算，再转换为 Ceres 要求的环境 Jacobian。
+ */
 #include "MarginalizationPrior.hpp"
 #include <stdexcept>
 
@@ -17,6 +23,8 @@ MarginalizationPrior::MarginalizationPrior(const std::vector<ParameterBlock>& re
         throw std::invalid_argument("invalid square-root marginalization prior");
     set_num_residuals(static_cast<int>(A.rows()));
 }
+// 先用各块流形求相对固定参考的 boxminus，再计算冻结线性残差。
+// 流形块的导数需同时考虑当前点到参考图表的变化与环境 lift；不是重新线性化已消去的历史测量。
 bool MarginalizationPrior::Evaluate(double const* const* x, double* residuals, double** jacobians) const {
     // Displacement is geometric: poses use Log(T_current*T_reference^-1), not raw
     // subtraction of translation/quaternion coefficients. Euclidean blocks subtract.

@@ -1,5 +1,19 @@
 # Frontend ORB integration
 
+## 当前跟踪流程（2026-12-10 C版移植）
+
+关键帧契约修复：三角化只使用提交时真实的关键帧标记，视觉共识失败不再使普通帧临时获得成熟深度锚资格。未提交失败会立即置内部lost并清零启动尺度计数，保留已接受初始化和位姿历史，也保持调用方输出及后端测量不变。
+
+消融诊断开关 `CGMLI_ABLATION_NEWEST_MIGRATION_ANCHOR=1` 仅将成熟点迁移候选按最近帧优先排列，仍只允许关键帧作锚，消元/投影/重建规则不变。缺省不启用，不能在没有实验计数时假定它必然降低重复迁移或提升精度。
+
+依据用户提供报告第四部分与15文件算法包，主入口已从OKVIS式局部反复优化改为C版匹配、共识求解与按需回退，最后接纳一次前端批次。可靠种子按历史/同步立体支持排序；输入完全相同的同帧重试复用求解与内点索引；旋转、相对位姿和重试共享80ms预算；启动及近静止时保留全量匹配，连续12帧有尺度支持且观察到明显图像运动后允许分阶段匹配。
+
+`matching_prediction` 的 `imu`、`constant_velocity`、`none` 继续有效，仅控制匹配引导，后端IMU融合保持原有配置。无预测模式不使用时间恢复包络的预测几何裁剪。后端拒绝帧时清零启动尺度保护计数，避免未接受帧提前解锁。
+
+恢复策略默认启用；可用环境变量 `CGMLI_RECOVERY_SEED_SEARCH`、`CGMLI_RECOVERY_SEED_RANK`、`CGMLI_RECOVERY_SEED_RETENTION`、`CGMLI_RECOVERY_RELATIVE_RANK` 或 `CGMLI_RELATIVE_BUDGET` 设为 `0` 做独立对照。预算仍要求 `enforce_realtime: true`；`CGMLI_RELATIVE_BUDGET_MS` 缺省80。截止时间在抽样/评分/局部优化边界检查，单次正在执行的最小内核可能超时，不承诺硬实时。
+
+移植记录和改前副本：`results/c_algorithm_port_20261210`。后续章节中的历史优化记录不覆盖本段描述的当前主流程。
+
 `Frontend::detectAndDescribe()` 已接入 `OrbFrontendFeatures`，默认使用 `GravityCameraAware + SparseBox`。每相机独立实例、独立互斥锁。`ThreadedSlam` 在启动阶段预先创建 LUT 和各层静态掩码，全部完成后再报告 `VIO Ready`；每帧提取时更新该相机的重力方向。独立调用 Frontend 时也保留首次使用时创建缓存的路径。
 
 ## 调用
@@ -315,3 +329,20 @@ v14已从参数结构和读取器移除 `detection_threshold`、`absolute_thresh
 启动/恢复的2D-2D路径先完成旋转求解。只有旋转已通过原有接纳条件且`inlierRatio > rotationDominanceRatio`时才跳过六点求解：这是原最终选择规则必然选旋转的分支短路，不新增“静止”假设，不修改平移或发明尺度。其余情况仍运行原PoseLib通用六点/中心五点LO-RANSAC。旋转LO与可观测性检查使用解析S2雅可比，`analyticRotationJacobians=false`保留数值参考。fallback日志新增`relative_attempted / relative_skip`、旋转内点/迭代，以及实际相对求解的生成、评分、LO、可观测性计时，便于独立比较启动22次慢调用。
 
 关联从后端`associationFrame()`直接获得一个无图像、描述子独立的可写提案；避免先导出再复制。冻结测量一致性直接比较原只读payload，三角化补读历史射线也不再导出整帧。此处没有让前端共享可写后端描述子。新增回归源码覆盖所有权竞争、单邻居/距离门限、补点不影响旧地图关联、脱离副本及旋转解析/数值恢复；本轮仅静态检查。
+
+## 匹配预测模式
+
+```yaml
+frontend_parameters:
+  matching_prediction: "imu" # imu / constant_velocity / none
+```
+
+- `imu`：默认值，保留当前 IMU 引导匹配；纯视觉配置仍沿用原有运动初值。
+- `constant_velocity`：用相邻两次接受结果及真实时间间隔外推平移和 SO(3) 旋转。历史独立于滑窗存活状态保存，次新帧被边缘化不会丢掉速度参考。历史不足或时间不合法时有效模式退化为 `none`，不会暗中改用 IMU。
+- `none`：跨帧匹配只使用描述子/尺度/ratio/mutual 等条件，不受预测投影、跨时刻极线或预测 4px 检查裁剪；同帧 stereo 始终保留标定基线、极线和 FOV 掩码。
+
+切换只影响匹配引导。后端 IMU 传播、重力参考描述子、局部优化、RANSAC、三角化及后验 NIS 仍按原流程工作。首阶段使用独立匹配预测，不直接覆写图内惯性初值；有视觉细化结果后，后续阶段可使用它修正引导。无预测在后续时间搜索中仍保持无引导。
+
+启动 `[Pose] matching_prediction=...` 记录配置，`[MatchingPrediction] requested/effective/reason` 记录实际模式和降级。省略 YAML 字段保持 `imu`；未知值或非字符串会在配置加载时失败。无预测搜索域更大、计算和歧义可能增加，需用同一数据段比较跟踪质量及耗时。
+
+若绕过 ThreadedSlam 直接驱动前端，应在后端成功接受后调用 `observeAcceptedPose(time, T_WB)`，包括视觉无特征但惯性接受的帧；失败重试不能推进历史。

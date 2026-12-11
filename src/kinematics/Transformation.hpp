@@ -1,3 +1,6 @@
+// 阅读导引：Eigen 四元数的刚体变换值类型及局部更新，供传感器外参、状态和几何链使用。
+// T_AB 把B坐标变到A：p_A=C_AB·p_B+r_AB；q_AB*q_BC 对应先BC再AB。
+// 七参数内存为 [tx,ty,tz,qx,qy,qz,qw]，Eigen 构造 Quaternion(w,x,y,z) 与 coeffs()顺序不同。
 
 #ifndef INCLUDE_CGMLI_TRANSFORMATION_HPP_
 #define INCLUDE_CGMLI_TRANSFORMATION_HPP_
@@ -34,6 +37,7 @@ namespace kinematics {
 /// \brief Implements the exponential map for quaternions.
 /// @param[in] dAlpha a axis*angle (minimal) input in tangent space.
 /// \return The corresponding Quaternion.
+// 轴角向量单位rad，输出 exp(dAlpha)；通过 sinc 处理零角，内部四向量最后一项为实部。
     inline Eigen::Quaterniond deltaQ(const Eigen::Vector3d& dAlpha)
     {
         Eigen::Vector4d dq;
@@ -71,6 +75,8 @@ namespace kinematics {
 /// \tparam CACHE_C Whether to cache the rotation matrix or not.
 /// \warning This means the convention is different to SchweizerMesser
 ///          and the RSS'13 / IJRR'14 paper / the Thesis
+// 对象自身拥有 parameters_，r_/q_ 是映射自身数组的视图，因此拷贝/移动都要重绑视图。
+// CACHE_C=true 缓存 C_，通过受控 setter/update 保持一致；无锁，外部不得并发读写同一对象。
 template<bool CACHE_C = true>
 class TransformationT
 {
@@ -220,6 +226,8 @@ class TransformationT
   /// @param[in] rhs The rhs for this to be assigned to.
   TransformationT<CACHE_C>& operator=(const TransformationT<!CACHE_C> & rhs);
 
+// 本类 oplus 的约定：平移直接在A中相加，旋转左乘 exp(dtheta)；
+// 它不是把整体 T 同时左乘完整SE(3)指数，不能把其雅可比与 backend::LeftSE3Manifold 无条件互换。
   /// \brief Apply a small update with delta being 6x1.
   /// \tparam Derived_delta Deducible matrix type.
   /// @param[in] delta The 6x1 minimal update.
@@ -337,6 +345,8 @@ inline TransformationT<CACHE_C>::~TransformationT() {
 
 template<bool CACHE_C>
 template<typename Derived_coeffs>
+// 直接写七参数并刷新可选旋转缓存，不在此函数归一四元数；调用者需保证单位四元数约定。
+// 这与接收Quaternion的构造/set路径显式normalized不同，应按实际入口管理输入合法性。
 inline bool TransformationT<CACHE_C>::setCoeffs(
     const Eigen::MatrixBase<Derived_coeffs>& coeffs) {
     EIGEN_STATIC_ASSERT_VECTOR_SPECIFIC_SIZE(Derived_coeffs, 7);
@@ -384,6 +394,7 @@ inline Eigen::Matrix<double, 3, 4> TransformationT<CACHE_C>::T3x4() const {
 
 // Return a copy of the TransformationT inverted.
 template<bool CACHE_C>
+// 逆变换为 Rᵀ 与 -Rᵀr，将A点送回B；返回独立值而非原对象视图。
 inline TransformationT<CACHE_C> TransformationT<CACHE_C>::inverse() const {
     return CACHE_C ? TransformationT(-(C_.transpose() * r_), q_.inverse()) :
         TransformationT(-(q_.toRotationMatrix().transpose() * r_), q_.inverse());
@@ -438,16 +449,19 @@ inline TransformationT<CACHE_C> TransformationT<CACHE_C>::Identity() {
 
 // operator*
 template<bool CACHE_C>
+// 复合变换的平移 R_AB·r_BC+r_AB、四元数 q_AB·q_BC；右侧先作用。
 inline TransformationT<CACHE_C> TransformationT<CACHE_C>::operator*(
     const TransformationT<CACHE_C>& rhs) const {
     return TransformationT((CACHE_C ? C_ : q_.toRotationMatrix()) * rhs.r_ + r_, q_ * rhs.q_);
 }
 template<bool CACHE_C>
+// 三维向量重载只旋转方向，不加平移；普通三维点应显式 q()*p+r() 或用齐次四维点(w=1)。
 inline Eigen::Vector3d TransformationT<CACHE_C>::operator*(
     const Eigen::Vector3d& rhs) const {
     return (CACHE_C ? C_ : q_.toRotationMatrix()) * rhs;
 }
 template<bool CACHE_C>
+// 齐次第四分量 s 保留：s=1点含平移，s=0方向仅旋转，也支持一般齐次尺度。
 inline Eigen::Vector4d TransformationT<CACHE_C>::operator*(
     const Eigen::Vector4d& rhs) const {
     const double s = rhs[3];
@@ -483,6 +497,8 @@ inline void TransformationT<CACHE_C>::updateC() {
 // apply small update:
 template<bool CACHE_C>
 template<typename Derived_delta>
+// 平移在A坐标直接加delta前3项，后3项rad轴角形成单位增量四元数并左乘原姿态。
+// 归一化后刷新缓存；左乘旋转并未同时旋转已有r，因此这是一种独立平移/旋转的局部参数化。
 inline bool TransformationT<CACHE_C>::oplus(
     const Eigen::MatrixBase<Derived_delta>& delta) {
     EIGEN_STATIC_ASSERT_VECTOR_SPECIFIC_SIZE(Derived_delta, 6);
@@ -500,6 +516,8 @@ inline bool TransformationT<CACHE_C>::oplus(
 
 template<bool CACHE_C>
 template<typename Derived_delta, typename Derived_jacobian>
+// 带jacobian重载先实际应用delta，再求更新后状态处的oplusJacobian；
+// 不要将返回值理解为对任意有限delta的完整非线性导数。
 inline bool TransformationT<CACHE_C>::oplus(
     const Eigen::MatrixBase<Derived_delta>& delta,
     const Eigen::MatrixBase<Derived_jacobian>& jacobian) {
@@ -513,6 +531,8 @@ inline bool TransformationT<CACHE_C>::oplus(
 
 template<bool CACHE_C>
 template<typename Derived_jacobian>
+// 7×6局部到环境雅可比：平移为I，旋转为右乘矩阵oplus(q)乘[0.5I;0]，
+// 对应增量四元数左乘q。输出参数通过const_cast写入，调用者必须提供实际可写且尺寸正确的矩阵。
 inline bool TransformationT<CACHE_C>::oplusJacobian(
     const Eigen::MatrixBase<Derived_jacobian>& jacobian) const {
     EIGEN_STATIC_ASSERT_MATRIX_SPECIFIC_SIZE(Derived_jacobian, 7, 6);
@@ -530,6 +550,8 @@ inline bool TransformationT<CACHE_C>::oplusJacobian(
 
 template<bool CACHE_C>
 template <typename Derived_jacobian>
+// 6×7环境到局部lift，平移为I、旋转由q^-1的右乘矩阵取前三行放大2。
+// 在单位四元数及本类独立平移/左旋转约定下与oplusJacobian互为局部投影。
 inline bool TransformationT<CACHE_C>::liftJacobian(
     const Eigen::MatrixBase<Derived_jacobian>& jacobian) const
 {

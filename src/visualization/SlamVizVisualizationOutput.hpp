@@ -1,3 +1,8 @@
+/**
+ * 【中文阅读导航】
+ * SlamViz 桌面输出实现的声明与流句柄。
+ * 窗口主循环属于外层应用，present 只消费不可变绘图数据；输出失败不会产生优化信息。
+ */
 #pragma once
 
 #include "visualization/ViVisualizer.hpp"

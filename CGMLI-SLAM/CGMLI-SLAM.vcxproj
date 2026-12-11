@@ -264,7 +264,7 @@
     </ClCompile>
     <CudaCompile>
       <CodeGeneration>compute_61,sm_61;compute_61,compute_61</CodeGeneration>
-      <AdditionalOptions>--std=c++17 --fmad=false %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>--std=c++17 --fmad=false -Xcompiler /utf-8 %(AdditionalOptions)</AdditionalOptions>
     </CudaCompile>
   </ItemDefinitionGroup>
   <PropertyGroup Condition="'$(SlamVizRoot)'=='' and '$(Configuration)|$(Platform)'=='Release|x64'">

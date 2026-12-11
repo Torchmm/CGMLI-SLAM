@@ -1,3 +1,8 @@
+/*
+ * 中文阅读导引：PseudoInverse.hpp
+ * 小型 Eigen 对称矩阵分解与逆平方根工具，用特征值阈值控制数值逆，供 IMU 白化等计算使用。
+ * 本实现把阈下特征值的逆替换为 1/tolerance；rank 只作计数，并非把阈下方向输出为零。
+ */
 
 #ifndef CGMLI_PSEUDOINVERSE_HPP_
 #define CGMLI_PSEUDOINVERSE_HPP_
@@ -127,6 +132,8 @@ static bool symmSqrtU(
     typename Derived::Scalar tolerance = std::max(
           epsilon, epsilon * a.cols() * saes.eigenvalues().array().maxCoeff());
 
+    // symmSqrtU 返回 U=diag(1/sqrt(lambda_clamped))*V^T，因此 U^T*U 是所用的信息矩阵。
+    // IMU 用 U 左乘误差和 Jacobian；这里的阈值夹紧与 Marginalizer 丢弃弱特征方向的策略不同。
     const_cast<Eigen::MatrixBase<Derived>&>(result) = Eigen::VectorXd(
             Eigen::VectorXd(
                 (saes.eigenvalues().array() > tolerance).select(
