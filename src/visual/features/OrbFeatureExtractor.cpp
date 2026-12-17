@@ -543,11 +543,14 @@ namespace cgmli {
                 const cv::Mat& invalidIntegral=pyramid.invalidIntegrals[level];
                 auto& candidates=candidateScratch_; candidates.clear();
                 candidates.reserve(size_t(cellCount)*options_.candidatesPerCell);
-                auto& fastScratch=cellFastScratch_;
                 auto& layerCells=layerCellScratch_;
                 if(layerCells.size()<size_t(cellCount)) layerCells.resize(size_t(cellCount));
-                for(auto& cell:layerCells) cell.clear();
+                for(int cell=0;cell<cellCount;++cell) layerCells[cell].clear();
                 auto& lowCells=lowCellScratch_; if(lowCells.size()<size_t(cellCount)) lowCells.resize(size_t(cellCount));
+                for(int cell=0;cell<cellCount;++cell) lowCells[cell].clear();
+                highScanScratch_.resize(size_t(cellCount)); lowScanScratch_.resize(size_t(cellCount));
+                for(auto& scan:highScanScratch_) scan.reset();
+                for(auto& scan:lowScanScratch_) scan.reset();
                 std::vector<uint8_t> lowReady(size_t(cellCount),0);
                 auto& geometryMemo=geometryMemoScratch_; geometryMemo.clear();
                 auto& memoIndices=geometryMemoIndexScratch_[level];
@@ -699,64 +702,53 @@ namespace cgmli {
                     const cv::Rect roi(core.x - 3, core.y - 3, core.width + 6, core.height + 6);
                     // 候选响应排序不依赖几何结果；按强到弱逐点验证直到取得 geometryQuota 个有效候选。
                     // CPU ROI 坐标需加 roi 偏移，整层共享与设备候选已经处于层坐标，不能重复加偏移。
-                    auto localCandidates = [&](int threshold,int& geometricallyValid) -> const std::vector<Candidate>& {
-                        auto& points=fastScratch; points.clear(); auto& valid=validCandidateScratch_; valid.clear();
-                        valid.reserve(size_t(options_.candidatesPerCell));
-                        const bool sharedCandidates=options_.layerFast && threshold==options_.initialFastThreshold;
-                        const size_t cell=size_t(row)*cols+col;
-                        const bool cachedLow=options_.adaptiveGeometryCandidates && threshold==options_.minimumFastThreshold
-                            && options_.minimumFastThreshold<options_.initialFastThreshold;
-                        if(pyramid.cuda) {
-                            // Device candidates use layer coordinates. Threshold
-                            // selection and per-cell quotas still run here.
-                            points=sharedCandidates?layerCells[cell]:lowCells[cell];
-                            if(cachedLow) lowReady[cell]=1;
-                        } else if(sharedCandidates) {
-                            for(const auto& point:layerCells[size_t(row)*cols+col]) if(point.response>=threshold) points.push_back(point);
-                        } else if(cachedLow && lowReady[cell]) {
-                            points=lowCells[cell];
-                        } else {
-                            const auto fastStarted=std::chrono::steady_clock::now();
-                            cv::FAST(image(roi), points, threshold, true, cv::FastFeatureDetector::TYPE_9_16);
-                            const double elapsed=milliseconds(fastStarted);
-                            ++lastTiming_.fastCalls; lastTiming_.fastMs+=elapsed;
-                            if(options_.layerFast) { ++lastTiming_.fastFallbackCalls; lastTiming_.fastFallbackMs+=elapsed; }
-                            if(cachedLow) { lowCells[cell]=points; lowReady[cell]=1; }
+                    const size_t cell=size_t(row)*cols+col;
+                    auto localCandidates = [&](int threshold) -> const std::vector<int>& {
+                        const bool high=threshold==options_.initialFastThreshold;
+                        const bool sharedCandidates=options_.layerFast && high;
+                        auto& scan=high?highScanScratch_[cell]:lowScanScratch_[cell];
+                        auto& points=high?layerCells[cell]:lowCells[cell];
+                        if(!scan.ready) {
+                            if(!pyramid.cuda && !sharedCandidates) {
+                                const auto fastStarted=std::chrono::steady_clock::now();
+                                cv::FAST(image(roi),points,threshold,true,cv::FastFeatureDetector::TYPE_9_16);
+                                const double elapsed=milliseconds(fastStarted);
+                                ++lastTiming_.fastCalls; lastTiming_.fastMs+=elapsed;
+                                if(options_.layerFast) { ++lastTiming_.fastFallbackCalls; lastTiming_.fastFallbackMs+=elapsed; }
+                                for(auto& point:points) point.pt+=cv::Point2f(float(roi.x),float(roi.y));
+                            }
+                            lastTiming_.fastCandidates+=points.size();
+                            const auto sortStarted=std::chrono::steady_clock::now();
+                            std::sort(points.begin(),points.end(),betterResponse);
+                            lastTiming_.candidateSortMs+=milliseconds(sortStarted);
+                            scan.ready=true;
+                            if(!high) lowReady[cell]=1;
+                        } else if(!options_.reuseCellCandidates) {
+                            // Diagnostic reference: repeat the sorted-prefix walk.
+                            scan.cursor=0; scan.geometricallyValid=0; scan.valid.clear();
+                            const auto sortStarted=std::chrono::steady_clock::now();
+                            std::sort(points.begin(),points.end(),betterResponse);
+                            lastTiming_.candidateSortMs+=milliseconds(sortStarted);
                         }
-                        lastTiming_.fastCandidates+=points.size();
-                        // The response order is independent of the geometry gate.
-                        // Walk strongest-first and replenish rejected candidates until
-                        // the current valid batch is filled or FAST is exhausted.
-                        // Capacity replenishment can grow this batch to the original cap.
-                        const auto sortStarted=std::chrono::steady_clock::now();
-                        std::sort(points.begin(),points.end(),betterResponse);
-                        lastTiming_.candidateSortMs+=milliseconds(sortStarted);
                         const auto filteringStarted=std::chrono::steady_clock::now();
-                        for (auto point : points) {
-                            if(!pyramid.cuda && !sharedCandidates) point.pt += cv::Point2f(static_cast<float>(roi.x), static_cast<float>(roi.y));
-                            if (point.pt.x < core.x || point.pt.x >= core.x + core.width ||
-                                point.pt.y < core.y || point.pt.y >= core.y + core.height || !safePoint(mask, point.pt)) continue;
-                            // 同一层同像素的几何判定在本次检测中只算一次，低阈值与扩容轮重复访问可直接复用。
-                            // 缓存失败也有意义，可避免反复在掩膜边缘构造无效 patch。
+                        while(scan.cursor<points.size() && scan.valid.size()<size_t(geometryQuota)) {
+                            const auto& point=points[scan.cursor++];
+                            if(point.pt.x<core.x || point.pt.x>=core.x+core.width ||
+                                point.pt.y<core.y || point.pt.y>=core.y+core.height || !safePoint(mask,point.pt)) continue;
                             int memoIndex=-1;
                             if(options_.adaptiveGeometryCandidates) {
                                 int& index=memoIndices.at<int>(cvRound(point.pt.y),cvRound(point.pt.x));
                                 if(index>=0) {
                                     ++lastTiming_.geometryMemoHits;
                                     const auto& cached=geometryMemo[size_t(index)];
-                                    if(cached.geometricallyValid) ++geometricallyValid;
-                                    if(cached.valid) {
-                                        valid.push_back(cached.candidate);
-                                        if(valid.size()>=size_t(geometryQuota)) break;
-                                    }
+                                    if(cached.geometricallyValid) ++scan.geometricallyValid;
+                                    if(cached.valid) scan.valid.push_back(index);
                                     continue;
                                 }
-                                // Cache failures too: low-FAST/replenishment must
-                                // not repeatedly evaluate an unusable warped patch.
                                 memoIndex=int(geometryMemo.size()); geometryMemo.emplace_back();
-                                // Register before publishing the index. If allocation or
-                                // geometry throws, the next call still clears every index.
                                 memoTouched.emplace_back(cvRound(point.pt.x),cvRound(point.pt.y)); index=memoIndex;
+                            } else {
+                                memoIndex=int(geometryMemo.size()); geometryMemo.emplace_back();
                             }
                             KeypointGeometry geometry; geometry.levelPixel=point.pt;
                             cv::KeyPoint base=point;
@@ -784,43 +776,42 @@ namespace cgmli {
                                     cv::fastAtan2(static_cast<float>(warp(1, 0)), static_cast<float>(warp(0, 0)));
                                 geometry.bin=directionBin(ray);
                             } else geometry.bin=directionBin(base.pt);
-                            ++geometricallyValid;
-                            if(memoIndex>=0) geometryMemo[size_t(memoIndex)].geometricallyValid=true;
+                            ++scan.geometricallyValid;
+                            auto& cached=geometryMemo[size_t(memoIndex)]; cached.geometricallyValid=true;
                             if(geometry.bin<0) continue;
-                            valid.push_back({base,row*cols+col,geometry.bin,geometry});
-                            if(options_.adaptiveGeometryCandidates) {
-                                auto& cached=geometryMemo[size_t(memoIndex)]; cached.valid=true; cached.candidate=valid.back();
-                            }
-                            if(valid.size()>=size_t(geometryQuota)) break;
+                            cached.valid=true; cached.candidate={base,int(cell),geometry.bin,geometry};
+                            scan.valid.push_back(memoIndex);
                         }
                         lastTiming_.candidateFilterMs+=milliseconds(filteringStarted);
-                        // Caller consumes this scratch before requesting another cell.
-                        return valid;
-                        };
-                    int geometricallyValid=0; const size_t cell=size_t(row)*cols+col;
-                    auto& points=combinedCandidateScratch_;
-                    points=localCandidates(lowOnly?options_.minimumFastThreshold:options_.initialFastThreshold,geometricallyValid);
+                        return scan.valid;
+                    };
+                    const auto& first=localCandidates(lowOnly?options_.minimumFastThreshold:options_.initialFastThreshold);
+                    const std::vector<int>* points=&first;
+                    const int geometricallyValid=(lowOnly?lowScanScratch_[cell]:highScanScratch_[cell]).geometricallyValid;
                     if(lowOnly && !expanding) {
                         ++lastTiming_.quotaFallbackCells;
                         if(highValid[cell]==0 && highHadCandidates[cell]) ++lastTiming_.geometryFallbackCells;
                     } else if(!lowOnly && !expanding) {
                         highValid[cell]=geometricallyValid;
-                        highHadCandidates[cell]=!fastScratch.empty();
+                        highHadCandidates[cell]=!layerCells[cell].empty();
                         if(geometricallyValid<targetPerCell && options_.minimumFastThreshold<options_.initialFastThreshold) {
                             if(options_.budgetedFastFallback) deferred.push_back(cell);
                             else {
                                 ++lastTiming_.quotaFallbackCells;
-                                if(geometricallyValid==0 && !fastScratch.empty()) ++lastTiming_.geometryFallbackCells;
-                                int lowerValid=0; const auto& lower=localCandidates(options_.minimumFastThreshold,lowerValid);
-                                points.insert(points.end(),lower.begin(),lower.end());
+                                if(geometricallyValid==0 && !layerCells[cell].empty()) ++lastTiming_.geometryFallbackCells;
+                                const auto& lower=localCandidates(options_.minimumFastThreshold);
+                                auto& merged=mergedCellScratch_; merged.clear(); merged.reserve(first.size()+lower.size());
+                                std::merge(first.begin(),first.end(),lower.begin(),lower.end(),std::back_inserter(merged),
+                                    [&](int a,int b) { return betterCandidate(geometryMemo[a].candidate,geometryMemo[b].candidate); });
+                                points=&merged;
                             }
                         }
                     }
-                    std::sort(points.begin(), points.end(), betterCandidate);
                     auto& seen=retainedPixels[cell]; seen.reserve(size_t(options_.candidatesPerCell));
                     int retained = int(seen.size());
-                    for (const auto& point : points) {
+                    for (int index : *points) {
                         if(retained>=options_.candidatesPerCell) break;
+                        const auto& point=geometryMemo[size_t(index)].candidate;
                         const auto pixel=std::make_pair(cvRound(point.geometry.levelPixel.x),cvRound(point.geometry.levelPixel.y));
                         if(std::find(seen.begin(),seen.end(),pixel)!=seen.end()) continue;
                         seen.push_back(pixel);

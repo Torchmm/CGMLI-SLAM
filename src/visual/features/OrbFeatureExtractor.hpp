@@ -51,6 +51,7 @@ namespace cgmli {
             bool cudaEarlyIntegral = true; ///< Prefetch integrals while the CPU selects keypoints.
             bool keepCudaDescriptorRows = false; ///< Allow the rig matcher to reuse current-frame device rows.
             bool sparseGeometryReset = true; ///< Reset only memo pixels touched by the preceding frame.
+            bool reuseCellCandidates = true; ///< Sorted high/low lists and geometry cursors survive quota expansion.
         };
 
         struct OrbDistribution {
@@ -153,6 +154,13 @@ namespace cgmli {
             };
             struct Candidate { cv::KeyPoint keypoint; int cell,bin; KeypointGeometry geometry; };
             struct GeometryMemo { bool valid=false,geometricallyValid=false; Candidate candidate; };
+            struct CellScan {
+                size_t cursor=0;
+                int geometricallyValid=0;
+                bool ready=false;
+                std::vector<int> valid; // Stable indices into geometryMemoScratch_, never vector element pointers.
+                void reset() { cursor=0; geometricallyValid=0; ready=false; valid.clear(); }
+            };
             struct Pyramid {
                 std::vector<cv::Mat> images,safeMasks,samplingMasks,invalidIntegrals,cellMasks;
                 detail::OrbCuda* cuda=nullptr;
@@ -204,6 +212,8 @@ namespace cgmli {
             std::vector<cv::KeyPoint> cellFastScratch_,stripFastScratch_;
             std::vector<std::vector<cv::KeyPoint>> layerCellScratch_;
             std::vector<std::vector<cv::KeyPoint>> lowCellScratch_;
+            std::vector<CellScan> highScanScratch_,lowScanScratch_;
+            std::vector<int> mergedCellScratch_;
             std::vector<std::vector<std::pair<int,int>>> retainedPixelScratch_;
             std::vector<Candidate> candidateScratch_,validCandidateScratch_,combinedCandidateScratch_;
             std::vector<int> groupNextScratch_,candidateOrderScratch_;
