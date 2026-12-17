@@ -71,6 +71,7 @@ std::string OrbFrontendFeatures::profile(const OrbFeatureExtractor& extractor) c
 double OrbFrontendFeatures::initialiseExtractor(size_t camera,const MultiFrame& frame) {
     if(frame.numFrames()!=extractors_.size() || camera>=extractors_.size() || !frame.geometry(camera))
         throw std::invalid_argument("Frontend frame does not match configured camera count/geometry");
+
     auto options=options_;
 #ifdef CGMLI_ENABLE_CUDA_ORB
     static const bool useCuda=[] {
@@ -87,9 +88,11 @@ double OrbFrontendFeatures::initialiseExtractor(size_t camera,const MultiFrame& 
     if(extractor && (extractor->camera().get()!=frame.geometry(camera).get()
         || extractor->options().virtualFocalLength!=options.virtualFocalLength))
         throw std::invalid_argument("Camera calibration changed; clear frontend and map before reconfiguration");
-    const bool cold=!extractor; const auto initializationStarted=std::chrono::steady_clock::now();
-    if(!extractor) extractor=std::make_shared<OrbFeatureExtractor>(frame.geometry(camera),options);
-    return cold?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-initializationStarted).count():0;
+    // Ready path still validates camera-0's shared focal/profile before returning.
+    if(extractor) return 0.0;
+    const auto initializationStarted=std::chrono::steady_clock::now();
+    extractor=std::make_shared<OrbFeatureExtractor>(frame.geometry(camera),options);
+    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-initializationStarted).count();
 }
 // 启动阶段可异步构造每相机静态缓存；等待所有 future 完成后 calibration 临时帧才可销毁。
 void OrbFrontendFeatures::prepare(const MultiFrame& calibration,bool parallel) {
@@ -172,6 +175,8 @@ bool OrbFrontendFeatures::detectAndDescribe(size_t camera, MultiFrame& frame,
             <<" gpu_fast_ms="<<timing.gpuFastMs<<" gpu_corners_download_ms="<<timing.gpuCornersDownloadMs
             <<" gpu_integral_ms="<<timing.gpuIntegralMs<<" gpu_descriptor_ms="<<timing.gpuDescriptorMs
             <<" gpu_descriptors_download_ms="<<timing.gpuDescriptorsDownloadMs
+            <<" detailed_timing="<<options_.detailedTiming
+            <<" cell_size="<<options_.cellSize<<" single_pass_fast="<<options_.singlePassFast
             <<" fast_ms="<<timing.fastMs<<" candidate_sort_ms="<<timing.candidateSortMs
             <<" fast_raw_scan_ms="<<timing.fastRawScanMs<<" fast_nms_scan_ms="<<timing.fastNmsScanMs
             <<" fast_boundary_ms="<<timing.fastBoundaryMs<<" fast_bucket_ms="<<timing.fastBucketMs

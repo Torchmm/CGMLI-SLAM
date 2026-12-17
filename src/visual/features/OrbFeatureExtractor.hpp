@@ -52,6 +52,8 @@ namespace cgmli {
             bool keepCudaDescriptorRows = false; ///< Allow the rig matcher to reuse current-frame device rows.
             bool sparseGeometryReset = true; ///< Reset only memo pixels touched by the preceding frame.
             bool reuseCellCandidates = true; ///< Sorted high/low lists and geometry cursors survive quota expansion.
+            bool detailedTiming = false; ///< Per-cell clocks off in normal operation; stage totals/counters remain.
+            bool singlePassFast = false; ///< Experimental CPU FAST scores + cell NMS; OpenCV reference remains default.
         };
 
         struct OrbDistribution {
@@ -156,10 +158,16 @@ namespace cgmli {
             struct GeometryMemo { bool valid=false,geometricallyValid=false; Candidate candidate; };
             struct CellScan {
                 size_t cursor=0;
+                size_t submitted=0;
                 int geometricallyValid=0;
                 bool ready=false;
                 std::vector<int> valid; // Stable indices into geometryMemoScratch_, never vector element pointers.
-                void reset() { cursor=0; geometricallyValid=0; ready=false; valid.clear(); }
+                void reset() { cursor=0; submitted=0; geometricallyValid=0; ready=false; valid.clear(); }
+            };
+            struct LevelLayout {
+                int width=0,height=0,cols=0,rows=0,coarseCols=0,coarseRows=0;
+                std::vector<cv::Rect> cores,rois;
+                std::vector<size_t> regions;
             };
             struct Pyramid {
                 std::vector<cv::Mat> images,safeMasks,samplingMasks,invalidIntegrals,cellMasks;
@@ -205,6 +213,8 @@ namespace cgmli {
             cv::Size pyramidBaseSize_;
             std::vector<cv::Size> levelSizes_;
             std::vector<double> levelScales_,levelBaseX_,levelBaseY_;
+            std::vector<LevelLayout> levelLayouts_;
+            std::vector<int> levelBudgetCache_;
             std::vector<cv::Mat> staticSafeMasks_,staticSamplingMasks_,staticInvalidIntegrals_,staticCellMasks_;
             std::vector<cv::Mat> imageScratch_,intensityScratch_;
             std::vector<cv::Mat> fastScoreScratch_;
@@ -214,8 +224,11 @@ namespace cgmli {
             std::vector<std::vector<cv::KeyPoint>> lowCellScratch_;
             std::vector<CellScan> highScanScratch_,lowScanScratch_;
             std::vector<int> mergedCellScratch_;
+            std::vector<uint8_t> lowReadyScratch_,highHadCandidatesScratch_,attemptedScratch_;
+            std::vector<int> highValidScratch_,cellOccupancyScratch_,binOccupancyScratch_;
+            std::vector<size_t> coarseSupportScratch_,deferredScratch_;
             std::vector<std::vector<std::pair<int,int>>> retainedPixelScratch_;
-            std::vector<Candidate> candidateScratch_,validCandidateScratch_,combinedCandidateScratch_;
+            std::vector<Candidate> candidateScratch_;
             std::vector<int> groupNextScratch_,candidateOrderScratch_;
             std::vector<GeometryMemo> geometryMemoScratch_;
             std::vector<cv::Mat> geometryMemoIndexScratch_;

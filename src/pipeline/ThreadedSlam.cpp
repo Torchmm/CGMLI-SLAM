@@ -172,6 +172,8 @@ namespace cgmli {
         features::OrbExtractorOptions orbOptions;
         orbOptions.maxFeatures = parameters_.frontend.max_num_keypoints; orbOptions.pyramidLevels = parameters_.frontend.orb_pyramid_levels;
         orbOptions.cellSize = parameters_.frontend.orb_cell_size;
+        orbOptions.detailedTiming = parameters_.frontend.orb_detailed_timing;
+        orbOptions.singlePassFast = parameters_.frontend.orb_single_pass_fast;
         orbOptions.scaleFactor = float(parameters_.frontend.orb_scale_factor); orbOptions.initialFastThreshold = parameters_.frontend.orb_fast_threshold;
         orbOptions.layerFast=parameters_.frontend.orb_layer_fast;
         orbOptions.boundaryFast=parameters_.frontend.orb_boundary_fast;

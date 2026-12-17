@@ -318,6 +318,30 @@ namespace cgmli {
                 levelBaseX_.push_back(layer.width>0?double(size.width)/layer.width:0);
                 levelBaseY_.push_back(layer.height>0?double(size.height)/layer.height:0);
             }
+            int activeLevels=0;
+            for(const auto& size:levelSizes_) {
+                if(size.width<=2*options_.edgeThreshold+6 || size.height<=2*options_.edgeThreshold+6) break;
+                ++activeLevels;
+            }
+            levelBudgetCache_=levelBudgets(activeLevels);
+            levelLayouts_.clear(); levelLayouts_.resize(size_t(activeLevels));
+            for(int level=0;level<activeLevels;++level) {
+                auto& layout=levelLayouts_[level];
+                const int edge=options_.edgeThreshold;
+                layout.width=levelSizes_[level].width-2*edge; layout.height=levelSizes_[level].height-2*edge;
+                layout.cols=(layout.width+options_.cellSize-1)/options_.cellSize;
+                layout.rows=(layout.height+options_.cellSize-1)/options_.cellSize;
+                layout.coarseCols=std::min(layout.cols,std::max(1,int(std::ceil(std::sqrt(double(levelBudgetCache_[level])*layout.width/layout.height)))));
+                layout.coarseRows=std::min(layout.rows,std::max(1,(levelBudgetCache_[level]+layout.coarseCols-1)/layout.coarseCols));
+                for(int row=0;row<layout.rows;++row) for(int col=0;col<layout.cols;++col) {
+                    const cv::Rect core(edge+col*options_.cellSize,edge+row*options_.cellSize,
+                        std::min(options_.cellSize,layout.width-col*options_.cellSize),std::min(options_.cellSize,layout.height-row*options_.cellSize));
+                    layout.cores.push_back(core); layout.rois.emplace_back(core.x-3,core.y-3,core.width+6,core.height+6);
+                    const int x=std::min(layout.coarseCols-1,int((col+0.5)*layout.coarseCols/layout.cols));
+                    const int y=std::min(layout.coarseRows-1,int((row+0.5)*layout.coarseRows/layout.rows));
+                    layout.regions.push_back(size_t(y)*layout.coarseCols+x);
+                }
+            }
             imageScratch_.resize(levelSizes_.size()); intensityScratch_.resize(levelSizes_.size());
             fastScoreScratch_.resize(levelSizes_.size());
             geometryMemoIndexScratch_.resize(levelSizes_.size());
@@ -350,8 +374,7 @@ namespace cgmli {
                 const int width=size.width-2*edge,height=size.height-2*edge;
                 cv::Mat cells((height+options_.cellSize-1)/options_.cellSize,(width+options_.cellSize-1)/options_.cellSize,CV_8UC1);
                 for(int row=0;row<cells.rows;++row) for(int col=0;col<cells.cols;++col) {
-                    const cv::Rect core(edge+col*options_.cellSize,edge+row*options_.cellSize,
-                        std::min(options_.cellSize,width-col*options_.cellSize),std::min(options_.cellSize,height-row*options_.cellSize));
+                    const cv::Rect& core=levelLayouts_[level].cores[size_t(row)*cells.cols+col];
                     cells.at<uchar>(row,col)=cv::countNonZero(safe(core))?255:0;
                 }
                 pyramid.cellMasks.push_back(cells);
@@ -517,19 +540,22 @@ namespace cgmli {
         // 不能在几何验证前直接截断到最终预算，否则畸变区域拒绝会吞掉目标特征数量。
         void OrbFeatureExtractor::detectImpl(const Pyramid& pyramid,std::vector<cv::KeyPoint>& keypoints,
             std::vector<KeypointGeometry>& retainedGeometry) {
-            const auto milliseconds=[](const auto& start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
+            const auto now=[&] { return options_.detailedTiming?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}; };
+            const auto milliseconds=[&](const auto& start) {
+                return options_.detailedTiming?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count():0.0;
+            };
             const auto& images=pyramid.images; const auto& masks=pyramid.safeMasks;
             keypoints.clear(); retainedGeometry.clear();
             const auto betterCandidate=[](const Candidate& a,const Candidate& b) { return betterResponse(a.keypoint,b.keypoint); };
-            const auto budgets = levelBudgets(static_cast<int>(images.size()));
+            const auto& budgets=levelBudgetCache_;
             const int bins = options_.balanceBearings ? options_.azimuthBins * options_.zBins : 1;
-            std::vector<int> binOccupancy(bins, 0);
+            auto& binOccupancy=binOccupancyScratch_; binOccupancy.assign(bins,0);
             for (std::size_t level = 0; level < images.size(); ++level) {
                 const cv::Mat& image = images[level]; const cv::Mat& mask = masks[level];
                 const auto imageSize=mask.size();
-                const int edge = options_.edgeThreshold, width = imageSize.width - 2 * edge, height = imageSize.height - 2 * edge;
-                const int cols = (width + options_.cellSize - 1) / options_.cellSize;
-                const int rows = (height + options_.cellSize - 1) / options_.cellSize;
+                const auto& layout=levelLayouts_[level];
+                const int edge=options_.edgeThreshold,width=layout.width,height=layout.height;
+                const int cols=layout.cols,rows=layout.rows;
                 const int cellCount = cols * rows;
                 if(budgets[level]==0) continue;
                 if(!cv::countNonZero(pyramid.cellMasks[level])) {
@@ -551,7 +577,7 @@ namespace cgmli {
                 highScanScratch_.resize(size_t(cellCount)); lowScanScratch_.resize(size_t(cellCount));
                 for(auto& scan:highScanScratch_) scan.reset();
                 for(auto& scan:lowScanScratch_) scan.reset();
-                std::vector<uint8_t> lowReady(size_t(cellCount),0);
+                auto& lowReady=lowReadyScratch_; lowReady.assign(size_t(cellCount),0);
                 auto& geometryMemo=geometryMemoScratch_; geometryMemo.clear();
                 auto& memoIndices=geometryMemoIndexScratch_[level];
                 auto& memoTouched=geometryMemoTouchedScratch_[level];
@@ -567,7 +593,7 @@ namespace cgmli {
                 int geometryQuota=options_.adaptiveGeometryCandidates?std::min(options_.candidatesPerCell,std::max(2,targetPerCell)):options_.candidatesPerCell;
 #ifdef CGMLI_ENABLE_CUDA_ORB
                 if(pyramid.cuda) {
-                    const auto bucketStarted=std::chrono::steady_clock::now();
+                    const auto bucketStarted=now();
                     for(int cell=0;cell<cellCount;++cell) lowCells[cell].clear();
                     const auto* corners=pyramid.cuda->corners(level);
                     const int count=pyramid.cuda->cornerCount(level);
@@ -582,13 +608,13 @@ namespace cgmli {
                 } else
 #endif
                 if(options_.layerFast) {
-                    const auto fastStarted=std::chrono::steady_clock::now();
+                    const auto fastStarted=now();
                     auto& scores=fastScoreScratch_[level]; scores.create(image.size(),CV_8UC1); scores.setTo(0);
                     // Share the HIGH-threshold pass. Low-threshold corners are
                     // requested only by cells that fail their geometric quota;
                     // scanning the entire layer at the low threshold wastes work
                     // on textured regions. Cell-local NMS remains the reference.
-                    const auto rawStarted=std::chrono::steady_clock::now();
+                    const auto rawStarted=now();
                     rawFastScratch_.clear();
                     // 共享全层 NMS 之后，格边缘仍需原始 FAST 分数恢复格内 NMS。
                     // 仅扫描带 3px 环形支持的边界条带可减少 raw 扫描工作，交叉条带重复点随后去重。
@@ -618,11 +644,11 @@ namespace cgmli {
                     }
                     lastTiming_.fastRawScanMs+=milliseconds(rawStarted);
                     lastTiming_.fastRawCorners+=rawFastScratch_.size();
-                    const auto nmsStarted=std::chrono::steady_clock::now();
+                    const auto nmsStarted=now();
                     cv::FAST(image,maximaFastScratch_,options_.initialFastThreshold,true,cv::FastFeatureDetector::TYPE_9_16);
                     lastTiming_.fastNmsScanMs+=milliseconds(nmsStarted);
                     ++lastTiming_.fastCalls;
-                    const auto boundaryStarted=std::chrono::steady_clock::now();
+                    const auto boundaryStarted=now();
                     // 只缓存格边缘及相邻位置的原始分数；内部点可直接使用全层 NMS 结果，边界点必须重新按格内邻域判断。
                     size_t uniqueBoundary=0;
                     for(const auto point:rawFastScratch_) {
@@ -638,7 +664,7 @@ namespace cgmli {
                     }
                     rawFastScratch_.resize(uniqueBoundary);
                     lastTiming_.fastBoundaryMs+=milliseconds(boundaryStarted);
-                    const auto bucketStarted=std::chrono::steady_clock::now();
+                    const auto bucketStarted=now();
                     for(const auto& point:maximaFastScratch_) {
                         const int x=cvRound(point.pt.x),y=cvRound(point.pt.y);
                         if(x<edge || x>=edge+width || y<edge || y>=edge+height) continue;
@@ -675,18 +701,11 @@ namespace cgmli {
                 // Coarse regions are sized by the final layer budget, not the
                 // much larger detector grid. Keep high-threshold detection over
                 // EVERY fine cell, then spend low-threshold work on coverage gaps.
-                const int coarseCols=std::min(cols,std::max(1,int(std::ceil(std::sqrt(double(budgets[level])*width/height)))));
-                const int coarseRows=std::min(rows,std::max(1,(budgets[level]+coarseCols-1)/coarseCols));
-                // 低阈值调用预算按最终层配额定义的粗格覆盖分配；细格仍保留高阈值全扫描。
-                std::vector<size_t> coarseSupport(size_t(coarseCols)*coarseRows,0);
-                const auto region=[&](int row,int col) {
-                    const int x=std::min(coarseCols-1,int((col+0.5)*coarseCols/cols));
-                    const int y=std::min(coarseRows-1,int((row+0.5)*coarseRows/rows));
-                    return size_t(y)*coarseCols+x;
-                };
-                std::vector<size_t> deferred;
-                std::vector<int> highValid(size_t(cellCount),0);
-                std::vector<uint8_t> highHadCandidates(size_t(cellCount),0);
+                auto& coarseSupport=coarseSupportScratch_; coarseSupport.assign(size_t(layout.coarseCols)*layout.coarseRows,0);
+                const auto region=[&](int row,int col) { return layout.regions[size_t(row)*cols+col]; };
+                auto& deferred=deferredScratch_; deferred.clear();
+                auto& highValid=highValidScratch_; highValid.assign(size_t(cellCount),0);
+                auto& highHadCandidates=highHadCandidatesScratch_; highHadCandidates.assign(size_t(cellCount),0);
                 auto& retainedPixels=retainedPixelScratch_;
                 if(retainedPixels.size()<size_t(cellCount)) retainedPixels.resize(size_t(cellCount));
                 for(auto& cell:retainedPixels) cell.clear();
@@ -696,13 +715,10 @@ namespace cgmli {
                     // Cached from the actual safe mask, including external-mask paths.
                     // No admissible center means neither threshold can yield a feature.
                     if(!pyramid.cellMasks[level].at<uchar>(row,col)) { ++lastTiming_.emptyMaskCells; return; }
-                    const cv::Rect core(edge + col * options_.cellSize, edge + row * options_.cellSize,
-                        std::min(options_.cellSize, width - col * options_.cellSize),
-                        std::min(options_.cellSize, height - row * options_.cellSize));
-                    const cv::Rect roi(core.x - 3, core.y - 3, core.width + 6, core.height + 6);
+                    const size_t cell=size_t(row)*cols+col;
+                    const cv::Rect& core=layout.cores[cell]; const cv::Rect& roi=layout.rois[cell];
                     // 候选响应排序不依赖几何结果；按强到弱逐点验证直到取得 geometryQuota 个有效候选。
                     // CPU ROI 坐标需加 roi 偏移，整层共享与设备候选已经处于层坐标，不能重复加偏移。
-                    const size_t cell=size_t(row)*cols+col;
                     auto localCandidates = [&](int threshold) -> const std::vector<int>& {
                         const bool high=threshold==options_.initialFastThreshold;
                         const bool sharedCandidates=options_.layerFast && high;
@@ -710,7 +726,7 @@ namespace cgmli {
                         auto& points=high?layerCells[cell]:lowCells[cell];
                         if(!scan.ready) {
                             if(!pyramid.cuda && !sharedCandidates) {
-                                const auto fastStarted=std::chrono::steady_clock::now();
+                                const auto fastStarted=now();
                                 cv::FAST(image(roi),points,threshold,true,cv::FastFeatureDetector::TYPE_9_16);
                                 const double elapsed=milliseconds(fastStarted);
                                 ++lastTiming_.fastCalls; lastTiming_.fastMs+=elapsed;
@@ -718,7 +734,7 @@ namespace cgmli {
                                 for(auto& point:points) point.pt+=cv::Point2f(float(roi.x),float(roi.y));
                             }
                             lastTiming_.fastCandidates+=points.size();
-                            const auto sortStarted=std::chrono::steady_clock::now();
+                            const auto sortStarted=now();
                             std::sort(points.begin(),points.end(),betterResponse);
                             lastTiming_.candidateSortMs+=milliseconds(sortStarted);
                             scan.ready=true;
@@ -726,11 +742,11 @@ namespace cgmli {
                         } else if(!options_.reuseCellCandidates) {
                             // Diagnostic reference: repeat the sorted-prefix walk.
                             scan.cursor=0; scan.geometricallyValid=0; scan.valid.clear();
-                            const auto sortStarted=std::chrono::steady_clock::now();
+                            const auto sortStarted=now();
                             std::sort(points.begin(),points.end(),betterResponse);
                             lastTiming_.candidateSortMs+=milliseconds(sortStarted);
                         }
-                        const auto filteringStarted=std::chrono::steady_clock::now();
+                        const auto filteringStarted=now();
                         while(scan.cursor<points.size() && scan.valid.size()<size_t(geometryQuota)) {
                             const auto& point=points[scan.cursor++];
                             if(point.pt.x<core.x || point.pt.x>=core.x+core.width ||
@@ -787,6 +803,8 @@ namespace cgmli {
                     };
                     const auto& first=localCandidates(lowOnly?options_.minimumFastThreshold:options_.initialFastThreshold);
                     const std::vector<int>* points=&first;
+                    auto& firstScan=lowOnly?lowScanScratch_[cell]:highScanScratch_[cell];
+                    size_t firstUnsubmitted=firstScan.submitted;
                     const int geometricallyValid=(lowOnly?lowScanScratch_[cell]:highScanScratch_[cell]).geometricallyValid;
                     if(lowOnly && !expanding) {
                         ++lastTiming_.quotaFallbackCells;
@@ -801,17 +819,18 @@ namespace cgmli {
                                 if(geometricallyValid==0 && !layerCells[cell].empty()) ++lastTiming_.geometryFallbackCells;
                                 const auto& lower=localCandidates(options_.minimumFastThreshold);
                                 auto& merged=mergedCellScratch_; merged.clear(); merged.reserve(first.size()+lower.size());
-                                std::merge(first.begin(),first.end(),lower.begin(),lower.end(),std::back_inserter(merged),
+                                std::merge(first.begin()+firstScan.submitted,first.end(),lower.begin()+lowScanScratch_[cell].submitted,lower.end(),std::back_inserter(merged),
                                     [&](int a,int b) { return betterCandidate(geometryMemo[a].candidate,geometryMemo[b].candidate); });
-                                points=&merged;
+                                points=&merged; firstUnsubmitted=0; lowScanScratch_[cell].submitted=lower.size();
                             }
                         }
                     }
                     auto& seen=retainedPixels[cell]; seen.reserve(size_t(options_.candidatesPerCell));
                     int retained = int(seen.size());
-                    for (int index : *points) {
+                    firstScan.submitted=first.size();
+                    for(size_t i=firstUnsubmitted;i<points->size();++i) {
                         if(retained>=options_.candidatesPerCell) break;
-                        const auto& point=geometryMemo[size_t(index)].candidate;
+                        const auto& point=geometryMemo[size_t((*points)[i])].candidate;
                         const auto pixel=std::make_pair(cvRound(point.geometry.levelPixel.x),cvRound(point.geometry.levelPixel.y));
                         if(std::find(seen.begin(),seen.end(),pixel)!=seen.end()) continue;
                         seen.push_back(pixel);
@@ -822,7 +841,7 @@ namespace cgmli {
                     }
                 };
                 for(int row=0;row<rows;++row) for(int col=0;col<cols;++col) processCell(row,col,false);
-                std::vector<uint8_t> attempted(deferred.size(),0);
+                auto& attempted=attemptedScratch_; attempted.assign(deferred.size(),0);
                 for(size_t i=0;i<deferred.size();++i) {
                     const int row=int(deferred[i])/cols,col=int(deferred[i])%cols;
                     if(coarseSupport[region(row,col)]==0) { processCell(row,col,true); attempted[i]=1; }
@@ -842,9 +861,9 @@ namespace cgmli {
                 for(size_t i=0;i<deferred.size() && selectableCapacity<size_t(budgets[level]);++i)
                     if(!attempted[i]) { processCell(int(deferred[i])/cols,int(deferred[i])%cols,true); attempted[i]=1; }
                 for(auto value:attempted) if(!value) ++lastTiming_.budgetSkippedCells;
-                const auto balanceStarted=std::chrono::steady_clock::now();
+                const auto balanceStarted=now();
                 // 分布均衡优先低负载球面方向与图像网格，再按响应择优；分组堆只保留等负载组的最强代表。
-                std::vector<int> cellOccupancy(cols * rows, 0);
+                auto& cellOccupancy=cellOccupancyScratch_; cellOccupancy.assign(size_t(cellCount),0);
                 struct Ranked { int index,binLoad,cellLoad; };
                 // 堆排序键依次是球面格负载、图像格负载、响应及稳定索引。
                 // binOccupancy 跨层保留，cellOccupancy 每层重置，因此方向均衡是全金字塔累计的。

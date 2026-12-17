@@ -358,6 +358,10 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
       parseEntry(frontendNode,"orb_pyramid_levels",viParameters_.frontend.orb_pyramid_levels);
     if(!frontendNode["orb_cell_size"].empty())
       parseEntry(frontendNode,"orb_cell_size",viParameters_.frontend.orb_cell_size);
+    if(!frontendNode["orb_detailed_timing"].empty())
+      parseEntry(frontendNode,"orb_detailed_timing",viParameters_.frontend.orb_detailed_timing);
+    if(!frontendNode["orb_single_pass_fast"].empty())
+      parseEntry(frontendNode,"orb_single_pass_fast",viParameters_.frontend.orb_single_pass_fast);
     if(!frontendNode["orb_scale_factor"].empty())
       parseEntry(frontendNode,"orb_scale_factor",viParameters_.frontend.orb_scale_factor);
     if(!frontendNode["max_promotions_per_frame"].empty()) parseEntry(frontendNode,"max_promotions_per_frame",viParameters_.frontend.max_promotions_per_frame);

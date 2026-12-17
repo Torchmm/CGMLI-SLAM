@@ -175,6 +175,8 @@ frontend_parameters:
   # Native extractor uses GravityCameraAware + SparseBox by default.
   orb_pyramid_levels: 8
   orb_cell_size: 48 # 32: original grid; also supports 56/64. Per pyramid-level pixel.
+  orb_detailed_timing: false # Enable equally in both groups when profiling cell-level timings.
+  orb_single_pass_fast: false # CPU experiment; OpenCV remains the default until measured faster.
   orb_scale_factor: 1.2
   orb_fast_threshold: 20
   # Shared high-threshold scans + selective low-threshold ROI fallback; false selects the ROI reference.
