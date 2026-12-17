@@ -607,7 +607,39 @@ namespace cgmli {
                     lastTiming_.fastBucketMs+=milliseconds(bucketStarted);
                 } else
 #endif
-                if(options_.layerFast) {
+                if(options_.layerFast && options_.singlePassFast) {
+                    // CPU experiment: one vectorized OpenCV FAST classification,
+                    // one score evaluation per raw corner, then strict cell-local NMS.
+                    // Low-threshold requests still use the original on-demand ROI path.
+                    const auto fastStarted=now(),rawStarted=now();
+                    auto& scores=fastScoreScratch_[level]; scores.create(image.size(),CV_8UC1); scores.setTo(0);
+                    cv::FAST(image,rawFastScratch_,options_.initialFastThreshold,false,cv::FastFeatureDetector::TYPE_9_16);
+                    ++lastTiming_.fastCalls; lastTiming_.fastRawPixels+=image.total();
+                    lastTiming_.fastRawCorners+=rawFastScratch_.size();
+                    for(const auto& point:rawFastScratch_) {
+                        const int x=cvRound(point.pt.x),y=cvRound(point.pt.y);
+                        if(x>=edge && x<edge+width && y>=edge && y<edge+height)
+                            scores.ptr<uchar>(y)[x]=uchar(fastNineScore(image,x,y));
+                    }
+                    lastTiming_.fastRawScanMs+=milliseconds(rawStarted);
+                    const auto nmsStarted=now();
+                    for(auto point:rawFastScratch_) {
+                        const int x=cvRound(point.pt.x),y=cvRound(point.pt.y);
+                        if(x<edge || x>=edge+width || y<edge || y>=edge+height) continue;
+                        const int score=scores.ptr<uchar>(y)[x];
+                        if(score<options_.initialFastThreshold) continue;
+                        const int cell=(y-edge)/options_.cellSize*cols+(x-edge)/options_.cellSize;
+                        const auto& core=layout.cores[cell]; bool maximum=true;
+                        for(int yy=std::max(y-1,core.y);maximum && yy<=std::min(y+1,core.y+core.height-1);++yy) {
+                            const auto* rowScores=scores.ptr<uchar>(yy);
+                            for(int xx=std::max(x-1,core.x);xx<=std::min(x+1,core.x+core.width-1);++xx)
+                                if((xx!=x || yy!=y) && score<=rowScores[xx]) { maximum=false; break; }
+                        }
+                        if(maximum) { point.response=float(score); layerCells[cell].push_back(point); }
+                    }
+                    lastTiming_.fastNmsScanMs+=milliseconds(nmsStarted);
+                    lastTiming_.fastMs+=milliseconds(fastStarted);
+                } else if(options_.layerFast) {
                     const auto fastStarted=now();
                     auto& scores=fastScoreScratch_[level]; scores.create(image.size(),CV_8UC1); scores.setTo(0);
                     // Share the HIGH-threshold pass. Low-threshold corners are
