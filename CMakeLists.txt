@@ -120,7 +120,7 @@ add_executable(cgmli_offline src/app/offline_main.cpp src/app/CsvOffline.cpp
 target_link_libraries(cgmli_offline PRIVATE cgmli_core)
 if(CGMLI_BUILD_ORB_BENCHMARK)
     add_executable(cgmli_orb_benchmark src/visual/features/tests/OrbExtractionBenchmark.cpp)
-    target_compile_definitions(cgmli_orb_benchmark PRIVATE CGMLI_ORB_OPTIMIZATION_OPTIONS)
+    target_compile_definitions(cgmli_orb_benchmark PRIVATE CGMLI_ORB_OPTIMIZATION_OPTIONS CGMLI_ORB_LAYERED_GRID_OPTIONS)
     target_link_libraries(cgmli_orb_benchmark PRIVATE cgmli_core)
 endif()
 if(glog_VERSION VERSION_GREATER_EQUAL "0.6")

@@ -358,6 +358,20 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
       parseEntry(frontendNode,"orb_pyramid_levels",viParameters_.frontend.orb_pyramid_levels);
     if(!frontendNode["orb_cell_size"].empty())
       parseEntry(frontendNode,"orb_cell_size",viParameters_.frontend.orb_cell_size);
+    const auto cellSizes=frontendNode["orb_cell_sizes"];
+    if(!cellSizes.isNone()) {
+      CGMLI_ASSERT_TRUE(Exception,cellSizes.isSeq() && cellSizes.size()<=16,
+          "frontend_parameters.orb_cell_sizes must be a sequence of at most 16 integers")
+      viParameters_.frontend.orb_cell_sizes.clear();
+      for(const auto& size:cellSizes) {
+        CGMLI_ASSERT_TRUE(Exception,size.isInt() && int(size)>=8 && int(size)<=4096,
+            "frontend_parameters.orb_cell_sizes entries must be integers in [8,4096]")
+        viParameters_.frontend.orb_cell_sizes.push_back(int(size));
+      }
+    } else if(!frontendNode["orb_cell_size"].empty()) {
+      // Existing scalar-only files keep their explicitly configured uniform grid.
+      viParameters_.frontend.orb_cell_sizes.clear();
+    }
     if(!frontendNode["orb_detailed_timing"].empty())
       parseEntry(frontendNode,"orb_detailed_timing",viParameters_.frontend.orb_detailed_timing);
     if(!frontendNode["orb_single_pass_fast"].empty())

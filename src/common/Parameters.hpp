@@ -149,6 +149,7 @@ struct FrontendParameters {
   // Native ORB settings use FAST thresholds and binary Hamming distance.
   int orb_pyramid_levels = 8;
   int orb_cell_size = 48; ///< Pyramid-level pixels; 32 retains the original grid.
+  std::vector<int> orb_cell_sizes = {64,64,48,48,40,40,32,32}; ///< Empty selects uniform orb_cell_size.
   bool orb_detailed_timing = false; ///< Enable cell-level ORB timings for controlled benchmarks.
   bool orb_single_pass_fast = false; ///< Experimental CPU response scan; retain OpenCV reference by default.
   double orb_scale_factor = 1.2;

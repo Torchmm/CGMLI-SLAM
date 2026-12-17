@@ -174,7 +174,8 @@ frontend_parameters:
   num_matching_threads: 4 # Parallel camera-pair jobs; track assignment remains deterministic.
   # Native extractor uses GravityCameraAware + SparseBox by default.
   orb_pyramid_levels: 8
-  orb_cell_size: 48 # 32: original grid; also supports 56/64. Per pyramid-level pixel.
+  orb_cell_size: 48 # Uniform fallback. Set orb_cell_sizes: [] to select this scalar.
+  orb_cell_sizes: [64, 64, 48, 48, 40, 40, 32, 32] # L0-L7; per-level pixels.
   orb_detailed_timing: false # Enable equally in both groups when profiling cell-level timings.
   orb_single_pass_fast: false # CPU experiment; OpenCV remains the default until measured faster.
   orb_scale_factor: 1.2

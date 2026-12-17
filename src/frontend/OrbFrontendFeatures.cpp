@@ -167,6 +167,11 @@ bool OrbFrontendFeatures::detectAndDescribe(size_t camera, MultiFrame& frame,
     const double totalMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
     if(VLOG_IS_ON(1) || firstExtraction || cold || totalMs>200 || frame.id()%30==0) {
         const auto& timing=extractor->lastTiming();
+        std::ostringstream cellSizes;
+        for(int level=0;level<options.pyramidLevels;++level) {
+            if(level) cellSizes<<',';
+            cellSizes<<options.cellSizeAt(size_t(level));
+        }
         LOG(INFO)<<"[Timing][Extract] frame="<<frame.id()<<" camera="<<camera<<" cold_ms="<<initializationMs
             <<" backend="<<(timing.usedCuda?"cuda":"cpu")
             <<" device_descriptor_rows="<<(frame.cudaDescriptorRows(camera)?descriptors.rows:0)
@@ -176,7 +181,8 @@ bool OrbFrontendFeatures::detectAndDescribe(size_t camera, MultiFrame& frame,
             <<" gpu_integral_ms="<<timing.gpuIntegralMs<<" gpu_descriptor_ms="<<timing.gpuDescriptorMs
             <<" gpu_descriptors_download_ms="<<timing.gpuDescriptorsDownloadMs
             <<" detailed_timing="<<options_.detailedTiming
-            <<" cell_size="<<options_.cellSize<<" single_pass_fast="<<options_.singlePassFast
+            <<" cell_size="<<options_.cellSize<<" cell_sizes="<<cellSizes.str()
+            <<" single_pass_fast="<<options_.singlePassFast
             <<" fast_ms="<<timing.fastMs<<" candidate_sort_ms="<<timing.candidateSortMs
             <<" fast_raw_scan_ms="<<timing.fastRawScanMs<<" fast_nms_scan_ms="<<timing.fastNmsScanMs
             <<" fast_boundary_ms="<<timing.fastBoundaryMs<<" fast_bucket_ms="<<timing.fastBucketMs

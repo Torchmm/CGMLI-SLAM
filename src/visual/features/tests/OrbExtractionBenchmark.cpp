@@ -25,7 +25,13 @@ int main(int argc,char** argv) try {
     if(argc!=10) throw std::runtime_error("manifest.yml output_prefix features cell cuda single_pass detailed repeats reference_storage");
     cv::setNumThreads(1);
     OrbExtractorOptions options;
-    options.maxFeatures=std::stoi(argv[3]); options.cellSize=std::stoi(argv[4]);
+    options.maxFeatures=std::stoi(argv[3]);
+    const int cellSize=std::stoi(argv[4]); options.cellSize=cellSize?cellSize:48;
+#ifdef CGMLI_ORB_LAYERED_GRID_OPTIONS
+    if(cellSize) options.cellSizes.clear(); // Zero selects the default octave-dependent grid.
+#else
+    if(!cellSize) throw std::runtime_error("Layered grids require the current benchmark build");
+#endif
     options.useCuda=std::stoi(argv[5])!=0; options.boundaryFast=false;
 #ifdef CGMLI_ORB_OPTIMIZATION_OPTIONS
     options.singlePassFast=std::stoi(argv[6])!=0;

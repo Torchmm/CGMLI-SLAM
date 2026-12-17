@@ -20,6 +20,7 @@ struct OrbCudaLevel {
     int width;
     int height;
     const int* invalidIntegral;
+    int cellSize; ///< This octave's CPU/CUDA NMS and bucket size.
 };
 
 struct OrbCudaCorner {
@@ -56,7 +57,7 @@ public:
 /// One camera's stream and reusable workspace. Calls are serialized by its owner.
 class OrbCuda {
 public:
-    OrbCuda(const std::vector<OrbCudaLevel>& levels, int edge, int cellSize,
+    OrbCuda(const std::vector<OrbCudaLevel>& levels, int edge,
         int minimumThreshold, const int* patternPoints, const int* patternPairs, int featureCapacity);
     ~OrbCuda();
     OrbCuda(const OrbCuda&) = delete;

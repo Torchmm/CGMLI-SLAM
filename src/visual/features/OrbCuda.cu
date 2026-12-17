@@ -380,6 +380,7 @@ const dim3 kTile(32, 8);
 struct Layer {
     int width, height, cornerCapacity, downloadCapacity;
     std::size_t cornerOffset;
+    int cellSize;
     Buffer<unsigned char> image, scores;
     Buffer<int> integral, invalid, integralTails;
     Buffer<AxisSample> xs, ys;
@@ -423,21 +424,23 @@ struct OrbCuda::Impl {
     Buffer<OrbCudaDescriptor, true> hostDescriptors;
     OrbCudaTiming timing;
     bool integralsQueued=false;
-    const int edge, cellSize, minimumThreshold;
+    const int edge, minimumThreshold;
 
-    Impl(const std::vector<OrbCudaLevel>& sizes, int edgeThreshold, int cell, int threshold,
+    Impl(const std::vector<OrbCudaLevel>& sizes, int edgeThreshold, int threshold,
         const int* points, const int* pairs, int featureCapacity)
-        : edge(edgeThreshold), cellSize(cell), minimumThreshold(threshold) {
+        : edge(edgeThreshold), minimumThreshold(threshold) {
         std::vector<DeviceLayer> descriptorLayers;
         layers.reserve(sizes.size());
         std::size_t capacity = 0;
         for (const auto& size : sizes) {
             const int w = size.width, h = size.height;
+            const int cellSize=size.cellSize;
+            if(cellSize<8 || cellSize>4096) throw OrbCudaError("invalid per-level ORB grid size");
             if (w > 4096 || h > 4096 || std::size_t(w) * h > std::numeric_limits<int>::max() / 255)
                 throw OrbCudaError("image dimensions exceed the exact CUDA ORB workspace");
             const int corners = nonAdjacentCount(w - 2 * edge, cellSize) * nonAdjacentCount(h - 2 * edge, cellSize);
             const int initialDownload=std::min(corners,std::max(512,w*h/32));
-            Layer layer{w, h, corners, initialDownload, capacity};
+            Layer layer{w, h, corners, initialDownload, capacity, cellSize};
             const auto imageSize = std::size_t(w) * h, integralSize = std::size_t(w + 1) * (h + 1);
             layer.image.reserve(imageSize);
             layer.scores.reserve(imageSize);
@@ -492,9 +495,9 @@ struct OrbCuda::Impl {
     }
 };
 
-OrbCuda::OrbCuda(const std::vector<OrbCudaLevel>& levels, int edge, int cellSize, int minimumThreshold,
+OrbCuda::OrbCuda(const std::vector<OrbCudaLevel>& levels, int edge, int minimumThreshold,
     const int* points, const int* pairs, int featureCapacity)
-    : impl_(std::make_unique<Impl>(levels, edge, cellSize, minimumThreshold, points, pairs, featureCapacity)) {}
+    : impl_(std::make_unique<Impl>(levels, edge, minimumThreshold, points, pairs, featureCapacity)) {}
 
 OrbCuda::~OrbCuda() {
     // The camera worker for this frame may differ from the startup worker.
@@ -532,7 +535,7 @@ void OrbCuda::begin(const unsigned char* gray, std::size_t rowBytes, bool detect
             fastScores<<<tiles, kTile, 0, stream>>>(level.image.get(), level.width, level.height,
                 state.edge, state.minimumThreshold, level.scores.get());
             selectCorners<<<tiles, kTile, 0, stream>>>(level.scores.get(), level.width, level.height,
-                state.edge, state.cellSize, state.deviceCorners.get() + level.cornerOffset,
+                state.edge, level.cellSize, state.deviceCorners.get() + level.cornerOffset,
                 state.deviceCounts.get() + i, level.cornerCapacity);
         }
         record(state.fastDone, stream);

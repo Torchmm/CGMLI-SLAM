@@ -86,6 +86,9 @@ namespace cgmli {
                 options_.maxFeaturesPerCell > options_.candidatesPerCell || options_.edgeThreshold < kMaskRadius ||
                 options_.azimuthBins < 1 || options_.azimuthBins > 128 || options_.zBins < 1 || options_.zBins > 128)
                 throw std::invalid_argument("Invalid ORB extraction options");
+            if(options_.cellSizes.size()>16 || std::any_of(options_.cellSizes.begin(),options_.cellSizes.end(),
+                [](int size) { return size<8 || size>4096; }))
+                throw std::invalid_argument("ORB per-level cell sizes must contain at most 16 values in [8,4096]");
             if (options_.balanceBearings && !camera_)
                 throw std::invalid_argument("S2 ORB balancing requires a CameraBase model");
             const auto mode = options_.descriptorMode;
@@ -330,14 +333,15 @@ namespace cgmli {
             for(int level=0;level<activeLevels;++level) {
                 auto& layout=levelLayouts_[level];
                 const int edge=options_.edgeThreshold;
+                const int cellSize=layout.cellSize=options_.cellSizeAt(size_t(level));
                 layout.width=levelSizes_[level].width-2*edge; layout.height=levelSizes_[level].height-2*edge;
-                layout.cols=(layout.width+options_.cellSize-1)/options_.cellSize;
-                layout.rows=(layout.height+options_.cellSize-1)/options_.cellSize;
+                layout.cols=(layout.width+cellSize-1)/cellSize;
+                layout.rows=(layout.height+cellSize-1)/cellSize;
                 layout.coarseCols=std::min(layout.cols,std::max(1,int(std::ceil(std::sqrt(double(levelBudgetCache_[level])*layout.width/layout.height)))));
                 layout.coarseRows=std::min(layout.rows,std::max(1,(levelBudgetCache_[level]+layout.coarseCols-1)/layout.coarseCols));
                 for(int row=0;row<layout.rows;++row) for(int col=0;col<layout.cols;++col) {
-                    const cv::Rect core(edge+col*options_.cellSize,edge+row*options_.cellSize,
-                        std::min(options_.cellSize,layout.width-col*options_.cellSize),std::min(options_.cellSize,layout.height-row*options_.cellSize));
+                    const cv::Rect core(edge+col*cellSize,edge+row*cellSize,
+                        std::min(cellSize,layout.width-col*cellSize),std::min(cellSize,layout.height-row*cellSize));
                     layout.cores.push_back(core); layout.rois.emplace_back(core.x-3,core.y-3,core.width+6,core.height+6);
                     const int x=std::min(layout.coarseCols-1,int((col+0.5)*layout.coarseCols/layout.cols));
                     const int y=std::min(layout.coarseRows-1,int((row+0.5)*layout.coarseRows/layout.rows));
@@ -375,7 +379,7 @@ namespace cgmli {
                 safe.rowRange(0, edge).setTo(0); safe.rowRange(size.height - edge, size.height).setTo(0);
                 safe.colRange(0, edge).setTo(0); safe.colRange(size.width - edge, size.width).setTo(0);
                 const int width=size.width-2*edge,height=size.height-2*edge;
-                cv::Mat cells((height+options_.cellSize-1)/options_.cellSize,(width+options_.cellSize-1)/options_.cellSize,CV_8UC1);
+                cv::Mat cells(levelLayouts_[level].rows,levelLayouts_[level].cols,CV_8UC1);
                 for(int row=0;row<cells.rows;++row) for(int col=0;col<cells.cols;++col) {
                     const cv::Rect& core=levelLayouts_[level].cores[size_t(row)*cells.cols+col];
                     cells.at<uchar>(row,col)=cv::countNonZero(safe(core))?255:0;
@@ -425,10 +429,10 @@ namespace cgmli {
             levels.reserve(staticSafeMasks_.size());
             for(size_t i=0;i<staticSafeMasks_.size();++i) {
                 staticInvalidIntegrals_[i].convertTo(integralStorage[i],CV_32S);
-                levels.push_back({levelSizes_[i].width,levelSizes_[i].height,integralStorage[i].ptr<int>()});
+                levels.push_back({levelSizes_[i].width,levelSizes_[i].height,integralStorage[i].ptr<int>(),levelLayouts_[i].cellSize});
             }
             try {
-                cuda_=std::make_unique<detail::OrbCuda>(levels,options_.edgeThreshold,options_.cellSize,
+                cuda_=std::make_unique<detail::OrbCuda>(levels,options_.edgeThreshold,
                     options_.minimumFastThreshold,&detail::kSparseOrbPattern.points[0][0],
                     &detail::kSparseOrbPattern.pairs[0][0],options_.maxFeatures);
             } catch(const detail::OrbCudaError& error) { disableCuda(error.what()); }
@@ -557,6 +561,7 @@ namespace cgmli {
                 const cv::Mat& image = images[level]; const cv::Mat& mask = masks[level];
                 const auto imageSize=mask.size();
                 const auto& layout=levelLayouts_[level];
+                const int cellSize=layout.cellSize;
                 const int edge=options_.edgeThreshold,width=layout.width,height=layout.height;
                 const int cols=layout.cols,rows=layout.rows;
                 const int cellCount = cols * rows;
@@ -605,7 +610,7 @@ namespace cgmli {
                     const int count=pyramid.cuda->cornerCount(level);
                     for(int k=0;k<count;++k) {
                         const auto corner=corners[k];
-                        const int cell=(corner.y()-edge)/options_.cellSize*cols+(corner.x()-edge)/options_.cellSize;
+                        const int cell=(corner.y()-edge)/cellSize*cols+(corner.x()-edge)/cellSize;
                         const cv::KeyPoint point(float(corner.x()),float(corner.y()),7,-1,float(corner.score()));
                         if(corner.score()>=options_.initialFastThreshold) layerCells[cell].push_back(point);
                         if(options_.minimumFastThreshold<options_.initialFastThreshold) lowCells[cell].push_back(point);
@@ -634,7 +639,7 @@ namespace cgmli {
                         if(x<edge || x>=edge+width || y<edge || y>=edge+height) continue;
                         const int score=scores.ptr<uchar>(y)[x];
                         if(score<options_.initialFastThreshold) continue;
-                        const int cell=(y-edge)/options_.cellSize*cols+(x-edge)/options_.cellSize;
+                        const int cell=(y-edge)/cellSize*cols+(x-edge)/cellSize;
                         const auto& core=layout.cores[cell]; bool maximum=true;
                         for(int yy=std::max(y-1,core.y);maximum && yy<=std::min(y+1,core.y+core.height-1);++yy) {
                             const auto* rowScores=scores.ptr<uchar>(yy);
@@ -666,12 +671,12 @@ namespace cgmli {
                             ++lastTiming_.fastCalls; lastTiming_.fastRawPixels+=size_t(roi.area());
                             for(auto p:stripFastScratch_) { p.pt+=cv::Point2f(float(roi.x),float(roi.y)); rawFastScratch_.push_back(p); }
                         };
-                        for(int boundary=edge;boundary<edge+width;boundary+=options_.cellSize) {
+                        for(int boundary=edge;boundary<edge+width;boundary+=cellSize) {
                             const int left=std::max(edge,boundary-2),right=std::min(edge+width,boundary+2);
                             scanStrip(cv::Rect(left,edge,right-left,height));
                         }
                         scanStrip(cv::Rect(std::max(edge,edge+width-2),edge,std::min(2,width),height));
-                        for(int boundary=edge;boundary<edge+height;boundary+=options_.cellSize) {
+                        for(int boundary=edge;boundary<edge+height;boundary+=cellSize) {
                             const int top=std::max(edge,boundary-2),bottom=std::min(edge+height,boundary+2);
                             scanStrip(cv::Rect(edge,top,width,bottom-top));
                         }
@@ -692,9 +697,9 @@ namespace cgmli {
                     for(const auto point:rawFastScratch_) {
                         const int x=cvRound(point.pt.x),y=cvRound(point.pt.y);
                         if(x<edge || x>=edge+width || y<edge || y>=edge+height) continue;
-                        const int left=edge+(x-edge)/options_.cellSize*options_.cellSize;
-                        const int top=edge+(y-edge)/options_.cellSize*options_.cellSize;
-                        const int right=std::min(left+options_.cellSize,edge+width),bottom=std::min(top+options_.cellSize,edge+height);
+                        const int left=edge+(x-edge)/cellSize*cellSize;
+                        const int top=edge+(y-edge)/cellSize*cellSize;
+                        const int right=std::min(left+cellSize,edge+width),bottom=std::min(top+cellSize,edge+height);
                         if((x-left<=1 || right-1-x<=1 || y-top<=1 || bottom-1-y<=1) && !scores.at<uchar>(y,x)) {
                             scores.at<uchar>(y,x)=uchar(fastNineScore(image,x,y));
                             rawFastScratch_[uniqueBoundary++]=point;
@@ -706,9 +711,9 @@ namespace cgmli {
                     for(const auto& point:maximaFastScratch_) {
                         const int x=cvRound(point.pt.x),y=cvRound(point.pt.y);
                         if(x<edge || x>=edge+width || y<edge || y>=edge+height) continue;
-                        const int col=(x-edge)/options_.cellSize,row=(y-edge)/options_.cellSize;
-                        const int left=edge+col*options_.cellSize,top=edge+row*options_.cellSize;
-                        const int right=std::min(left+options_.cellSize,edge+width),bottom=std::min(top+options_.cellSize,edge+height);
+                        const int col=(x-edge)/cellSize,row=(y-edge)/cellSize;
+                        const int left=edge+col*cellSize,top=edge+row*cellSize;
+                        const int right=std::min(left+cellSize,edge+width),bottom=std::min(top+cellSize,edge+height);
                         if(x>left && x<right-1 && y>top && y<bottom-1)
                             layerCells[size_t(row)*cols+col].push_back(point);
                     }
@@ -717,9 +722,9 @@ namespace cgmli {
                         if(x<edge || x>=edge+width || y<edge || y>=edge+height) continue;
                         const int score=scores.at<uchar>(y,x);
                         if(score<options_.initialFastThreshold) continue;
-                        const int col=(x-edge)/options_.cellSize,row=(y-edge)/options_.cellSize;
-                        const int left=edge+col*options_.cellSize,top=edge+row*options_.cellSize;
-                        const int right=std::min(left+options_.cellSize,edge+width),bottom=std::min(top+options_.cellSize,edge+height);
+                        const int col=(x-edge)/cellSize,row=(y-edge)/cellSize;
+                        const int left=edge+col*cellSize,top=edge+row*cellSize;
+                        const int right=std::min(left+cellSize,edge+width),bottom=std::min(top+cellSize,edge+height);
                         if(x!=left && x!=right-1 && y!=top && y!=bottom-1) continue;
                         bool maximum=true;
                         // Legacy ROI FAST has a 3-pixel circle halo and zero score
@@ -1208,6 +1213,10 @@ namespace cgmli {
         // 统计返回关键点按层、图像格与球面格的占用，不参与检测选择，也不作为前端 tracking coverage 的验收值。
         OrbDistribution OrbFeatureExtractor::distribution(const std::vector<cv::KeyPoint>& keypoints) const {
             OrbDistribution result; result.perLevel.resize(options_.pyramidLevels, 0);
+            result.featureBudgets=levelBudgetCache_;
+            for(const auto& layout:levelLayouts_) result.detectionCellsPerLevel.push_back(layout.cols*layout.rows);
+            // Keep the base-image coverage diagnostic on the fixed scalar grid;
+            // octave-specific detector grids must not redefine this histogram.
             result.directionBins.resize(options_.balanceBearings ? options_.azimuthBins * options_.zBins : 1, 0);
             const int cols = camera_ ? (static_cast<int>(camera_->imageWidth()) + options_.cellSize - 1) / options_.cellSize : 0;
             const int rows = camera_ ? (static_cast<int>(camera_->imageHeight()) + options_.cellSize - 1) / options_.cellSize : 0;

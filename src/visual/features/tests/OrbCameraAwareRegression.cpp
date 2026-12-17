@@ -36,6 +36,7 @@ namespace {
         o.descriptorMode = OrbExtractorOptions::DescriptorMode::GravityCameraAware;
         o.virtualFocalLength = 120; o.pyramidLevels = 3;
         o.cellSize = 32; // Historical fixtures assert coverage/counts for this explicit grid.
+        o.cellSizes.clear();
         return o;
     }
     auto pinhole(double fv = 120) {
@@ -114,6 +115,67 @@ namespace {
             for(size_t i=0;i<x.size();++i) require(x[i].pt==y[i].pt && x[i].response==y[i].response && x[i].angle==y[i].angle
                 && x[i].octave==y[i].octave,"Single-scan FAST changed scores/NMS at threshold boundaries");
             require(dx.empty()==dy.empty() && (dx.empty() || cv::norm(dx,dy,cv::NORM_HAMMING)==0),"Threshold-boundary descriptors differ");
+        }
+    }
+    void octaveDependentGridLayout() {
+        OrbExtractorOptions settings;
+        const std::vector<int> sizes={64,64,48,48,40,40,32,32};
+        require(settings.cellSizes==sizes,"Default octave grid does not match the requested scheme");
+        require(settings.cellSizeAt(8)==32,"Extra octaves must repeat the final configured size");
+        settings.descriptorMode=OrbExtractorOptions::DescriptorMode::Standard; settings.balanceBearings=false;
+        auto camera=std::make_shared<cameras::PinholeCamera<cameras::NoDistortion>>(
+            1280,800,560,560,640,400,cameras::NoDistortion());
+        OrbFeatureExtractor orb(camera,settings);
+        auto distribution=orb.distribution({});
+        const std::vector<int> counts={240,160,198,135,126,84,84,60};
+        require(distribution.detectionCellsPerLevel==counts,"Per-octave grid count/ROI rounding changed");
+        require(distribution.featureBudgets==std::vector<int>({130,109,91,75,63,52,44,36}),
+            "Layered grids must not change the existing 600-point pyramid budget");
+        settings.cellSizes.clear(); settings.cellSize=48;
+        OrbFeatureExtractor uniform(camera,settings);
+        const auto uniformCounts=uniform.distribution({}).detectionCellsPerLevel;
+        int total=0; for(int count:uniformCounts) total+=count;
+        require(total==1234,"Uniform grid fallback changed");
+        settings.cellSizes={7}; bool threw=false;
+        try { OrbFeatureExtractor invalid(camera,settings); } catch(const std::invalid_argument&) { threw=true; }
+        require(threw,"Illegal per-level grid must be rejected before allocating caches");
+
+        // The table's 1280x800 counts are an example, never a runtime constant.
+        auto dynamic=settings; dynamic.cellSizes=sizes;
+        OrbFeatureExtractor resized(nullptr,dynamic);
+        for(const auto imageSize:{cv::Size(640,480),cv::Size(1600,1200),cv::Size(225,181),cv::Size(640,480)}) {
+            cv::Mat image(imageSize,CV_8UC1,cv::Scalar(80)); std::vector<cv::KeyPoint> points;
+            resized.detect(image,points);
+            const auto actual=resized.distribution(points).detectionCellsPerLevel;
+            std::vector<int> expected;
+            for(int level=0;level<dynamic.pyramidLevels;++level) {
+                const double scale=std::pow(double(dynamic.scaleFactor),level);
+                const int w=cvRound(imageSize.width/scale),h=cvRound(imageSize.height/scale);
+                if(w<=2*dynamic.edgeThreshold+6 || h<=2*dynamic.edgeThreshold+6) break;
+                const int cell=sizes[size_t(level)];
+                expected.push_back(((w-2*dynamic.edgeThreshold+cell-1)/cell)*((h-2*dynamic.edgeThreshold+cell-1)/cell));
+            }
+            require(actual==expected,"Layered grid must follow actual resolution and rebuild after resize");
+        }
+
+        for(const auto& grid:std::vector<std::vector<int>>{sizes,{56},{64,40}}) {
+            auto a=options(); a.cellSizes=grid; a.maxFeatures=300; a.layerFast=false;
+            auto b=a; b.layerFast=true;
+            OrbFeatureExtractor roi(pinhole(),a),shared(pinhole(),b);
+            cv::Mat hole(161,161,CV_8UC1,cv::Scalar(255)); hole(cv::Rect(63,45,13,43)).setTo(0);
+            cv::Mat low; texture().convertTo(low,CV_8UC1,0.05,100);
+            for(int i=0;i<4;++i) {
+                roi.setExtractionDirection(i<2?Eigen::Vector3d::UnitY():Eigen::Vector3d::UnitZ());
+                shared.setExtractionDirection(i<2?Eigen::Vector3d::UnitY():Eigen::Vector3d::UnitZ());
+                auto image=i==1?low:texture(); auto mask=i==2?hole:cv::Mat();
+                std::vector<cv::KeyPoint> x,y; cv::Mat dx,dy;
+                roi.detectAndCompute(image,mask,x,dx); shared.detectAndCompute(image,mask,y,dy);
+                require(x.size()==y.size(),"Per-level shared FAST changed ROI feature count");
+                for(size_t k=0;k<x.size();++k) require(x[k].pt==y[k].pt && x[k].response==y[k].response
+                    && x[k].octave==y[k].octave && x[k].angle==y[k].angle,"Per-level FAST/NMS changed exact selection");
+                require(dx.empty()==dy.empty() && (dx.empty() || cv::norm(dx,dy,cv::NORM_HAMMING)==0),
+                    "Per-level shared FAST changed descriptor bytes");
+            }
         }
     }
     void cachedExtractionAndDynamicMasks() {
@@ -560,6 +622,19 @@ namespace {
         cv::RNG rng(216); rng.fill(wide,cv::RNG::UNIFORM,0,256);
         compare(cpuWide,gpuWide,wide,{},{cv::KeyPoint(480,300,31),cv::KeyPoint(300,300,31)});
         compare(cpuWide,gpuWide,wide,{},{});
+        // All eight octave sizes affect NMS and the device corner capacity.
+        auto layered=options(); layered.cellSizes=OrbExtractorOptions{}.cellSizes;
+        layered.pyramidLevels=8; layered.maxFeatures=600; layered.virtualFocalLength=560;
+        auto large=std::make_shared<cameras::PinholeCamera<cameras::NoDistortion>>(
+            1280,800,560,560,640,400,cameras::NoDistortion());
+        auto device=layered; device.useCuda=true;
+        OrbFeatureExtractor cpuLayered(large,layered),gpuLayered(large,device);
+        cpuLayered.setExtractionDirection(Eigen::Vector3d::UnitY()); gpuLayered.setExtractionDirection(Eigen::Vector3d::UnitY());
+        cv::Mat random(800,1280,CV_8UC1); cv::RNG(1907).fill(random,cv::RNG::UNIFORM,0,256);
+        compare(cpuLayered,gpuLayered,random,{},{});
+        cv::Mat holes(800,1280,CV_8UC1,cv::Scalar(255)); holes(cv::Rect(450,300,40,90)).setTo(0);
+        compare(cpuLayered,gpuLayered,random,holes,{});
+        compare(cpuLayered,gpuLayered,random,{},{});
     }
 #endif
 
@@ -629,6 +704,7 @@ namespace {
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerExtractionCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"extraction","octaveDependentGridLayout",[]() { octaveDependentGridLayout(); }});
     cases.push_back({"extraction","optimizedStorageAndSinglePassAgreement",[]() { optimizedStorageAndSinglePassAgreement(); }});
     cases.push_back({"extraction","defaultModeAndStandardOptOut",[]() { defaultModeAndStandardOptOut(); }});
     cases.push_back({"extraction","missingAndInvalidGravity",[]() { missingAndInvalidGravity(); }});
@@ -664,6 +740,7 @@ int main() {
     static_assert(std::is_base_of<cv::DescriptorExtractor, OrbFeatureExtractor>::value, "Frame extractor interface");
     try {
         optimizedStorageAndSinglePassAgreement();
+        octaveDependentGridLayout();
         defaultModeAndStandardOptOut(); missingAndInvalidGravity(); gravityRollInvariance(); poleFallbackAndOctaveScale();
         affineSmoothingAgreement(); smoothingMaskAndCompressedSupport(); canonicalPoleOrientation();
         sparsePatternAndFractionalArea(); sparseAndReferenceProfiles();

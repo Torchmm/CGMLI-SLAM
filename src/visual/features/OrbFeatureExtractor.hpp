@@ -31,7 +31,11 @@ namespace cgmli {
             int maxFeatures = 600;
             int pyramidLevels = 8;
             float scaleFactor = 1.2f;
-            int cellSize = 48; ///< Shared by CPU/CUDA, masks, buckets and cell-local NMS. 32: baseline.
+            int cellSize = 48; ///< Uniform fallback and fixed image-coverage diagnostic grid.
+            std::vector<int> cellSizes = {64,64,48,48,40,40,32,32}; ///< Per octave; empty selects uniform cellSize.
+            int cellSizeAt(size_t level) const {
+                return cellSizes.empty()?cellSize:cellSizes[level<cellSizes.size()?level:cellSizes.size()-1];
+            } ///< Short lists repeat their last size; fewer pyramid levels use the prefix.
             int initialFastThreshold = 20;
             int minimumFastThreshold = 7;
             bool layerFast = true; ///< Share FAST-9 scores per layer; retain cell-local NMS. False: ROI reference.
@@ -58,6 +62,7 @@ namespace cgmli {
 
         struct OrbDistribution {
             std::vector<int> perLevel, imageCells, directionBins;
+            std::vector<int> detectionCellsPerLevel,featureBudgets;
             int occupiedImageCells = 0, occupiedDirectionBins = 0;
         };
         struct OrbExtractionTiming {
@@ -165,7 +170,7 @@ namespace cgmli {
                 void reset() { cursor=0; submitted=0; geometricallyValid=0; ready=false; valid.clear(); }
             };
             struct LevelLayout {
-                int width=0,height=0,cols=0,rows=0,coarseCols=0,coarseRows=0;
+                int width=0,height=0,cellSize=0,cols=0,rows=0,coarseCols=0,coarseRows=0;
                 std::vector<cv::Rect> cores,rois;
                 std::vector<size_t> regions;
             };
