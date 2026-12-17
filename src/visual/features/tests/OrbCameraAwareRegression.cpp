@@ -35,6 +35,7 @@ namespace {
         OrbExtractorOptions o;
         o.descriptorMode = OrbExtractorOptions::DescriptorMode::GravityCameraAware;
         o.virtualFocalLength = 120; o.pyramidLevels = 3;
+        o.cellSize = 32; // Historical fixtures assert coverage/counts for this explicit grid.
         return o;
     }
     auto pinhole(double fv = 120) {
@@ -48,6 +49,72 @@ namespace {
         cv::Mat image(161, 161, CV_8UC1);
         cv::RNG rng(12345); rng.fill(image, cv::RNG::UNIFORM, 0, 256);
         return image;
+    }
+    void optimizedStorageAndSinglePassAgreement() {
+        require(OrbExtractorOptions{}.cellSize==48 && OrbExtractorOptions{}.maxFeatures==600,
+            "ORB default grid/feature budget must match the configured target");
+        cv::Mat low; texture().convertTo(low,CV_8UC1,0.06,110);
+        cv::Mat boundary(161,161,CV_8UC1,cv::Scalar(80));
+        for(int cell:{32,48,56,64}) for(int y=31;y<130;y+=cell) for(int x=31;x<130;x+=cell)
+            cv::rectangle(boundary,cv::Rect(x-1,y-1,5,5),cv::Scalar(255),cv::FILLED);
+        cv::Mat holes(161,161,CV_8UC1,cv::Scalar(255)); holes(cv::Rect(45,35,30,70)).setTo(0);
+        const cv::Mat empty=cv::Mat::zeros(161,161,CV_8UC1);
+        for(int cell:{32,48,56,64}) for(int budget:{300,600})
+          for(auto mode:{OrbExtractorOptions::DescriptorMode::Standard,OrbExtractorOptions::DescriptorMode::GravityAligned,
+              OrbExtractorOptions::DescriptorMode::GravityCameraAware}) {
+            auto a=options(); a.cellSize=cell; a.maxFeatures=budget; a.descriptorMode=mode;
+            a.sparseGeometryReset=false; a.reuseCellCandidates=false; a.detailedTiming=true;
+            auto b=a; b.sparseGeometryReset=true; b.reuseCellCandidates=true; b.singlePassFast=true; b.detailedTiming=false;
+            OrbFeatureExtractor reference(pinhole(),a),optimized(pinhole(),b);
+            for(int iteration=0;iteration<9;++iteration) {
+                const auto image=iteration%3==0?texture():(iteration%3==1?low:boundary);
+                const auto mask=iteration==3?holes:(iteration==4?empty:cv::Mat());
+                const Eigen::Vector3d gravity=iteration<5?Eigen::Vector3d(0,1,0):Eigen::Vector3d(0,0,1);
+                reference.setExtractionDirection(gravity); optimized.setExtractionDirection(gravity);
+                std::vector<cv::KeyPoint> expected,actual; cv::Mat da,db;
+                reference.detectAndCompute(image,mask,expected,da); optimized.detectAndCompute(image,mask,actual,db);
+                require(expected.size()==actual.size(),"Optimized storage/FAST changed feature count");
+                for(size_t i=0;i<expected.size();++i) require(expected[i].pt==actual[i].pt && expected[i].octave==actual[i].octave
+                    && expected[i].response==actual[i].response && expected[i].angle==actual[i].angle && expected[i].size==actual[i].size,
+                    "Optimized storage/FAST changed identity, response, order or angle");
+                require(da.empty()==db.empty() && (da.empty() || cv::norm(da,db,cv::NORM_HAMMING)==0),"Optimized storage/FAST changed descriptor bytes");
+                require(reference.lastTiming().geometryEvaluations==optimized.lastTiming().geometryEvaluations
+                    && reference.lastTiming().geometryExpansionRounds==optimized.lastTiming().geometryExpansionRounds,
+                    "Candidate cursors changed geometry quota/expansion semantics");
+            }
+            if(mode!=OrbExtractorOptions::DescriptorMode::Standard) {
+                optimized.clearExtractionDirection(); bool threw=false;
+                try { std::vector<cv::KeyPoint> p; optimized.detect(texture(),p); } catch(const std::logic_error&) { threw=true; }
+                require(threw,"Missing gravity must still fail after warm extraction");
+                optimized.setExtractionDirection(Eigen::Vector3d(0,1,0));
+            }
+        }
+        // Camera-free standard ORB permits image resizing. All level/layout and
+        // touched-pixel caches must rebuild when the dimensions change.
+        OrbExtractorOptions settings; settings.descriptorMode=OrbExtractorOptions::DescriptorMode::Standard;
+        settings.balanceBearings=false;
+        OrbFeatureExtractor reused(nullptr,settings);
+        for(const auto size:{cv::Size(161,161),cv::Size(225,181),cv::Size(161,161),cv::Size(50,50)}) {
+            cv::Mat image(size,CV_8UC1); cv::RNG(31).fill(image,cv::RNG::UNIFORM,0,256);
+            OrbFeatureExtractor fresh(nullptr,settings); std::vector<cv::KeyPoint> a,b; cv::Mat da,db;
+            reused.detectAndCompute(image,cv::noArray(),a,da); fresh.detectAndCompute(image,cv::noArray(),b,db);
+            require(a.size()==b.size() && (da.empty() || cv::norm(da,db,cv::NORM_HAMMING)==0),"Image resize retained stale layout/memo entries");
+            for(size_t i=0;i<a.size();++i) require(a[i].pt==b[i].pt && a[i].angle==b[i].angle && a[i].octave==b[i].octave,
+                "Image resize changed cached feature identity");
+        }
+        cv::Mat binary=texture(); cv::threshold(binary,binary,127,255,cv::THRESH_BINARY);
+        for(int cell:{32,48,56,64}) for(int threshold:{1,7,20,254,255}) {
+            auto a=options(); a.cellSize=cell; a.descriptorMode=OrbExtractorOptions::DescriptorMode::Standard;
+            a.initialFastThreshold=a.minimumFastThreshold=threshold; a.layerFast=false;
+            auto b=a; b.layerFast=true; b.singlePassFast=true;
+            OrbFeatureExtractor reference(pinhole(),a),single(pinhole(),b);
+            std::vector<cv::KeyPoint> x,y; cv::Mat dx,dy;
+            reference.detectAndCompute(binary,cv::noArray(),x,dx); single.detectAndCompute(binary,cv::noArray(),y,dy);
+            require(x.size()==y.size(),"Single-scan FAST changed strict threshold/tie behavior");
+            for(size_t i=0;i<x.size();++i) require(x[i].pt==y[i].pt && x[i].response==y[i].response && x[i].angle==y[i].angle
+                && x[i].octave==y[i].octave,"Single-scan FAST changed scores/NMS at threshold boundaries");
+            require(dx.empty()==dy.empty() && (dx.empty() || cv::norm(dx,dy,cv::NORM_HAMMING)==0),"Threshold-boundary descriptors differ");
+        }
     }
     void cachedExtractionAndDynamicMasks() {
         auto settings=options(); settings.maxFeatures=120;
@@ -562,6 +629,7 @@ namespace {
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerExtractionCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"extraction","optimizedStorageAndSinglePassAgreement",[]() { optimizedStorageAndSinglePassAgreement(); }});
     cases.push_back({"extraction","defaultModeAndStandardOptOut",[]() { defaultModeAndStandardOptOut(); }});
     cases.push_back({"extraction","missingAndInvalidGravity",[]() { missingAndInvalidGravity(); }});
     cases.push_back({"extraction","gravityRollInvariance",[]() { gravityRollInvariance(); }});
@@ -595,6 +663,7 @@ int main() {
     static_assert(std::is_base_of<cv::FeatureDetector, OrbFeatureExtractor>::value, "Frame detector interface");
     static_assert(std::is_base_of<cv::DescriptorExtractor, OrbFeatureExtractor>::value, "Frame extractor interface");
     try {
+        optimizedStorageAndSinglePassAgreement();
         defaultModeAndStandardOptOut(); missingAndInvalidGravity(); gravityRollInvariance(); poleFallbackAndOctaveScale();
         affineSmoothingAgreement(); smoothingMaskAndCompressedSupport(); canonicalPoleOrientation();
         sparsePatternAndFractionalArea(); sparseAndReferenceProfiles();

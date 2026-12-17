@@ -1,0 +1,68 @@
+--- a/src/visual/features/OrbFeatureExtractor.cpp
++++ b/src/visual/features/OrbFeatureExtractor.cpp
+@@ -198,10 +198,10 @@
+             const double dx = pixel.x - x, dy = pixel.y - y;
+             bearing.setZero(); jacobian.setZero();
+             for (int v = 0; v < 2; ++v) for (int u = 0; u < 2; ++u) {
+-                if (geometryValidMask_.at<uchar>(y + v, x + u) == 0) return false;
++                if (geometryValidMask_.ptr<uchar>(y + v)[x + u] == 0) return false;
+                 const double weight = (u ? dx : 1 - dx) * (v ? dy : 1 - dy);
+-                const auto b = rayDirections_.at<cv::Vec3f>(y + v, x + u);
+-                const auto j = projectionJacobians_.at<cv::Vec<float, 6>>(y + v, x + u);
++                const auto& b = rayDirections_.ptr<cv::Vec3f>(y + v)[x + u];
++                const auto& j = projectionJacobians_.ptr<cv::Vec<float, 6>>(y + v)[x + u];
+                 for (int i = 0; i < 3; ++i) bearing[i] += weight * b[i];
+                 for (int i = 0; i < 6; ++i) jacobian(i / 3, i % 3) += weight * j[i];
+             }
+@@ -230,18 +230,17 @@
+             Eigen::Matrix<double, 2, 3> jacobian;
+             if (!geometryAt(keypoint.pt, bearing, jacobian)) return false;
+             if(outputBearing) *outputBearing=bearing;
+-            const double scale = levelScales_.at(size_t(keypoint.octave));
+-            const double width = camera_->imageWidth(), height = camera_->imageHeight();
+             const int levelWidth = levelSizes_.at(size_t(keypoint.octave)).width;
+             const int levelHeight = levelSizes_.at(size_t(keypoint.octave)).height;
+             if (levelWidth < 1 || levelHeight < 1) return false;
+             // Camera J is in original-image pixels. Angular support grows by the nominal
+             // pyramid scale, but the actual rounded resize has separate x/y scales.
+-            jacobian.row(0) *= scale * levelWidth / width;
+-            jacobian.row(1) *= scale * levelHeight / height;
++            jacobian.row(0) *= levelJacobianX_.at(size_t(keypoint.octave));
++            jacobian.row(1) *= levelJacobianY_.at(size_t(keypoint.octave));
+             Eigen::Vector3d eu = gravityCamera_.cross(bearing);
+-            gravityAligned = eu.norm() >= options_.gravityParallelSinThreshold;
+-            if (gravityAligned) eu.normalize();
++            const double euNorm=eu.norm();
++            gravityAligned = euNorm >= options_.gravityParallelSinThreshold;
++            if (gravityAligned) eu/=euNorm;
+             else {
+                 if (!isCameraAware()) {
+                     if (!std::isfinite(keypoint.angle) || keypoint.angle < 0) return false;
+@@ -309,6 +308,7 @@
+             if(pyramidBaseSize_==size && levelsReady_) return;
+             levelsReady_=false; // An allocation failure must not publish a partial layout.
+             pyramidBaseSize_=size; levelSizes_.clear(); levelScales_.clear(); levelBaseX_.clear(); levelBaseY_.clear();
++            levelJacobianX_.clear(); levelJacobianY_.clear();
+             staticMasksReady_=false; staticSafeMasks_.clear(); staticSamplingMasks_.clear(); staticInvalidIntegrals_.clear();
+             staticCellMasks_.clear();
+             for(int level=0;level<options_.pyramidLevels;++level) {
+@@ -319,6 +319,9 @@
+                 levelSizes_.push_back(layer); levelScales_.push_back(scale);
+                 levelBaseX_.push_back(layer.width>0?double(size.width)/layer.width:0);
+                 levelBaseY_.push_back(layer.height>0?double(size.height)/layer.height:0);
++                // Same multiply/divide order as the per-candidate reference.
++                levelJacobianX_.push_back(scale*layer.width/double(size.width));
++                levelJacobianY_.push_back(scale*layer.height/double(size.height));
+             }
+             int activeLevels=0;
+             for(const auto& size:levelSizes_) {
+--- a/src/visual/features/OrbFeatureExtractor.hpp
++++ b/src/visual/features/OrbFeatureExtractor.hpp
+@@ -213,6 +213,7 @@
+             cv::Size pyramidBaseSize_;
+             std::vector<cv::Size> levelSizes_;
+             std::vector<double> levelScales_,levelBaseX_,levelBaseY_;
++            std::vector<double> levelJacobianX_,levelJacobianY_;
+             std::vector<LevelLayout> levelLayouts_;
+             std::vector<int> levelBudgetCache_;
+             std::vector<cv::Mat> staticSafeMasks_,staticSamplingMasks_,staticInvalidIntegrals_,staticCellMasks_;
