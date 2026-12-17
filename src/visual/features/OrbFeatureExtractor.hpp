@@ -50,6 +50,7 @@ namespace cgmli {
             bool useCuda = false; ///< The SLAM frontend enables this when the CUDA build is available.
             bool cudaEarlyIntegral = true; ///< Prefetch integrals while the CPU selects keypoints.
             bool keepCudaDescriptorRows = false; ///< Allow the rig matcher to reuse current-frame device rows.
+            bool sparseGeometryReset = true; ///< Reset only memo pixels touched by the preceding frame.
         };
 
         struct OrbDistribution {
@@ -208,6 +209,7 @@ namespace cgmli {
             std::vector<int> groupNextScratch_,candidateOrderScratch_;
             std::vector<GeometryMemo> geometryMemoScratch_;
             std::vector<cv::Mat> geometryMemoIndexScratch_;
+            std::vector<std::vector<cv::Point>> geometryMemoTouchedScratch_;
             bool staticMasksReady_=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
             std::unique_ptr<detail::OrbCuda> cuda_;

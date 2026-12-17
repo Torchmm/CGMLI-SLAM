@@ -321,6 +321,9 @@ namespace cgmli {
             imageScratch_.resize(levelSizes_.size()); intensityScratch_.resize(levelSizes_.size());
             fastScoreScratch_.resize(levelSizes_.size());
             geometryMemoIndexScratch_.resize(levelSizes_.size());
+            // Size changes invalidate both the old pixel coordinates and their indices.
+            for(auto& indices:geometryMemoIndexScratch_) indices.release();
+            geometryMemoTouchedScratch_.clear(); geometryMemoTouchedScratch_.resize(levelSizes_.size());
         }
         // 每层有效像素必须完整继承缩放插值的有效支持；安全掩膜与采样无效积分图用途不同。
         // 相机感知模式按真实变形 patch 查支持，避免固定大腐蚀误删压缩后的合法 patch。
@@ -548,7 +551,15 @@ namespace cgmli {
                 std::vector<uint8_t> lowReady(size_t(cellCount),0);
                 auto& geometryMemo=geometryMemoScratch_; geometryMemo.clear();
                 auto& memoIndices=geometryMemoIndexScratch_[level];
-                if(options_.adaptiveGeometryCandidates) { memoIndices.create(imageSize,CV_32SC1); memoIndices.setTo(-1); }
+                auto& memoTouched=geometryMemoTouchedScratch_[level];
+                if(options_.adaptiveGeometryCandidates) {
+                    if(memoIndices.size()!=imageSize || memoIndices.type()!=CV_32SC1) {
+                        cv::Mat initialized(imageSize,CV_32SC1,cv::Scalar(-1));
+                        memoIndices=std::move(initialized);
+                    } else if(!options_.sparseGeometryReset) memoIndices.setTo(-1);
+                    else for(const auto& pixel:memoTouched) memoIndices.at<int>(pixel)=-1;
+                    memoTouched.clear();
+                }
                 // 自适应模式先只取少量几何有效候选，层容量不足时再倍增至原候选上限；关闭自适应时直接使用全上限参考路径。
                 int geometryQuota=options_.adaptiveGeometryCandidates?std::min(options_.candidatesPerCell,std::max(2,targetPerCell)):options_.candidatesPerCell;
 #ifdef CGMLI_ENABLE_CUDA_ORB
@@ -742,7 +753,10 @@ namespace cgmli {
                                 }
                                 // Cache failures too: low-FAST/replenishment must
                                 // not repeatedly evaluate an unusable warped patch.
-                                memoIndex=int(geometryMemo.size()); index=memoIndex; geometryMemo.emplace_back();
+                                memoIndex=int(geometryMemo.size()); geometryMemo.emplace_back();
+                                // Register before publishing the index. If allocation or
+                                // geometry throws, the next call still clears every index.
+                                memoTouched.emplace_back(cvRound(point.pt.x),cvRound(point.pt.y)); index=memoIndex;
                             }
                             KeypointGeometry geometry; geometry.levelPixel=point.pt;
                             cv::KeyPoint base=point;
