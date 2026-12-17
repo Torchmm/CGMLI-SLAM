@@ -171,6 +171,7 @@ namespace cgmli {
         // 将配置转换成实际提取器选项；CPU/CUDA 描述子 profile 仍须在各历史帧间保持兼容。
         features::OrbExtractorOptions orbOptions;
         orbOptions.maxFeatures = parameters_.frontend.max_num_keypoints; orbOptions.pyramidLevels = parameters_.frontend.orb_pyramid_levels;
+        orbOptions.cellSize = parameters_.frontend.orb_cell_size;
         orbOptions.scaleFactor = float(parameters_.frontend.orb_scale_factor); orbOptions.initialFastThreshold = parameters_.frontend.orb_fast_threshold;
         orbOptions.layerFast=parameters_.frontend.orb_layer_fast;
         orbOptions.boundaryFast=parameters_.frontend.orb_boundary_fast;

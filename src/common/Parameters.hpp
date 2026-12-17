@@ -148,6 +148,7 @@ struct FrontendParameters {
   int num_matching_threads; ///< Parallelise matching with this number of threads.
   // Native ORB settings use FAST thresholds and binary Hamming distance.
   int orb_pyramid_levels = 8;
+  int orb_cell_size = 48; ///< Pyramid-level pixels; 32 retains the original grid.
   double orb_scale_factor = 1.2;
   int orb_fast_threshold = 20;
   int max_promotions_per_frame = 40; ///< Healthy metric tracking; zero disables.

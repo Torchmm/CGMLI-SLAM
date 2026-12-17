@@ -161,7 +161,7 @@ frontend_parameters:
   # 匹配引导：imu / constant_velocity / none；不关闭后端 IMU。
   # constant_velocity 历史不足时退化为 none；none 保留固定双目几何。
   matching_prediction: "imu"
-  max_num_keypoints: 300
+  max_num_keypoints: 600
   # S2 parallax and accumulated motion drive keyframes; low pixel coverage alone
   # must not evict the oldest mature anchors during a stationary interval.
   keyframe_parallax: 0.015
@@ -174,6 +174,7 @@ frontend_parameters:
   num_matching_threads: 4 # Parallel camera-pair jobs; track assignment remains deterministic.
   # Native extractor uses GravityCameraAware + SparseBox by default.
   orb_pyramid_levels: 8
+  orb_cell_size: 48 # 32: original grid; also supports 56/64. Per pyramid-level pixel.
   orb_scale_factor: 1.2
   orb_fast_threshold: 20
   # Shared high-threshold scans + selective low-threshold ROI fallback; false selects the ROI reference.

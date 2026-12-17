@@ -356,6 +356,8 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
         && kf.keyframe_min_shared_tracks>=1, "invalid frontend keyframe parallax/motion thresholds")
     if(!frontendNode["orb_pyramid_levels"].empty())
       parseEntry(frontendNode,"orb_pyramid_levels",viParameters_.frontend.orb_pyramid_levels);
+    if(!frontendNode["orb_cell_size"].empty())
+      parseEntry(frontendNode,"orb_cell_size",viParameters_.frontend.orb_cell_size);
     if(!frontendNode["orb_scale_factor"].empty())
       parseEntry(frontendNode,"orb_scale_factor",viParameters_.frontend.orb_scale_factor);
     if(!frontendNode["max_promotions_per_frame"].empty()) parseEntry(frontendNode,"max_promotions_per_frame",viParameters_.frontend.max_promotions_per_frame);

@@ -28,10 +28,10 @@ namespace cgmli {
             double gravityParallelSinThreshold = 0.1; ///< Texture fallback near gravity poles (~6 degrees).
             double maximumWarpCondition = 12.0; ///< Reject severely anisotropic/singular patches.
             double maximumWarpStretch = 4.0; ///< Largest singular value in level pixels/reference pixel.
-            int maxFeatures = 1000;
+            int maxFeatures = 600;
             int pyramidLevels = 8;
             float scaleFactor = 1.2f;
-            int cellSize = 32; ///< Pixels at each pyramid level, not base-image pixels.
+            int cellSize = 48; ///< Shared by CPU/CUDA, masks, buckets and cell-local NMS. 32: baseline.
             int initialFastThreshold = 20;
             int minimumFastThreshold = 7;
             bool layerFast = true; ///< Share FAST-9 scores per layer; retain cell-local NMS. False: ROI reference.
