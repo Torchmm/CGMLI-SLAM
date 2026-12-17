@@ -219,7 +219,7 @@ namespace cgmli {
             std::vector<cv::Mat> imageScratch_,intensityScratch_;
             std::vector<cv::Mat> fastScoreScratch_;
             std::vector<cv::KeyPoint> rawFastScratch_,maximaFastScratch_;
-            std::vector<cv::KeyPoint> cellFastScratch_,stripFastScratch_;
+            std::vector<cv::KeyPoint> stripFastScratch_;
             std::vector<std::vector<cv::KeyPoint>> layerCellScratch_;
             std::vector<std::vector<cv::KeyPoint>> lowCellScratch_;
             std::vector<CellScan> highScanScratch_,lowScanScratch_;
@@ -233,7 +233,7 @@ namespace cgmli {
             std::vector<GeometryMemo> geometryMemoScratch_;
             std::vector<cv::Mat> geometryMemoIndexScratch_;
             std::vector<std::vector<cv::Point>> geometryMemoTouchedScratch_;
-            bool staticMasksReady_=false;
+            bool levelsReady_=false,staticMasksReady_=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
             std::unique_ptr<detail::OrbCuda> cuda_;
             bool cudaDisabled_=false;

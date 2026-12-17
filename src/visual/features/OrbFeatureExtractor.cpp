@@ -24,6 +24,7 @@
 #include <queue>
 #include <chrono>
 #include <limits>
+#include <iterator>
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include <visual/features/OrbCuda.hpp>
 #include <glog/logging.h>
@@ -305,7 +306,8 @@ namespace cgmli {
         // 根据原图尺寸与名义 scaleFactor 计算取整后的每层宽高，同时保留实际 x/y 缩放。
         // 图像太小时不继续检测该层，但公开 samplingWarp 所需的层变换仍保留。
         void OrbFeatureExtractor::initialiseLevels(const cv::Size& size) {
-            if(pyramidBaseSize_==size && !levelSizes_.empty()) return;
+            if(pyramidBaseSize_==size && levelsReady_) return;
+            levelsReady_=false; // An allocation failure must not publish a partial layout.
             pyramidBaseSize_=size; levelSizes_.clear(); levelScales_.clear(); levelBaseX_.clear(); levelBaseY_.clear();
             staticMasksReady_=false; staticSafeMasks_.clear(); staticSamplingMasks_.clear(); staticInvalidIntegrals_.clear();
             staticCellMasks_.clear();
@@ -348,6 +350,7 @@ namespace cgmli {
             // Size changes invalidate both the old pixel coordinates and their indices.
             for(auto& indices:geometryMemoIndexScratch_) indices.release();
             geometryMemoTouchedScratch_.clear(); geometryMemoTouchedScratch_.resize(levelSizes_.size());
+            levelsReady_=true;
         }
         // 每层有效像素必须完整继承缩放插值的有效支持；安全掩膜与采样无效积分图用途不同。
         // 相机感知模式按真实变形 patch 查支持，避免固定大腐蚀误删压缩后的合法 patch。
@@ -574,15 +577,18 @@ namespace cgmli {
                 for(int cell=0;cell<cellCount;++cell) layerCells[cell].clear();
                 auto& lowCells=lowCellScratch_; if(lowCells.size()<size_t(cellCount)) lowCells.resize(size_t(cellCount));
                 for(int cell=0;cell<cellCount;++cell) lowCells[cell].clear();
-                highScanScratch_.resize(size_t(cellCount)); lowScanScratch_.resize(size_t(cellCount));
-                for(auto& scan:highScanScratch_) scan.reset();
-                for(auto& scan:lowScanScratch_) scan.reset();
+                if(highScanScratch_.size()<size_t(cellCount)) highScanScratch_.resize(size_t(cellCount));
+                if(lowScanScratch_.size()<size_t(cellCount)) lowScanScratch_.resize(size_t(cellCount));
+                for(int cell=0;cell<cellCount;++cell) { highScanScratch_[cell].reset(); lowScanScratch_[cell].reset(); }
                 auto& lowReady=lowReadyScratch_; lowReady.assign(size_t(cellCount),0);
                 auto& geometryMemo=geometryMemoScratch_; geometryMemo.clear();
                 auto& memoIndices=geometryMemoIndexScratch_[level];
                 auto& memoTouched=geometryMemoTouchedScratch_[level];
                 if(options_.adaptiveGeometryCandidates) {
                     if(memoIndices.size()!=imageSize || memoIndices.type()!=CV_32SC1) {
+                        // Publish only a fully initialized matrix. If allocation/
+                        // initialization throws, a later sparse reset cannot see
+                        // an allocated but uninitialized index image.
                         cv::Mat initialized(imageSize,CV_32SC1,cv::Scalar(-1));
                         memoIndices=std::move(initialized);
                     } else if(!options_.sparseGeometryReset) memoIndices.setTo(-1);
@@ -740,7 +746,7 @@ namespace cgmli {
                 auto& highHadCandidates=highHadCandidatesScratch_; highHadCandidates.assign(size_t(cellCount),0);
                 auto& retainedPixels=retainedPixelScratch_;
                 if(retainedPixels.size()<size_t(cellCount)) retainedPixels.resize(size_t(cellCount));
-                for(auto& cell:retainedPixels) cell.clear();
+                for(int cell=0;cell<cellCount;++cell) retainedPixels[cell].clear();
                 size_t selectableCapacity=0;
                 // 细格处理可被高阈值、低阈值及扩容轮重复调用；retainedPixels 防止重复入池，memo 同时记成功与失败。
                 const auto processCell=[&](int row,int col,bool lowOnly,bool expanding=false) {
