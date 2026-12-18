@@ -22,7 +22,7 @@ struct Input { cv::Mat image,mask; Eigen::Vector3d gravity; };
 struct Output { std::vector<cv::KeyPoint> points; cv::Mat rows; OrbExtractionTiming timing; double total; };
 }
 int main(int argc,char** argv) try {
-    if(argc!=10) throw std::runtime_error("manifest.yml output_prefix features cell cuda single_pass detailed repeats reference_storage");
+    if(argc!=10 && argc!=11) throw std::runtime_error("manifest.yml output_prefix features cell cuda single_pass detailed repeats reference_storage");
     cv::setNumThreads(1);
     OrbExtractorOptions options;
     options.maxFeatures=std::stoi(argv[3]);
@@ -37,6 +37,19 @@ int main(int argc,char** argv) try {
     options.singlePassFast=std::stoi(argv[6])!=0;
     options.detailedTiming=std::stoi(argv[7])!=0;
     if(std::stoi(argv[9])) { options.sparseGeometryReset=false; options.reuseCellCandidates=false; }
+#endif
+#ifdef CGMLI_ORB_DESCRIPTOR_OPTIONS
+    const int flags=argc==11?std::stoi(argv[10]):198;
+    options.cudaDescriptorThreads=(flags&256)?256:128;
+    if(flags&512) options.cudaEarlyIntegral=false;
+    options.reciprocalDescriptorArea=(flags&1024)!=0;
+    options.byteDescriptorPacking=(flags&128)!=0;
+    options.reuseDescriptorPreparation=(flags&64)!=0;
+    options.optimizedSparseSampler=(flags&1)!=0;
+    options.reuseDescriptorBuffers=(flags&2)!=0;
+    options.compactDescriptorOutput=(flags&4)!=0;
+    options.cudaPreparedSampling=(flags&8)!=0;
+    if(flags&16) options.batchDescriptorCoordinates=false;
 #endif
     const int repeats=std::stoi(argv[8]);
     cv::FileStorage manifest(argv[1],cv::FileStorage::READ);
@@ -69,7 +82,7 @@ int main(int argc,char** argv) try {
         groups.push_back(std::move(inputs));
     }
     std::ofstream csv(std::string(argv[2])+".csv"),binary(std::string(argv[2])+".bin",std::ios::binary);
-    csv<<std::setprecision(10)<<"repeat,group,camera,points,image_cells,direction_bins,detect_ms,describe_ms,total_ms,extract_wall_ms,fast_ms,fast_raw_scan_ms,fast_nms_scan_ms,fast_fallback_ms,candidate_sort_ms,candidate_filter_ms,geometry_evals,geometry_memo_hits,geometry_expansion_rounds,balance_ms,cuda\n";
+    csv<<std::setprecision(10)<<"repeat,group,camera,points,image_cells,direction_bins,detect_ms,describe_ms,total_ms,extract_wall_ms,fast_ms,fast_raw_scan_ms,fast_nms_scan_ms,fast_fallback_ms,candidate_sort_ms,candidate_filter_ms,geometry_evals,geometry_memo_hits,geometry_expansion_rounds,balance_ms,cuda,gpu_integral_ms,gpu_descriptor_ms,gpu_download_ms,preparation_ms,integral_ms,support_ms,pole_ms,coordinates_ms,sampling_ms,pack_ms,output_ms\n";
     // Warm up on the same replay, with no measured rows. Then preserve state across
     // repeats so stale geometry after masks/gravity/exceptions is observable.
     for(int repeat=-1;repeat<repeats;++repeat) for(size_t group=0;group<groups.size();++group) {
@@ -86,8 +99,15 @@ int main(int argc,char** argv) try {
         for(size_t camera=0;camera<extractors.size();++camera) workers.push_back(std::async(std::launch::async,[&,camera] {
             auto& extractor=*extractors[camera]; const auto& in=groups[group][camera]; Output out;
             extractor.setExtractionDirection(in.gravity);
+#ifdef CGMLI_ORB_DESCRIPTOR_OPTIONS
+            if(flags&32) extractor.detect(in.image,out.points,in.mask);
+#endif
             const auto begin=std::chrono::steady_clock::now();
-            extractor.detectAndCompute(in.image,in.mask,out.points,out.rows);
+            extractor.detectAndCompute(in.image,in.mask,out.points,out.rows
+#ifdef CGMLI_ORB_DESCRIPTOR_OPTIONS
+                ,(flags&32)!=0
+#endif
+            );
             out.total=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
             out.timing=extractor.lastTiming(); return out;
         }));
@@ -99,7 +119,12 @@ int main(int argc,char** argv) try {
             const auto distribution=extractors[camera]->distribution(out.points);
             csv<<repeat<<','<<group<<','<<camera<<','<<out.points.size()<<','<<distribution.occupiedImageCells<<','<<distribution.occupiedDirectionBins
                 <<','<<t.detectionMs<<','<<t.descriptorMs<<','<<out.total<<','<<wall<<','<<t.fastMs<<','<<t.fastRawScanMs<<','<<t.fastNmsScanMs<<','<<t.fastFallbackMs
-                <<','<<t.candidateSortMs<<','<<t.candidateFilterMs<<','<<t.geometryEvaluations<<','<<t.geometryMemoHits<<','<<t.geometryExpansionRounds<<','<<t.balanceMs<<','<<t.usedCuda<<'\n';
+                <<','<<t.candidateSortMs<<','<<t.candidateFilterMs<<','<<t.geometryEvaluations<<','<<t.geometryMemoHits<<','<<t.geometryExpansionRounds<<','<<t.balanceMs<<','<<t.usedCuda<<','<<t.gpuIntegralMs<<','<<t.gpuDescriptorMs<<','<<t.gpuDescriptorsDownloadMs
+#ifdef CGMLI_ORB_DESCRIPTOR_OPTIONS
+                <<','<<t.descriptorPreparationMs<<','<<t.descriptorIntegralMs<<','<<t.descriptorSupportMs<<','<<t.descriptorPoleMs
+                <<','<<t.descriptorCoordinatesMs<<','<<t.descriptorSamplingMs<<','<<t.descriptorPackMs<<','<<t.descriptorOutputMs
+#endif
+                <<'\n';
             write(binary,int(out.points.size()));
             for(size_t k=0;k<out.points.size();++k) {
                 const auto& p=out.points[k]; write(binary,p.pt.x); write(binary,p.pt.y); write(binary,p.size);

@@ -23,6 +23,7 @@
 #include <map>
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include <cuda_runtime_api.h>
+#include <visual/features/OrbMatchCuda.hpp>
 #endif
 
 using namespace cgmli;
@@ -235,6 +236,62 @@ namespace {
         equal(second,actual,fresh,referenceRows);
         require(orb.lastTiming().grayIntegralBuilds==1 && !actual.empty()
             && cv::norm(originalRows,actual,cv::NORM_HAMMING)>0,"Image change must rebuild gray integrals and change descriptor bits");
+    }
+    void descriptorSamplerReferenceAgreement() {
+        // A representable near-tie: multiplication by 1/49 changes the final float.
+        require(!OrbExtractorOptions{}.reciprocalDescriptorArea,"Reciprocal experiment must remain disabled");
+        cv::Mat tie(16,16,CV_8UC1,cv::Scalar(3)); tie.at<uchar>(8,8)=4;
+        cv::Mat tieIntegral; cv::integral(tie,tieIntegral,CV_64F);
+        const Eigen::Vector2d tieHalf(3.5,3.5),tiePoint(4+7.0/256,4+21.0/32768);
+        float divided=0,multiplied=0;
+        ::cgmli::features::detail::BasicSparseBoxSampler<double>(tieIntegral,tieHalf).sample(tiePoint,divided);
+        ::cgmli::features::detail::BasicSparseBoxSampler<double,true>(tieIntegral,tieHalf).sample(tiePoint,multiplied);
+        require(divided!=multiplied,"Near-tie fixture must expose reciprocal rounding risk");
+
+        cv::Mat image(193,217,CV_8UC1); cv::RNG rng(1812); rng.fill(image,cv::RNG::UNIFORM,0,256);
+        for(int depth:{CV_32S,CV_64F}) {
+            cv::Mat integral; cv::integral(image,integral,depth);
+            cv::Mat backing(integral.rows+3,integral.cols+7,integral.type());
+            auto strided=backing(cv::Rect(2,1,integral.cols,integral.rows)); integral.copyTo(strided);
+            for(const auto& warp:std::vector<Eigen::Matrix2d>{Eigen::Matrix2d::Identity(),(Eigen::Matrix2d()<<0.9,0.2,-0.1,1.1).finished()}) {
+                std::array<uchar,32> a{},b{};
+                const Eigen::Vector2d centre(82.125,94.75);
+                const bool va=::cgmli::features::detail::sparseOrbDescriptor(strided,centre,warp,a,true,false);
+                const bool vb=::cgmli::features::detail::sparseOrbDescriptor(strided,centre,warp,b,true,true,nullptr,nullptr,true);
+                require(va==vb && (!va || a==b),"Descriptor sampler/byte pack changed strided descriptor bits");
+            }
+            for(const auto& half:std::vector<Eigen::Vector2d>{{0.5,0.5},{0.75,1.25},{3.46,5.2}}) {
+                for(int i=0;i<1000;++i) {
+                    Eigen::Vector2d pixel(rng.uniform(-1.0,217.0),rng.uniform(-1.0,193.0));
+                    if(i==0) pixel=half-Eigen::Vector2d::Constant(0.5);
+                    if(i==1) pixel=Eigen::Vector2d(217,193)-half-Eigen::Vector2d::Constant(0.5);
+                    float a=0,b=0; bool va,vb;
+                    if(depth==CV_32S) {
+                        va=::cgmli::features::detail::BasicSparseBoxSampler<int>(strided,half,false).sample(pixel,a);
+                        vb=::cgmli::features::detail::BasicSparseBoxSampler<int>(strided,half,true).sample(pixel,b);
+                    } else {
+                        va=::cgmli::features::detail::BasicSparseBoxSampler<double>(strided,half,false).sample(pixel,a);
+                        vb=::cgmli::features::detail::BasicSparseBoxSampler<double>(strided,half,true).sample(pixel,b);
+                    }
+                    require(va==vb && (!va || a==b),"Cached sampler changed strided precision/boundary arithmetic");
+                }
+            }
+        }
+    }
+    void descriptorOutputOwnership() {
+        auto settings=options(); OrbFeatureExtractor optimized(pinhole(),settings);
+        settings.compactDescriptorOutput=false; settings.reuseDescriptorBuffers=false;
+        OrbFeatureExtractor reference(pinhole(),settings);
+        optimized.setExtractionDirection(Eigen::Vector3d::UnitY()); reference.setExtractionDirection(Eigen::Vector3d::UnitY());
+        std::vector<cv::KeyPoint> a,b; cv::Mat_<uchar> da,db;
+        optimized.detectAndCompute(texture(),cv::noArray(),a,da); reference.detectAndCompute(texture(),cv::noArray(),b,db);
+        require(a.size()==b.size() && cv::norm(da,db,cv::NORM_HAMMING)==0,"Typed OutputArray changed row ownership/type");
+        cv::Mat held; optimized.detectAndCompute(texture(),cv::noArray(),a,held); auto expected=held.clone();
+        cv::Mat inverted; cv::bitwise_not(texture(),inverted); cv::Mat later;
+        optimized.detectAndCompute(inverted,cv::noArray(),a,later);
+        require(cv::norm(held,expected,cv::NORM_HAMMING)==0,"Later extraction overwrote historical host rows");
+        cv::Mat empty; optimized.detectAndCompute(empty,cv::noArray(),a,later);
+        require(a.empty() && later.empty(),"Empty input retained stale descriptor output");
     }
     void sparseSamplerAndAnalyticWarpAgreement() {
         const auto image=texture(); cv::Mat integral; cv::integral(image,integral,CV_64F);
@@ -569,6 +626,37 @@ namespace {
         int count=0;
         return cudaGetDeviceCount(&count)==cudaSuccess && count>0;
     }
+    void cudaDescriptorOwnership() {
+        std::shared_ptr<const ::cgmli::features::detail::OrbCudaDescriptorRows> held;
+        auto download=[](const auto& rows) {
+            std::vector<int> indices(rows->count);
+            if(rows->rowIndices) require(cudaMemcpy(indices.data(),rows->rowIndices.get(),indices.size()*sizeof(int),cudaMemcpyDeviceToHost)==cudaSuccess,"device row index download");
+            else for(size_t i=0;i<indices.size();++i) indices[i]=int(i);
+            cv::Mat output(int(rows->count),32,CV_8UC1);
+            for(size_t i=0;i<indices.size();++i) require(cudaMemcpy(output.ptr(int(i)),rows->data.get()+indices[i]*rows->stride,32,cudaMemcpyDeviceToHost)==cudaSuccess,"device row download");
+            return output;
+        };
+        cv::Mat saved;
+        {
+            auto settings=options(); settings.useCuda=true; settings.keepCudaDescriptorRows=true;
+            OrbFeatureExtractor extractor(pinhole(),settings); extractor.setExtractionDirection(Eigen::Vector3d::UnitZ());
+            cv::Mat flat(161,161,CV_8UC1,cv::Scalar(128));
+            std::vector<cv::KeyPoint> points={centre(),cv::KeyPoint(110,80,31)}; cv::Mat rows;
+            extractor.detectAndCompute(flat,cv::noArray(),points,rows,true);
+            held=extractor.cudaDescriptorRows();
+            require(held && held->count==1 && held->rowIndices,"pole rejection must exercise compressed device row mapping");
+            int sourceRow=-1;
+            require(cudaMemcpy(&sourceRow,held->rowIndices.get(),sizeof(sourceRow),cudaMemcpyDeviceToHost)==cudaSuccess
+                && sourceRow==1,"compressed descriptor must reference the accepted second patch");
+            saved=rows.clone(); require(cv::norm(saved,download(held),cv::NORM_HAMMING)==0,"device compression changed row bytes");
+            for(int i=0;i<4;++i) {
+                extractor.setExtractionDirection(Eigen::Vector3d::UnitY());
+                extractor.detectAndCompute(texture(),cv::noArray(),points,rows);
+                require(cv::norm(saved,download(held),cv::NORM_HAMMING)==0,"new extraction overwrote a held device slot");
+            }
+        }
+        require(cv::norm(saved,download(held),cv::NORM_HAMMING)==0,"extractor destruction invalidated shared device rows");
+    }
     void cudaExtractionAgreement() {
         const auto compare=[](OrbFeatureExtractor& cpu,OrbFeatureExtractor& gpu,const cv::Mat& image,
             const cv::Mat& mask,const std::vector<cv::KeyPoint>& input) {
@@ -704,6 +792,8 @@ namespace {
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerExtractionCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"extraction","descriptorOutputOwnership",[]() { descriptorOutputOwnership(); }});
+    cases.push_back({"extraction","descriptorSamplerReferenceAgreement",[]() { descriptorSamplerReferenceAgreement(); }});
     cases.push_back({"extraction","octaveDependentGridLayout",[]() { octaveDependentGridLayout(); }});
     cases.push_back({"extraction","optimizedStorageAndSinglePassAgreement",[]() { optimizedStorageAndSinglePassAgreement(); }});
     cases.push_back({"extraction","defaultModeAndStandardOptOut",[]() { defaultModeAndStandardOptOut(); }});
@@ -725,6 +815,7 @@ void cgmli::debug::registerExtractionCases(std::vector<cgmli::debug::ModuleCase>
     cases.push_back({"extraction","rejectExcessiveStretch",[]() { rejectExcessiveStretch(); }});
     cases.push_back({"extraction","rearHemisphereEucm",[]() { rearHemisphereEucm(); }});
 #ifdef CGMLI_ENABLE_CUDA_ORB
+    if(hasCudaDevice()) cases.push_back({"extraction","cudaDescriptorOwnership",[]() { cudaDescriptorOwnership(); }});
     if(hasCudaDevice()) cases.push_back({"extraction","cudaExtractionAgreement",[]() { cudaExtractionAgreement(); }});
 #endif
     cases.push_back({"extraction","frameAdapterAndRepeatability",[]() { frameAdapterAndRepeatability(); }});
@@ -739,6 +830,8 @@ int main() {
     static_assert(std::is_base_of<cv::FeatureDetector, OrbFeatureExtractor>::value, "Frame detector interface");
     static_assert(std::is_base_of<cv::DescriptorExtractor, OrbFeatureExtractor>::value, "Frame extractor interface");
     try {
+        descriptorOutputOwnership();
+        descriptorSamplerReferenceAgreement();
         optimizedStorageAndSinglePassAgreement();
         octaveDependentGridLayout();
         defaultModeAndStandardOptOut(); missingAndInvalidGravity(); gravityRollInvariance(); poleFallbackAndOctaveScale();
@@ -748,7 +841,7 @@ int main() {
         projectionDerivativeAgreement(); fullWarpedMaskSupport(); rejectExcessiveStretch();
         rearHemisphereEucm();
 #ifdef CGMLI_ENABLE_CUDA_ORB
-        if(hasCudaDevice()) cudaExtractionAgreement();
+        if(hasCudaDevice()) { cudaDescriptorOwnership(); cudaExtractionAgreement(); }
 #endif
         cameraVariant(cameras::EquidistantDistortion(-0.01, 0.001, 0, 0));
         cameraVariant(cameras::RadialTangentialDistortion(-0.01, 0.001, 0.0001, 0.0001));

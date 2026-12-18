@@ -14,10 +14,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 
 namespace cgmli {
     namespace features {
         namespace detail {
+            struct SparseDescriptorTiming { double coordinatesMs=0,samplingMs=0,packMs=0; };
             struct SparseOrbPattern {
                 int points[512][2]{};
                 int pairs[256][2]{};
@@ -50,10 +52,10 @@ namespace cgmli {
             }
             // 在计算任何整数索引前检查有限坐标与整块支持边界；无效积分为零才接受，掩膜中间的洞也会被拒绝。
             inline bool sparseSupportValid(const cv::Size& size, const cv::Mat& invalidIntegral,
-                const Eigen::Vector2d& centre, const Eigen::Matrix2d& warp, bool anyRotation = false) {
+                const Eigen::Vector2d& centre, const Eigen::Matrix2d& warp, bool anyRotation = false,const Eigen::Vector2d* preparedHalf=nullptr) {
                 if (!warp.allFinite() || !centre.allFinite() || invalidIntegral.type() != CV_64FC1 ||
                     invalidIntegral.cols != size.width + 1 || invalidIntegral.rows != size.height + 1) return false;
-                const Eigen::Vector2d half = sparseBoxHalfSize(warp);
+                const Eigen::Vector2d half = preparedHalf?*preparedHalf:sparseBoxHalfSize(warp);
                 Eigen::Vector2d extent;
                 // Full reference 31x31 enclosure, including texture orientation probes.
                 for (int axis = 0; axis < 2; ++axis)
@@ -78,16 +80,39 @@ namespace cgmli {
                 return (1 - dy) * ((1 - dx) * a[ix] + dx * a[ix + 1]) +
                     dy * ((1 - dx) * b[ix] + dx * b[ix + 1]);
             }
-            template<class Pixel> class BasicSparseBoxSampler {
+            template<class Pixel,bool Reciprocal=false> class BasicSparseBoxSampler {
             public:
-                BasicSparseBoxSampler(const cv::Mat& integral,const Eigen::Vector2d& half)
-                    : integral_(integral),half_(half),area_(4*half.x()*half.y()),
+                BasicSparseBoxSampler(const cv::Mat& integral,const Eigen::Vector2d& half,bool optimized=false)
+                    : integral_(integral),half_(half),area_(4*half.x()*half.y()),inverseArea_(Reciprocal && area_>0?1/area_:0),
+                      optimized_(optimized),base_(integral.data),stride_(integral.step),maxX_(integral.cols-2),maxY_(integral.rows-2),
                       valid_(integral.type()==cv::traits::Type<Pixel>::value && integral.cols>=2 && integral.rows>=2
                           && half.allFinite() && half.minCoeff()>=0.5) {}
                 bool valid() const { return valid_; }
                 // 由四个分数前缀查询作矩形面积差，除以盒面积得到均值。
                 // 支持同时覆盖上下边界和右下端点，使用 cols-2/rows-2 限制双线性索引基点。
                 bool sample(const Eigen::Vector2d& pixel,float& value) const {
+                    return optimized_?sampleOptimized(pixel,value):sampleReference(pixel,value);
+                }
+                bool sampleOptimized(const Eigen::Vector2d& pixel,float& value) const {
+                    if(!valid_ || !pixel.allFinite()) return false;
+                    const double x0=pixel.x()+0.5-half_.x(),x1=pixel.x()+0.5+half_.x();
+                    const double y0=pixel.y()+0.5-half_.y(),y1=pixel.y()+0.5+half_.y();
+                    if(x0<0 || y0<0 || x1>maxX_+1 || y1>maxY_+1) return false;
+                    const int ix0=std::min(int(std::floor(x0)),maxX_),ix1=std::min(int(std::floor(x1)),maxX_);
+                    const int iy0=std::min(int(std::floor(y0)),maxY_),iy1=std::min(int(std::floor(y1)),maxY_);
+                    const double dx0=x0-ix0,dx1=x1-ix1,dy0=y0-iy0,dy1=y1-iy1;
+                    const double cx0=1-dx0,cx1=1-dx1,cy0=1-dy0,cy1=1-dy1;
+                    const auto* a=reinterpret_cast<const Pixel*>(base_+size_t(iy0)*stride_);
+                    const auto* b=reinterpret_cast<const Pixel*>(base_+size_t(iy0+1)*stride_);
+                    const auto* c=reinterpret_cast<const Pixel*>(base_+size_t(iy1)*stride_);
+                    const auto* d=reinterpret_cast<const Pixel*>(base_+size_t(iy1+1)*stride_);
+                    const double sum=(cy1*(cx1*c[ix1]+dx1*c[ix1+1])+dy1*(cx1*d[ix1]+dx1*d[ix1+1]))
+                        -(cy1*(cx0*c[ix0]+dx0*c[ix0+1])+dy1*(cx0*d[ix0]+dx0*d[ix0+1]))
+                        -(cy0*(cx1*a[ix1]+dx1*a[ix1+1])+dy0*(cx1*b[ix1]+dx1*b[ix1+1]))
+                        +(cy0*(cx0*a[ix0]+dx0*a[ix0+1])+dy0*(cx0*b[ix0]+dx0*b[ix0+1]));
+                    value=static_cast<float>(Reciprocal?sum*inverseArea_:sum/area_); return std::isfinite(value);
+                }
+                bool sampleReference(const Eigen::Vector2d& pixel,float& value) const {
                     if(!valid_ || !pixel.allFinite()) return false;
                     const double x0=pixel.x()+0.5-half_.x(),x1=pixel.x()+0.5+half_.x();
                     const double y0=pixel.y()+0.5-half_.y(),y1=pixel.y()+0.5+half_.y();
@@ -106,12 +131,16 @@ namespace cgmli {
                     const Pixel* top1=integral_.ptr<Pixel>(iy1); const Pixel* bottom1=integral_.ptr<Pixel>(iy1+1);
                     const double sum=query(top1,bottom1,ix1,dx1,dy1)-query(top1,bottom1,ix0,dx0,dy1)
                         -query(top0,bottom0,ix1,dx1,dy0)+query(top0,bottom0,ix0,dx0,dy0);
-                    value=static_cast<float>(sum/area_); return std::isfinite(value);
+                    value=static_cast<float>(Reciprocal?sum*inverseArea_:sum/area_); return std::isfinite(value);
                 }
             private:
                 const cv::Mat& integral_;
                 Eigen::Vector2d half_;
-                double area_;
+                double area_,inverseArea_;
+                bool optimized_;
+                const uchar* base_;
+                size_t stride_;
+                int maxX_,maxY_;
                 bool valid_;
             };
             using SparseBoxSampler=BasicSparseBoxSampler<double>; // Independent double reference remains available.
@@ -121,10 +150,10 @@ namespace cgmli {
                 return SparseBoxSampler(integral,half).sample(pixel,value);
             }
             // 重力极点使用参考圆盘上 29 个固定探针估计一阶灰度矩；若纹理矩相对总灰度太小则拒绝不稳定方向。
-            template<class Pixel> inline bool sparseTextureOrientationTyped(const cv::Mat& integral, const Eigen::Vector2d& centre,
-                const Eigen::Matrix2d& warp, double& angleDegrees) {
-                const Eigen::Vector2d half = sparseBoxHalfSize(warp);
-                const BasicSparseBoxSampler<Pixel> sampler(integral,half); if(!sampler.valid()) return false;
+            template<class Pixel,bool Reciprocal=false> inline bool sparseTextureOrientationTyped(const cv::Mat& integral, const Eigen::Vector2d& centre,
+                const Eigen::Matrix2d& warp, double& angleDegrees,bool optimized=false,const Eigen::Vector2d* preparedHalf=nullptr) {
+                const Eigen::Vector2d half = preparedHalf?*preparedHalf:sparseBoxHalfSize(warp);
+                const BasicSparseBoxSampler<Pixel,Reciprocal> sampler(integral,half,optimized); if(!sampler.valid()) return false;
                 double mx = 0, my = 0, mass = 0;
                 // 29 fixed probes in a reference-plane disk; no dense pole tile either.
                 for (int y = -3; y <= 3; ++y) for (int x = -3; x <= 3; ++x) {
@@ -138,16 +167,18 @@ namespace cgmli {
                 return true;
             }
             inline bool sparseTextureOrientation(const cv::Mat& integral,const Eigen::Vector2d& centre,
-                const Eigen::Matrix2d& warp,double& angleDegrees) {
-                return integral.type()==CV_32SC1?sparseTextureOrientationTyped<int>(integral,centre,warp,angleDegrees)
-                    :sparseTextureOrientationTyped<double>(integral,centre,warp,angleDegrees);
+                const Eigen::Matrix2d& warp,double& angleDegrees,bool optimized=false,const Eigen::Vector2d* preparedHalf=nullptr,bool reciprocal=false) {
+                if(reciprocal) return integral.type()==CV_32SC1?sparseTextureOrientationTyped<int,true>(integral,centre,warp,angleDegrees,optimized,preparedHalf)
+                    :sparseTextureOrientationTyped<double,true>(integral,centre,warp,angleDegrees,optimized,preparedHalf);
+                return integral.type()==CV_32SC1?sparseTextureOrientationTyped<int>(integral,centre,warp,angleDegrees,optimized,preparedHalf)
+                    :sparseTextureOrientationTyped<double>(integral,centre,warp,angleDegrees,optimized,preparedHalf);
             }
             // 把 375 个参考点经同一 warp+centre 映到层图像，批矩阵或逐点两路径共享采样与比较语义。
             // 先全部采样成功再清零 bits 并按表打包，任一支持失败则整体返回 false。
-            template<class Pixel> inline bool sparseOrbDescriptorTyped(const cv::Mat& integral, const Eigen::Vector2d& centre,
-                const Eigen::Matrix2d& warp, std::array<uchar, 32>& bits,bool batchCoordinates=true) {
-                const Eigen::Vector2d half = sparseBoxHalfSize(warp);
-                const BasicSparseBoxSampler<Pixel> sampler(integral,half); if(!sampler.valid()) return false;
+            template<class Pixel,bool Reciprocal=false> inline bool sparseOrbDescriptorTyped(const cv::Mat& integral, const Eigen::Vector2d& centre,
+                const Eigen::Matrix2d& warp, std::array<uchar, 32>& bits,bool batchCoordinates=true,bool optimized=false,const Eigen::Vector2d* preparedHalf=nullptr,SparseDescriptorTiming* timing=nullptr,bool bytePacking=false) {
+                const Eigen::Vector2d half = preparedHalf?*preparedHalf:sparseBoxHalfSize(warp);
+                const BasicSparseBoxSampler<Pixel,Reciprocal> sampler(integral,half,optimized); if(!sampler.valid()) return false;
                 std::array<float, kSparseOrbPattern.count> values{};
                 using Coordinates=Eigen::Matrix<double,2,kSparseOrbPattern.count>;
                 static const Coordinates pattern=[]() {
@@ -157,25 +188,53 @@ namespace cgmli {
                     }
                     return p;
                 }();
+                const auto tick=[&] { return timing?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}; };
+                const auto elapsed=[](auto start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
+                const auto coordinateStart=tick();
                 Coordinates pixels;
                 if(batchCoordinates) { pixels.noalias()=warp*pattern; pixels.colwise()+=centre; }
-                for(int i=0;i<kSparseOrbPattern.count;++i) {
-                    const Eigen::Vector2d pixel=batchCoordinates?Eigen::Vector2d(pixels.col(i)):
-                        Eigen::Vector2d(centre+warp*Eigen::Vector2d(kSparseOrbPattern.points[i][0],kSparseOrbPattern.points[i][1]));
-                    if(!sampler.sample(pixel,values[i])) return false;
-                }
+                if(timing) timing->coordinatesMs+=elapsed(coordinateStart);
+                const auto sampleStart=tick();
+                const auto collect=[&](auto&& lookup) {
+                    for(int i=0;i<kSparseOrbPattern.count;++i) {
+                        const Eigen::Vector2d pixel=batchCoordinates?Eigen::Vector2d(pixels.col(i)):
+                            Eigen::Vector2d(centre+warp*Eigen::Vector2d(kSparseOrbPattern.points[i][0],kSparseOrbPattern.points[i][1]));
+                        if(!lookup(pixel,values[i])) return false;
+                    }
+                    return true;
+                };
+                // Choose once per descriptor, not once for each of its 375 samples.
+                const bool sampled=optimized?collect([&](const auto& p,float& v) { return sampler.sampleOptimized(p,v); })
+                    :collect([&](const auto& p,float& v) { return sampler.sampleReference(p,v); });
+                if(!sampled) { if(timing) timing->samplingMs+=elapsed(sampleStart); return false; }
+                if(timing) timing->samplingMs+=elapsed(sampleStart);
+                const auto packStart=tick();
+                if(bytePacking) {
+                    for(int byte=0;byte<32;++byte) {
+                        unsigned packed=0;
+                        for(int b=0;b<8;++b) {
+                            const int bit=byte*8+b;
+                            packed|=unsigned(values[kSparseOrbPattern.pairs[bit][0]]<values[kSparseOrbPattern.pairs[bit][1]])<<b;
+                        }
+                        bits[byte]=static_cast<uchar>(packed);
+                    }
+                } else {
                 bits.fill(0);
                 for (int bit = 0; bit < 256; ++bit)
                     if (values[kSparseOrbPattern.pairs[bit][0]] < values[kSparseOrbPattern.pairs[bit][1]])
                         bits[bit / 8] |= static_cast<uchar>(1u << (bit % 8));
+                }
+                if(timing) timing->packMs+=elapsed(packStart);
                 return true;
             }
             inline bool sparseOrbDescriptor(const cv::Mat& integral,const Eigen::Vector2d& centre,
-                const Eigen::Matrix2d& warp,std::array<uchar,32>& bits,bool batchCoordinates=true) {
+                const Eigen::Matrix2d& warp,std::array<uchar,32>& bits,bool batchCoordinates=true,bool optimized=false,const Eigen::Vector2d* preparedHalf=nullptr,SparseDescriptorTiming* timing=nullptr,bool bytePacking=false,bool reciprocal=false) {
+                if(reciprocal) return integral.type()==CV_32SC1?sparseOrbDescriptorTyped<int,true>(integral,centre,warp,bits,batchCoordinates,optimized,preparedHalf,timing,bytePacking)
+                    :sparseOrbDescriptorTyped<double,true>(integral,centre,warp,bits,batchCoordinates,optimized,preparedHalf,timing,bytePacking);
                 // Dispatch once per feature, not once per sampling location. Int32
                 // prefix sums are exact; interpolation still uses double arithmetic.
-                return integral.type()==CV_32SC1?sparseOrbDescriptorTyped<int>(integral,centre,warp,bits,batchCoordinates)
-                    :sparseOrbDescriptorTyped<double>(integral,centre,warp,bits,batchCoordinates);
+                return integral.type()==CV_32SC1?sparseOrbDescriptorTyped<int>(integral,centre,warp,bits,batchCoordinates,optimized,preparedHalf,timing,bytePacking)
+                    :sparseOrbDescriptorTyped<double>(integral,centre,warp,bits,batchCoordinates,optimized,preparedHalf,timing,bytePacking);
             }
         }
     }

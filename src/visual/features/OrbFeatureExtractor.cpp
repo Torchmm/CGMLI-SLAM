@@ -80,7 +80,7 @@ namespace cgmli {
             : camera_(std::move(camera)), options_(options) {
             if (options_.maxFeatures <= 0 || options_.pyramidLevels < 1 || options_.pyramidLevels > 16 ||
                 !std::isfinite(options_.scaleFactor) || options_.scaleFactor <= 1.0f || options_.scaleFactor > 2.0f ||
-                options_.cellSize < 8 || options_.initialFastThreshold < 1 || options_.initialFastThreshold > 255 ||
+                (options_.cudaDescriptorThreads!=128 && options_.cudaDescriptorThreads!=256) || options_.cellSize < 8 || options_.initialFastThreshold < 1 || options_.initialFastThreshold > 255 ||
                 options_.minimumFastThreshold < 1 || options_.minimumFastThreshold > options_.initialFastThreshold ||
                 options_.candidatesPerCell < 1 || options_.maxFeaturesPerCell < 1 ||
                 options_.maxFeaturesPerCell > options_.candidatesPerCell || options_.edgeThreshold < kMaskRadius ||
@@ -434,7 +434,7 @@ namespace cgmli {
             try {
                 cuda_=std::make_unique<detail::OrbCuda>(levels,options_.edgeThreshold,
                     options_.minimumFastThreshold,&detail::kSparseOrbPattern.points[0][0],
-                    &detail::kSparseOrbPattern.pairs[0][0],options_.maxFeatures);
+                    &detail::kSparseOrbPattern.pairs[0][0],options_.maxFeatures,options_.cudaPreparedSampling,options_.reciprocalDescriptorArea,options_.cudaDescriptorThreads);
             } catch(const detail::OrbCudaError& error) { disableCuda(error.what()); }
         }
 #endif
@@ -981,18 +981,24 @@ namespace cgmli {
         void OrbFeatureExtractor::computeImpl(const cv::Mat& gray,const Pyramid& pyramid,
             std::vector<cv::KeyPoint>& keypoints,cv::OutputArray descriptors,
             const std::vector<KeypointGeometry>* detectedGeometry) {
+            const auto tick=[&] { return options_.detailedTiming?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}; };
+            const auto charge=[&](auto start,double& total) { if(options_.detailedTiming) total+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
+            const auto preparationStart=tick();
             const auto& images=pyramid.images; const auto& masks=pyramid.safeMasks;
             if (options_.descriptorMode != OrbExtractorOptions::DescriptorMode::Standard && !hasGravity_)
                 throw std::logic_error("Set ORB camera gravity before describing each frame");
-            std::vector<cv::KeyPoint> valid; valid.reserve(keypoints.size());
-            std::vector<KeypointGeometry> geometry; geometry.reserve(keypoints.size());
+            std::vector<cv::KeyPoint> localValid; std::vector<KeypointGeometry> localGeometry;
+            auto& valid=options_.reuseDescriptorBuffers?descriptorValidScratch_:localValid;
+            auto& geometry=options_.reuseDescriptorBuffers?descriptorGeometryScratch_:localGeometry;
+            valid.clear(); geometry.clear(); valid.reserve(keypoints.size()); geometry.reserve(keypoints.size());
             if(detectedGeometry && detectedGeometry->size()!=keypoints.size())
                 throw std::logic_error("Detected keypoints and geometry rows differ");
             for (size_t k=0;k<keypoints.size();++k) {
                 auto point=keypoints[k];
                 if (point.octave < 0 || point.octave >= static_cast<int>(images.size())) continue;
                 const float scale = static_cast<float>(levelScales_[size_t(point.octave)]);
-                const cv::Point2f levelPixel = baseToLevel(point.pt, point.octave);
+                const cv::Point2f levelPixel = detectedGeometry && options_.reuseDescriptorPreparation && options_.descriptorMode!=OrbExtractorOptions::DescriptorMode::Standard
+                    ?(*detectedGeometry)[k].levelPixel:baseToLevel(point.pt, point.octave);
                 if (!safePoint(masks[point.octave], levelPixel)) continue;
                 // Camera-aware gravity poles estimate orientation on a rectified patch.
                 point.angle = isCameraAware() ? 0.0f : orientation(images[point.octave], levelPixel);
@@ -1011,6 +1017,7 @@ namespace cgmli {
                 geometry.push_back(prepared);
             }
             keypoints.swap(valid);
+            charge(preparationStart,lastTiming_.descriptorPreparationMs);
             // 没有合法描述点时释放输出，不留下上一帧描述子；下游允许某个相机零特征但要求总束仍有可用点。
             if (keypoints.empty()) { descriptors.release(); return; }
 #ifdef CGMLI_ENABLE_CUDA_ORB
@@ -1020,9 +1027,12 @@ namespace cgmli {
                 const auto& invalidIntegral=pyramid.invalidIntegrals;
                 // Reuse allocations, NEVER pixel values: every described layer is
                 // integrated again for this image, even on a static-mask cache hit.
-                std::vector<bool> intensityReady(images.size(),false);
-                std::vector<cv::KeyPoint> described; described.reserve(keypoints.size());
-                cv::Mat result(static_cast<int>(keypoints.size()), 32, CV_8UC1, cv::Scalar(0));
+                std::vector<uint8_t> localReady; std::vector<cv::KeyPoint> localDescribed;
+                auto& intensityReady=options_.reuseDescriptorBuffers?intensityReadyScratch_:localReady;
+                auto& described=options_.reuseDescriptorBuffers?describedScratch_:localDescribed;
+                intensityReady.assign(images.size(),0); described.clear(); described.reserve(keypoints.size());
+                cv::Mat result(static_cast<int>(keypoints.size()), 32, CV_8UC1);
+                if(!options_.compactDescriptorOutput) result.setTo(0);
                 cv::Mat patch, filtered; // Reuse tile storage across features.
                 for (size_t k=0;k<keypoints.size();++k) {
                     auto point=keypoints[k]; auto warp=geometry[k].warp; const bool aligned=geometry[k].gravityAligned;
@@ -1031,24 +1041,38 @@ namespace cgmli {
                     const cv::Mat& image = images[point.octave];
                     const cv::Mat& integral = invalidIntegral[point.octave];
                     if (options_.samplingMode == OrbExtractorOptions::SamplingMode::SparseBox) {
-                        if (!detail::sparseSupportValid(image.size(), integral, centre, warp)) continue;
+                        Eigen::Vector2d boxHalf;
+                        const auto* half=options_.reuseDescriptorPreparation?&(boxHalf=detail::sparseBoxHalfSize(warp)):nullptr;
+                        const auto supportStart=tick();
+                        const bool supported=detail::sparseSupportValid(image.size(),integral,centre,warp,false,half);
+                        charge(supportStart,lastTiming_.descriptorSupportMs);
+                        if(!supported) continue;
                         // 默认稀疏路径只建所需层灰度积分图，采 375 个去重位置生成 256 bit；无需每点分配矫正图块。
                         // 重力极点先在参考平面估计纹理角，旋转 warp 后重新验证支持范围。
                         cv::Mat& intensities = intensityScratch_[size_t(point.octave)];
                         if (!intensityReady[point.octave]) {
                             const bool compact=options_.compactGrayIntegral && image.total()<=size_t(std::numeric_limits<int>::max()/255);
+                            const auto integralStart=tick();
                             cv::integral(image, intensities, compact?CV_32S:CV_64F); intensityReady[point.octave]=true;
+                            charge(integralStart,lastTiming_.descriptorIntegralMs);
                             if(compact) ++lastTiming_.grayIntegral32Builds;
                             ++lastTiming_.grayIntegralBuilds;
                         }
                         if (isCameraAware() && !aligned) {
+                            const auto poleStart=tick();
                             double textureAngle;
-                            if (!detail::sparseTextureOrientation(intensities, centre, warp, textureAngle)) continue;
+                            if (!detail::sparseTextureOrientation(intensities, centre, warp, textureAngle,options_.optimizedSparseSampler,half,options_.reciprocalDescriptorArea)) { charge(poleStart,lastTiming_.descriptorPoleMs); continue; }
                             warp = (warp * rotation(textureAngle)).eval();
-                            if (!detail::sparseSupportValid(image.size(), integral, centre, warp)) continue;
+                            if(half) boxHalf=detail::sparseBoxHalfSize(warp);
+                            if (!detail::sparseSupportValid(image.size(), integral, centre, warp,false,half)) { charge(poleStart,lastTiming_.descriptorPoleMs); continue; }
+                            charge(poleStart,lastTiming_.descriptorPoleMs);
                         }
                         std::array<uchar, 32> bits{};
-                        if (!detail::sparseOrbDescriptor(intensities, centre, warp, bits,options_.batchDescriptorCoordinates)) continue;
+                        detail::SparseDescriptorTiming samplingTiming;
+                        if (!detail::sparseOrbDescriptor(intensities, centre, warp, bits,options_.batchDescriptorCoordinates,options_.optimizedSparseSampler,half,options_.detailedTiming?&samplingTiming:nullptr,options_.byteDescriptorPacking,options_.reciprocalDescriptorArea)) continue;
+                        lastTiming_.descriptorCoordinatesMs+=samplingTiming.coordinatesMs;
+                        lastTiming_.descriptorSamplingMs+=samplingTiming.samplingMs;
+                        lastTiming_.descriptorPackMs+=samplingTiming.packMs;
                         point.angle = cv::fastAtan2(static_cast<float>(warp(1, 0)), static_cast<float>(warp(0, 0)));
                         std::copy(bits.begin(), bits.end(), result.ptr<uchar>(static_cast<int>(described.size())));
                         described.push_back(point);
@@ -1081,15 +1105,22 @@ namespace cgmli {
                     std::copy(bits.begin(), bits.end(), result.ptr<uchar>(static_cast<int>(described.size())));
                     described.push_back(point);
                 }
+                const auto outputStart=tick();
                 keypoints.swap(described);
                 if (keypoints.empty()) descriptors.release();
+                else if(options_.compactDescriptorOutput && descriptors.kind()==cv::_InputArray::MAT
+                    && !descriptors.fixedType() && !descriptors.fixedSize())
+                    descriptors.getMatRef()=result.rowRange(0,static_cast<int>(keypoints.size()));
                 else result.rowRange(0, static_cast<int>(keypoints.size())).copyTo(descriptors);
+                charge(outputStart,lastTiming_.descriptorOutputMs);
                 return;
             }
             // OpenCV's compute() does NOT compute orientation for provided keypoints.
             // It can reorder/drop points; keep its returned keypoints and rows together.
-            auto orb = cv::ORB::create(options_.maxFeatures, options_.scaleFactor, options_.pyramidLevels,
+            auto orb = options_.reuseDescriptorBuffers?standardOrb_:cv::Ptr<cv::ORB>();
+            if(!orb) orb = cv::ORB::create(options_.maxFeatures, options_.scaleFactor, options_.pyramidLevels,
                 options_.edgeThreshold, 0, 2, cv::ORB::FAST_SCORE, kPatchSize, options_.initialFastThreshold);
+            if(options_.reuseDescriptorBuffers) standardOrb_=orb;
             orb->compute(gray, keypoints, descriptors);
         }
 
@@ -1098,8 +1129,10 @@ namespace cgmli {
         // 设备行视图采用同序压缩索引，与 CPU 最终保留行保持一致。
         void OrbFeatureExtractor::computeCuda(const Pyramid& pyramid,std::vector<cv::KeyPoint>& keypoints,
             cv::OutputArray descriptors,const std::vector<KeypointGeometry>& geometry) {
-            std::vector<detail::OrbCudaPatch> patches;
-            std::vector<cv::KeyPoint> described;
+            std::vector<detail::OrbCudaPatch> localPatches; std::vector<cv::KeyPoint> localDescribed;
+            auto& patches=options_.reuseDescriptorBuffers?cudaPatchScratch_:localPatches;
+            auto& described=options_.reuseDescriptorBuffers?describedScratch_:localDescribed;
+            patches.clear(); described.clear();
             patches.reserve(keypoints.size()); described.reserve(keypoints.size());
             for(size_t i=0;i<keypoints.size();++i) {
                 const auto& point=keypoints[i];

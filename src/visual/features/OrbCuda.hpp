@@ -58,7 +58,7 @@ public:
 class OrbCuda {
 public:
     OrbCuda(const std::vector<OrbCudaLevel>& levels, int edge,
-        int minimumThreshold, const int* patternPoints, const int* patternPairs, int featureCapacity);
+        int minimumThreshold, const int* patternPoints, const int* patternPairs, int featureCapacity,bool preparedSampling=false,bool reciprocalArea=false,int descriptorThreads=128);
     ~OrbCuda();
     OrbCuda(const OrbCuda&) = delete;
     OrbCuda& operator=(const OrbCuda&) = delete;

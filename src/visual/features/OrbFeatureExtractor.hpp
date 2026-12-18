@@ -16,7 +16,7 @@
 
 namespace cgmli {
     namespace features {
-        namespace detail { class OrbCuda; struct OrbCudaDescriptorRows; }
+        namespace detail { class OrbCuda; struct OrbCudaDescriptorRows; struct OrbCudaPatch; }
 
         struct OrbExtractorOptions {
             enum class DescriptorMode { Standard, GravityAligned, GravityCameraAware };
@@ -57,6 +57,14 @@ namespace cgmli {
             bool sparseGeometryReset = true; ///< Reset only memo pixels touched by the preceding frame.
             bool reuseCellCandidates = true; ///< Sorted high/low lists and geometry cursors survive quota expansion.
             bool detailedTiming = false; ///< Per-cell clocks off in normal operation; stage totals/counters remain.
+            int cudaDescriptorThreads = 128; ///< Experimental 128/256 block size; default retains baseline.
+            bool reciprocalDescriptorArea = false; ///< Experimental rounded-result equivalence must be validated before enabling.
+            bool byteDescriptorPacking = true; ///< Eight ordered strict comparisons per output byte.
+            bool reuseDescriptorPreparation = true; ///< Same-frame geometry/box parameters; support is still revalidated.
+            bool optimizedSparseSampler = false; ///< Cached strided integral access; false retains reference interpolation.
+            bool reuseDescriptorBuffers = true; ///< Instance-owned scratch, immutable output allocations.
+            bool compactDescriptorOutput = true; ///< Skip zero fill and hand off owned cv::Mat output when possible.
+            bool cudaPreparedSampling = false; ///< Four shared boundary floors; false retains prefixAt reference.
             bool singlePassFast = false; ///< Experimental CPU FAST scores + cell NMS; OpenCV reference remains default.
         };
 
@@ -67,6 +75,8 @@ namespace cgmli {
         };
         struct OrbExtractionTiming {
             double pyramidMs=0,detectionMs=0,descriptorMs=0;
+            double descriptorPreparationMs=0,descriptorIntegralMs=0,descriptorSupportMs=0,descriptorPoleMs=0;
+            double descriptorCoordinatesMs=0,descriptorSamplingMs=0,descriptorPackMs=0,descriptorOutputMs=0;
             double fastMs=0,candidateSortMs=0,candidateFilterMs=0,balanceMs=0;
             double fastRawScanMs=0,fastNmsScanMs=0,fastBoundaryMs=0,fastBucketMs=0,fastFallbackMs=0;
             bool maskCacheHit=false;
@@ -233,6 +243,10 @@ namespace cgmli {
             std::vector<int> highValidScratch_,cellOccupancyScratch_,binOccupancyScratch_;
             std::vector<size_t> coarseSupportScratch_,deferredScratch_;
             std::vector<std::vector<std::pair<int,int>>> retainedPixelScratch_;
+            std::vector<cv::KeyPoint> descriptorValidScratch_,describedScratch_;
+            std::vector<KeypointGeometry> descriptorGeometryScratch_;
+            std::vector<uint8_t> intensityReadyScratch_;
+            cv::Ptr<cv::ORB> standardOrb_;
             std::vector<Candidate> candidateScratch_;
             std::vector<int> groupNextScratch_,candidateOrderScratch_;
             std::vector<GeometryMemo> geometryMemoScratch_;
@@ -240,6 +254,7 @@ namespace cgmli {
             std::vector<std::vector<cv::Point>> geometryMemoTouchedScratch_;
             bool levelsReady_=false,staticMasksReady_=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
+            std::vector<detail::OrbCudaPatch> cudaPatchScratch_;
             std::unique_ptr<detail::OrbCuda> cuda_;
             bool cudaDisabled_=false;
 #endif

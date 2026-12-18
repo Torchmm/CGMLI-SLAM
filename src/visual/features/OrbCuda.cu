@@ -246,12 +246,13 @@ __global__ void addColumnCarries(int* integral, int width, int height, const int
 }
 
 struct DeviceLayer { const int* integral; const int* invalid; int width, height; };
-struct HalfSize { double x, y; };
+struct HalfSize { double x, y,area,inverseArea; };
 
 __device__ HalfSize halfSize(const OrbCudaPatch& patch) {
     constexpr double scale = 3.4641016151377546;
-    return {fmax(0.5, scale * sqrt(patch.a * patch.a + patch.b * patch.b)),
+    HalfSize half{fmax(0.5, scale * sqrt(patch.a * patch.a + patch.b * patch.b)),
         fmax(0.5, scale * sqrt(patch.c * patch.c + patch.d * patch.d))};
+    half.area=4*half.x*half.y; return half;
 }
 
 __device__ double prefixAt(const DeviceLayer& layer, double x, double y) {
@@ -262,16 +263,30 @@ __device__ double prefixAt(const DeviceLayer& layer, double x, double y) {
     return (1 - dy) * ((1 - dx) * a[0] + dx * a[1]) + dy * ((1 - dx) * b[0] + dx * b[1]);
 }
 
-__device__ bool sample(const DeviceLayer& layer, const OrbCudaPatch& patch, HalfSize half,
+__device__ double prefixCached(const int* a,const int* b,int x,double dx,double dy) {
+    return (1-dy)*((1-dx)*a[x]+dx*a[x+1])+dy*((1-dx)*b[x]+dx*b[x+1]);
+}
+
+template<bool Prepared,bool Reciprocal=false> __device__ bool sample(const DeviceLayer& layer, const OrbCudaPatch& patch, HalfSize half,
     int dx, int dy, float& intensity) {
     const double x = patch.x + (patch.a * dx + patch.b * dy);
     const double y = patch.y + (patch.c * dx + patch.d * dy);
     const double x0 = x + 0.5 - half.x, x1 = x + 0.5 + half.x;
     const double y0 = y + 0.5 - half.y, y1 = y + 0.5 + half.y;
     if (x0 < 0 || y0 < 0 || x1 > layer.width || y1 > layer.height) return false;
-    const double sum = prefixAt(layer, x1, y1) - prefixAt(layer, x0, y1) -
+    double sum;
+    if constexpr(Prepared) {
+        const int ix0=min(int(floor(x0)),layer.width-1),ix1=min(int(floor(x1)),layer.width-1);
+        const int iy0=min(int(floor(y0)),layer.height-1),iy1=min(int(floor(y1)),layer.height-1);
+        const double dx0=x0-ix0,dx1=x1-ix1,dy0=y0-iy0,dy1=y1-iy1;
+        const int stride=layer.width+1;
+        const auto* a=layer.integral+iy0*stride; const auto* b=a+stride;
+        const auto* c=layer.integral+iy1*stride; const auto* d=c+stride;
+        sum=prefixCached(c,d,ix1,dx1,dy1)-prefixCached(c,d,ix0,dx0,dy1)
+            -prefixCached(a,b,ix1,dx1,dy0)+prefixCached(a,b,ix0,dx0,dy0);
+    } else sum = prefixAt(layer, x1, y1) - prefixAt(layer, x0, y1) -
         prefixAt(layer, x1, y0) + prefixAt(layer, x0, y0);
-    intensity = static_cast<float>(sum / (4 * half.x * half.y));
+    intensity = static_cast<float>(Reciprocal?sum*half.inverseArea:sum / (Prepared?half.area:(4 * half.x * half.y)));
     return isfinite(intensity);
 }
 
@@ -288,13 +303,14 @@ __device__ bool validSupport(const DeviceLayer& layer, const OrbCudaPatch& patch
         layer.invalid[bottom + left] + layer.invalid[top + left] == 0;
 }
 
-__device__ bool orientAtPole(const DeviceLayer& layer, OrbCudaPatch& patch) {
-    const auto half = halfSize(patch);
+template<bool Prepared,bool Reciprocal=false> __device__ bool orientAtPole(const DeviceLayer& layer, OrbCudaPatch& patch) {
+    auto half = halfSize(patch);
+    if constexpr(Reciprocal) half.inverseArea=1/half.area;
     double mx = 0, my = 0, mass = 0;
     for (int y = -3; y <= 3; ++y) for (int x = -3; x <= 3; ++x) {
         if (x * x + y * y > 9) continue;
         float intensity;
-        if (!sample(layer, patch, half, 4 * x, 4 * y, intensity)) return false;
+        if (!sample<Prepared,Reciprocal>(layer, patch, half, 4 * x, 4 * y, intensity)) return false;
         mx += x * intensity;
         my += y * intensity;
         mass += fabsf(intensity);
@@ -315,7 +331,7 @@ __device__ bool orientAtPole(const DeviceLayer& layer, OrbCudaPatch& patch) {
 constexpr int kPatternSize = 375;
 // 每个 block 处理一个已验证 patch，375 个唯一采样位置共用 warp/盒积分，最后映回 256 个比较位。
 // 重力极点先估计纹理方向，最终 valid 与 warp 首列一起返回供 CPU 同步压缩和诊断。
-__global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* patches,
+template<bool Prepared,bool Reciprocal=false> __global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* patches,
     const int* points, const int* pairs, OrbCudaDescriptor* results) {
     __shared__ OrbCudaPatch patch;
     __shared__ HalfSize half;
@@ -325,14 +341,15 @@ __global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* p
     const auto& layer = layers[patches[blockIdx.x].level];
     if (threadIdx.x == 0) {
         patch = patches[blockIdx.x];
-        valid = patch.aligned || orientAtPole(layer, patch);
+        valid = patch.aligned || orientAtPole<Prepared,Reciprocal>(layer, patch);
         half = halfSize(patch);
+        if constexpr(Reciprocal) half.inverseArea=1/half.area;
         result.valid = false;
     }
     __syncthreads();
     if (!valid) return;
     for (int i = int(threadIdx.x); i < kPatternSize; i += int(blockDim.x))
-        if (!sample(layer, patch, half, points[2 * i], points[2 * i + 1], samples[i])) atomicAnd(&valid, 0);
+        if (!sample<Prepared,Reciprocal>(layer, patch, half, points[2 * i], points[2 * i + 1], samples[i])) atomicAnd(&valid, 0);
     __syncthreads();
     if (!valid) return;
     if (threadIdx.x < 32) {
@@ -425,10 +442,12 @@ struct OrbCuda::Impl {
     OrbCudaTiming timing;
     bool integralsQueued=false;
     const int edge, minimumThreshold;
+    const bool preparedSampling,reciprocalArea;
+    const int descriptorThreads;
 
     Impl(const std::vector<OrbCudaLevel>& sizes, int edgeThreshold, int threshold,
-        const int* points, const int* pairs, int featureCapacity)
-        : edge(edgeThreshold), minimumThreshold(threshold) {
+        const int* points, const int* pairs, int featureCapacity,bool preparedSampling,bool reciprocalArea,int descriptorThreads)
+        : edge(edgeThreshold), minimumThreshold(threshold),preparedSampling(preparedSampling),reciprocalArea(reciprocalArea),descriptorThreads(descriptorThreads) {
         std::vector<DeviceLayer> descriptorLayers;
         layers.reserve(sizes.size());
         std::size_t capacity = 0;
@@ -496,8 +515,8 @@ struct OrbCuda::Impl {
 };
 
 OrbCuda::OrbCuda(const std::vector<OrbCudaLevel>& levels, int edge, int minimumThreshold,
-    const int* points, const int* pairs, int featureCapacity)
-    : impl_(std::make_unique<Impl>(levels, edge, minimumThreshold, points, pairs, featureCapacity)) {}
+    const int* points, const int* pairs, int featureCapacity,bool preparedSampling,bool reciprocalArea,int descriptorThreads)
+    : impl_(std::make_unique<Impl>(levels, edge, minimumThreshold, points, pairs, featureCapacity,preparedSampling,reciprocalArea,descriptorThreads)) {}
 
 OrbCuda::~OrbCuda() {
     // The camera worker for this frame may differ from the startup worker.
@@ -619,8 +638,17 @@ const OrbCudaDescriptor* OrbCuda::describe(const std::vector<OrbCudaPatch>& patc
         state.enqueueIntegrals(needed);
     }
     record(state.descriptorStart,stream);
-    describePatches<<<static_cast<unsigned int>(patches.size()), 128, 0, stream>>>(state.descriptorsLayers.get(),
-        state.devicePatches.get(), state.patternPoints.get(), state.patternPairs.get(), deviceResults);
+    if(state.reciprocalArea) {
+        if(state.preparedSampling) describePatches<true,true><<<static_cast<unsigned int>(patches.size()), state.descriptorThreads, 0, stream>>>(state.descriptorsLayers.get(),
+            state.devicePatches.get(), state.patternPoints.get(), state.patternPairs.get(), deviceResults);
+        else describePatches<false,true><<<static_cast<unsigned int>(patches.size()), state.descriptorThreads, 0, stream>>>(state.descriptorsLayers.get(),
+            state.devicePatches.get(), state.patternPoints.get(), state.patternPairs.get(), deviceResults);
+    } else {
+        if(state.preparedSampling) describePatches<true,false><<<static_cast<unsigned int>(patches.size()), state.descriptorThreads, 0, stream>>>(state.descriptorsLayers.get(),
+            state.devicePatches.get(), state.patternPoints.get(), state.patternPairs.get(), deviceResults);
+        else describePatches<false,false><<<static_cast<unsigned int>(patches.size()), state.descriptorThreads, 0, stream>>>(state.descriptorsLayers.get(),
+            state.devicePatches.get(), state.patternPoints.get(), state.patternPairs.get(), deviceResults);
+    }
     if(slot) compactDescriptorRows<<<1,kScanThreads,0,stream>>>(deviceResults,int(patches.size()),slot->indices.get());
     record(state.descriptorDone, stream);
     check(cudaMemcpyAsync(state.hostDescriptors.get(), deviceResults,
