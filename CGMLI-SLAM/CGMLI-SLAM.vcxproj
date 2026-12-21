@@ -129,9 +129,13 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
+      <Optimization>MaxSpeed</Optimization>
+      <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
+      <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <SDLCheck>true</SDLCheck>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <SDLCheck>false</SDLCheck>
       <PreprocessorDefinitions>GLOG_NO_ABBREVIATED_SEVERITIES;NDEBUG;_CONSOLE;%(PreprocessorDefinitions);_USE_MATH_DEFINES;NOMINMAX;_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <AdditionalIncludeDirectories>..\..\vs2022\eigen3.4.0\include\eigen3;..\..\vs2022\opencv4.8.0\include;..\..\vs2022\glog0.3.5\include;..\..\vs2022\gflags2.2.0\Include;..\..\vs2022\ceres-solver2.2.0\include;..\..\vs2022\yaml_cpp0.7.0\include;..\..\vs2022\DBoW21.1\include;..\..\vs2022\PCL_1.15\PCL 1.15.0\include\pcl-1.15;..\src;$(PoseLibRoot)\include;..\..\vs2022\PCL_1.15\PCL 1.15.0\3rdParty\Boost\include\boost-1_87;..\vs2022\PCL_1.15\PCL 1.15.0\3rdParty\FLANN\include;H:\BaiduSyncdisk\vs2022\tbb\2023.0\include;G:\project\BOT202404_mss\source_code\slam_visualization_qt\QtApplication1\install\include;F:\ThirtyLib\vs2022\glm0.9.3.2;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\include;H:\BaiduSyncdisk\vs2022\poselib2.0.5\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -141,6 +145,8 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
+      <OptimizeReferences>true</OptimizeReferences>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <AdditionalLibraryDirectories>..\..\vs2022\opencv4.8.0\x64\vc17\lib;..\..\vs2022\glog0.3.5\lib;..\..\vs2022\gflags2.2.0\Lib;..\..\vs2022\ceres-solver2.2.0\lib;..\..\vs2022\tbb\2023.0\lib;..\..\vs2022\PCL_1.15\PCL 1.15.0\lib;..\..\vs2022\yaml_cpp0.7.0\lib;..\..\vs2022\DBoW21.1\lib;..\..\vs2022\poselib2.0.5\lib;G:\project\BOT202404_mss\source_code\slam_visualization_qt\QtApplication1\install\lib\x64\Release;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\lib\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>DBoW2.lib;$(PoseLibLibraryName);opencv_world480.lib;glog.lib;gflags.lib;ceres.lib;tbb.lib;pcl_kdtree.lib;pcl_filters.lib;yaml-cpp.lib;slam_visualization_tool.lib;pcl_io.lib;pcl_common.lib;cudart_static.lib;PoseLib.lib</AdditionalDependencies>
     </Link>
@@ -263,8 +269,18 @@
       <PreprocessorDefinitions>CGMLI_ENABLE_CUDA_ORB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <CudaCompile>
-      <CodeGeneration>compute_61,sm_61;compute_61,compute_61</CodeGeneration>
-      <AdditionalOptions>--std=c++17 --fmad=false -Xcompiler /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <CodeGeneration>compute_61,sm_61;compute_75,sm_75;compute_86,sm_86;compute_89,sm_89;compute_89,compute_89</CodeGeneration>
+      <AdditionalOptions>--std=c++17 -Xcompiler /utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </CudaCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(CgmliCudaOrb)'=='true' and '$(Configuration)|$(Platform)'=='Debug|x64'">
+    <CudaCompile>
+      <AdditionalOptions>--fmad=false %(AdditionalOptions)</AdditionalOptions>
+    </CudaCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(CgmliCudaOrb)'=='true' and '$(Configuration)|$(Platform)'=='Release|x64'">
+    <CudaCompile>
+      <AdditionalOptions>-Xcompiler=/arch:AVX2 %(AdditionalOptions)</AdditionalOptions>
     </CudaCompile>
   </ItemDefinitionGroup>
   <PropertyGroup Condition="'$(SlamVizRoot)'=='' and '$(Configuration)|$(Platform)'=='Release|x64'">

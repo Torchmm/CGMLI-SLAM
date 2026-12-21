@@ -5,9 +5,16 @@
 cmake_minimum_required(VERSION 3.18)
 project(cgmli_slam VERSION 0.1.0 LANGUAGES CXX)
 
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 option(CGMLI_BUILD_ROS2 "Build the ROS 2 VIO node with ament" ON)
 option(CGMLI_ENABLE_CUDA "Build the CUDA ORB and backend paths" OFF)
 option(CGMLI_BUILD_LIDAR_CUDA_REFERENCE_TESTS "Compare LiDAR CUDA against the CPU reference" OFF)
+option(CGMLI_ENABLE_AVX2 "Enable AVX2/FMA SIMD instructions on x86_64" ON)
+option(CGMLI_ENABLE_ARM_NATIVE "Enable -mcpu=native on ARM64 targets such as Jetson NX" ON)
+option(CGMLI_CUDA_STRICT_FMAD_OFF "Disable CUDA FMA for strict CPU parity audits" OFF)
 set(CGMLI_LOCAL_SLAMVIZ "${CMAKE_CURRENT_SOURCE_DIR}/../visualization/slam_windows/build-bundled/install-check")
 set(CGMLI_SLAMVIZ_DEFAULT OFF)
 if(WIN32 AND EXISTS "${CGMLI_LOCAL_SLAMVIZ}/lib/cmake/SlamViz/SlamVizConfig.cmake")
@@ -95,6 +102,23 @@ target_link_libraries(cgmli_core PUBLIC Eigen3::Eigen Ceres::ceres glog::glog Po
 
 if(MSVC)
     target_compile_definitions(cgmli_core PUBLIC NOMINMAX _USE_MATH_DEFINES)
+    target_compile_options(cgmli_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+    target_compile_options(cgmli_core PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:/O2 /Ob2 /Ot>)
+    if(CGMLI_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+        target_compile_options(cgmli_core PUBLIC
+            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:/arch:AVX2>)
+    endif()
+else()
+    target_compile_options(cgmli_core PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-O3>)
+    if(CGMLI_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+        target_compile_options(cgmli_core PUBLIC
+            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-mavx2 -mfma -mpopcnt>)
+    elseif(CGMLI_ENABLE_ARM_NATIVE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+        target_compile_options(cgmli_core PUBLIC
+            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-mcpu=native>)
+    endif()
 endif()
 
 if(CGMLI_ENABLE_CUDA)
@@ -103,13 +127,33 @@ if(CGMLI_ENABLE_CUDA)
     target_sources(cgmli_core PRIVATE src/backend/VisualCudaBatch.cu
         src/visual/features/OrbCuda.cu src/visual/features/OrbMatchCuda.cu src/lidar/CudaHashMap.cu)
     set_target_properties(cgmli_core PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+            set_target_properties(cgmli_core PROPERTIES CUDA_ARCHITECTURES native)
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+            set_target_properties(cgmli_core PROPERTIES CUDA_ARCHITECTURES "72;87")
+        else()
+            set_target_properties(cgmli_core PROPERTIES CUDA_ARCHITECTURES "61;75;86;89")
+        endif()
+    endif()
     target_compile_definitions(cgmli_core PUBLIC CGMLI_ENABLE_CUDA_ORB)
     target_compile_options(cgmli_core PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
-        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    if(CGMLI_CUDA_STRICT_FMAD_OFF)
+        target_compile_options(cgmli_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+    endif()
     # CUDA 的主机预处理也必须按 UTF-8 读取中文注释，不能只给普通 C++ 配置编码。
     if(MSVC)
         target_compile_options(cgmli_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+        if(CGMLI_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+            target_compile_options(cgmli_core PRIVATE
+                $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-Xcompiler=/arch:AVX2>)
+        endif()
+    else()
+        target_compile_options(cgmli_core PRIVATE
+            $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-Xcompiler=-O3>)
+        # Do not pass -mcpu=native to nvcc: cudafe++ on CUDA 12 + GCC 11 fails on
+        # ARMv8.2 arm_fp16.h builtins pulled in by Eigen 3.4. Pure CXX still uses -mcpu=native.
     endif()
     target_link_libraries(cgmli_core PRIVATE CUDA::cudart CUDA::cusolver CUDA::cublas)
 endif()
@@ -185,8 +229,15 @@ if(BUILD_TESTING)
             src/lidar/HierarchicalHashMap.cpp src/lidar/CudaHashMap.cu)
         target_link_libraries(cgmli_hash_voxel_cuda_reference_test PRIVATE cgmli_core CUDA::cudart)
         target_compile_definitions(cgmli_hash_voxel_cuda_reference_test PRIVATE CGMLI_ENABLE_CUDA_ORB)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+            set(CGMLI_REF_CUDA_ARCH "native")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+            set(CGMLI_REF_CUDA_ARCH "72;87")
+        else()
+            set(CGMLI_REF_CUDA_ARCH "61")
+        endif()
         foreach(t cgmli_lidar_cuda_reference_test cgmli_hash_voxel_cuda_reference_test)
-            set_target_properties(${t} PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 61)
+            set_target_properties(${t} PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES "${CGMLI_REF_CUDA_ARCH}")
             target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
         endforeach()
         add_test(NAME cgmli_lidar_cuda_reference COMMAND cgmli_lidar_cuda_reference_test)
