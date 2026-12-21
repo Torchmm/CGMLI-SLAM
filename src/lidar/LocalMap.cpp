@@ -149,40 +149,52 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
 // T_BS把IMU S送到机体B，所以在线T_BL换成T_SL=T_BS^-1·T_BL。
 // 去畸变积分用S系位姿，地图/后端用B系位姿；不要把这两套外参方向混用。
     const auto T_SL=calibration?imu_.T_BS.inverse()*reference.T_BL:parameters_.T_SL;
-    if(!deskew(frame,samples,imu_,T_SL,update.cloud,update.bootstrap?nullptr:&biasJacobians,
-        &timeMotion)) return std::nullopt;
-    if(update.debug) {
+    const auto populateDebugPoints=[&](const std::vector<Point>& cloud) {
+        if(!update.debug) return;
         auto& debug=*update.debug;
-        const size_t samplesToDraw=std::min<size_t>(maximumDisplayScanPoints,update.cloud.size());
+        const size_t samplesToDraw=std::min<size_t>(maximumDisplayScanPoints,cloud.size());
         debug.points.reserve(samplesToDraw);
         const auto T_WL=state.T_WB*reference.T_BL;
+        const double radiusSq=parameters_.map_radius_m*parameters_.map_radius_m;
         for(size_t i=0;i<samplesToDraw;++i) {
-            const Eigen::Vector3d p=xyz(update.cloud[i*update.cloud.size()/samplesToDraw]);
-            if(p.squaredNorm()<=parameters_.map_radius_m*parameters_.map_radius_m) debug.points.push_back((T_WL.q()*p+T_WL.r()).cast<float>());
+            const Eigen::Vector3d p=xyz(cloud[i*cloud.size()/samplesToDraw]);
+            if(p.squaredNorm()<=radiusSq) debug.points.push_back((T_WL.q()*p+T_WL.r()).cast<float>());
         }
-    }
-    if(update.cloud.size()>cloudBudget) {
-        const auto n=update.cloud.size();
-        for(size_t i=0;i<cloudBudget;++i) {
-            const auto from=i*n/cloudBudget;
-            update.cloud[i]=update.cloud[from];frame.raw[i]=frame.raw[from];timeMotion[i]=timeMotion[from];
-            if(!update.bootstrap) biasJacobians[i]=biasJacobians[from];
+    };
+    if(update.debug && !update.bootstrap && deskewBudget>cloudBudget && frame.raw.size()>cloudBudget) {
+        std::vector<Point> debugCloud;
+        if(!deskew(frame,samples,imu_,T_SL,debugCloud,nullptr,nullptr)) return std::nullopt;
+        populateDebugPoints(debugCloud);
+        const auto n=frame.raw.size();
+        for(size_t i=0;i<cloudBudget;++i) frame.raw[i]=frame.raw[i*n/cloudBudget];
+        frame.raw.resize(cloudBudget);
+        if(!deskew(frame,samples,imu_,T_SL,update.cloud,&biasJacobians,&timeMotion)) return std::nullopt;
+    } else {
+        if(frame.raw.size()>cloudBudget) {
+            const auto n=frame.raw.size();
+            for(size_t i=0;i<cloudBudget;++i) frame.raw[i]=frame.raw[i*n/cloudBudget];
+            frame.raw.resize(cloudBudget);
         }
-        update.cloud.resize(cloudBudget);frame.raw.resize(cloudBudget);timeMotion.resize(cloudBudget);
-        if(!update.bootstrap) biasJacobians.resize(cloudBudget);
+        if(!deskew(frame,samples,imu_,T_SL,update.cloud,update.bootstrap?nullptr:&biasJacobians,
+            &timeMotion)) return std::nullopt;
+        populateDebugPoints(update.cloud);
     }
 // 测量噪声先在原始射线方向建模，再经发射时姿态与外参转至锚点 L。
 // maximumRange/maximumDt 是后续入图时估算一次去畸变近似误差的保守尺度。
     const Eigen::Matrix3d R_BW=state.T_WB.q().conjugate().toRotationMatrix();
     const Eigen::Matrix3d R_LW=(state.T_WB*reference.T_BL).C().transpose();
     update.cloudCovariance.reserve(update.cloud.size());
+    double maxRangeSq=0.0;
+    int64_t maxTs=std::numeric_limits<int64_t>::min();
     for(size_t i=0;i<update.cloud.size();++i) {
         const auto raw=xyz(frame.raw[i]);
         const auto covariance=hashvoxel::measurementCovariance(pod(raw),matrixPod(R_LW*timeMotion[i].R_WS*T_SL.C()),options_);
         update.cloudCovariance.push_back(eigen(covariance).cast<float>());
-        update.maximumRange=std::max(update.maximumRange,raw.norm());
-        update.maximumDt=std::max(update.maximumDt,double(frame.raw[i].timestampNs+frame.offsetNs-int64_t(frame.anchor.time.toNSec()))*1e-9);
+        maxRangeSq=std::max(maxRangeSq,raw.squaredNorm());
+        maxTs=std::max(maxTs,frame.raw[i].timestampNs);
     }
+    update.maximumRange=std::max(update.maximumRange,std::sqrt(maxRangeSq));
+    if(!frame.raw.empty()) update.maximumDt=std::max(update.maximumDt,double(maxTs+frame.offsetNs-int64_t(frame.anchor.time.toNSec()))*1e-9);
 
 // 标定缓存把发射时IMU姿态先换成发射时B轴，再相对锚点B存储；速度导数也转到锚点B。
 // 这些都是每点一阶运动，后续标定变化不触发新的IMU积分。
@@ -208,8 +220,10 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
     // Sample across the whole scan to build a pool larger than the solver budget.
     const size_t stride=std::max<size_t>(1,update.cloud.size()/(4*budget));
     struct KeyHash {size_t operator()(hashvoxel::Key key) const {return size_t(hashvoxel::hash(key));}};
+    const size_t expectedQueries=(update.cloud.size()+stride-1)/stride;
     std::unordered_map<hashvoxel::Key,size_t,KeyHash> byPlane;
     std::vector<Candidate> unique;
+    byPlane.reserve(expectedQueries); unique.reserve(expectedQueries);
     const auto recordAssociation=[&](const Candidate& candidate,std::optional<size_t> index) {
         if(!update.debug) return;
         const auto& plane=candidate.plane;
@@ -219,12 +233,15 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
     };
     std::vector<hashvoxel::Query> queries;
     std::vector<size_t> queryIndices;
+    queries.reserve(expectedQueries); queryIndices.reserve(expectedQueries);
     const Eigen::Matrix3d R_WL=(state.T_WB*reference.T_BL).C();
+    const double mapRadiusSq=parameters_.map_radius_m*parameters_.map_radius_m;
 // 在当前种子位姿将锚点L点变到W，再把同索引协方差旋到W。
 // 排除半米内、地图半径外以及超大/非有限坐标；原始射线量程单独提供给距离相关搜索半径。
     for(size_t i=0;i<update.cloud.size();i+=stride) {
         const Eigen::Vector3d local=xyz(update.cloud[i]);
-        if(local.squaredNorm()>parameters_.map_radius_m*parameters_.map_radius_m || local.squaredNorm()<0.25) continue;
+        const double localNormSq=local.squaredNorm();
+        if(localNormSq>mapRadiusSq || localNormSq<0.25) continue;
         const Eigen::Vector3d world=state.T_WB.q()*(reference.T_BL.q()*local+reference.T_BL.r())+state.T_WB.r();
         if(!world.allFinite()||world.cwiseAbs().maxCoeff()>1e6) continue;
         queries.push_back({pod(world),matrixPod(R_WL*update.cloudCovariance[i].cast<double>()*R_WL.transpose()),xyz(frame.raw[i]).norm()});queryIndices.push_back(i);
@@ -339,10 +356,11 @@ PendingMapCommit LocalMap::pending(MapUpdate&& u,const backend::StateEstimate& a
 // 按接受解重算残差，未通过后验NIS者保留零informationRow占位，维持与原匹配/因子顺序对齐。
 // 幸存者的杠杆项先剥离显式速度、重力，再生成白化位姿信息行，供退休时元数据检查。
     for(const auto& m:u.matches) {
-        const auto r=m.residual(accepted.T_WB,accepted.speedBias,calibration,&accepted.gravityDirection);
+        const auto point=m.worldPoint(accepted.T_WB,accepted.speedBias,calibration,&accepted.gravityDirection);
+        const double r=m.invSigma*m.normal.dot(point-m.center);
         Eigen::Matrix<double,6,1> row=Eigen::Matrix<double,6,1>::Zero();
         if(std::isfinite(r)&&r*r<=parameters_.nis_threshold) {
-            ++p.survivors;const auto point=m.worldPoint(accepted.T_WB,accepted.speedBias,calibration,&accepted.gravityDirection);
+            ++p.survivors;
             const double dt=m.dt+(m.calibrationMotion&&calibration?calibration->offsetSeconds-m.calibrationMotion->referenceOffset:0);
             Eigen::Vector3d lever=point-accepted.T_WB.r()-accepted.speedBias.head<3>()*dt;lever+=0.5*m.gravity*dt*dt*accepted.gravityDirection;
             row<<m.normal,lever.cross(m.normal);row*=m.invSigma;

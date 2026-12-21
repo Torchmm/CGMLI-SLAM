@@ -8,6 +8,7 @@
 #include "FixedLagBackend.hpp"
 #include "GravityDirection.hpp"
 #include "BackendFactors.hpp"
+#include "WindowVisualFactor.hpp"
 #include <factor/BodyImuFactor.hpp>
 #include <Eigen/Cholesky>
 #include <cmath>
@@ -18,6 +19,8 @@
 #include <iomanip>
 #include <sstream>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <glog/logging.h>
 #include <visual/MultiFrame.hpp>
 
@@ -33,12 +36,32 @@ SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int t
     }
     // 局部 refine 在图副本上运行，只将最新 pose/speedBias 的被接受数值写回；
     // 历史状态已发布时拒绝进入，避免前端覆盖读者已见到的估计。
-    auto graph=window_.graph_;
-    for(auto& item:graph.blocks) item.second.constant=
-        item.first!=BlockKey::pose(id) && item.first!=BlockKey::speedBias(id);
-    // Do not discard visual measurements at an inaccurate prediction. The
-    // frontend explicitly removes four-pixel outliers after this local solve.
-    for(auto& item:graph.factors) item.second.nisThreshold=std::numeric_limits<double>::infinity();
+    const BlockKey poseKey = BlockKey::pose(id), sbKey = BlockKey::speedBias(id);
+    const auto isFree = [&](BlockKey key) { return key == poseKey || key == sbKey; };
+    const auto touches = [&](const auto& keys) {
+        return std::any_of(keys.begin(), keys.end(), isFree);
+    };
+    BackendGraph graph;
+    const auto addBlocks = [&](const auto& keys) {
+        for (auto key : keys) {
+            auto [entry, inserted] = graph.blocks.try_emplace(key, window_.graph_.blocks.at(key));
+            if (inserted) entry->second.constant = !isFree(key);
+        }
+    };
+    addBlocks(std::array<BlockKey, 2>{poseKey, sbKey});
+    for (const auto& item : window_.graph_.factors) {
+        if (!item.second.participates() || !touches(item.second.keys)) continue;
+        auto copy = item.second;
+        // Do not discard visual measurements at an inaccurate prediction. The
+        // frontend explicitly removes four-pixel outliers after this local solve.
+        copy.nisThreshold = std::numeric_limits<double>::infinity();
+        graph.factors.emplace(item.first, std::move(copy));
+        addBlocks(item.second.keys);
+    }
+    if (window_.graph_.prior && touches(window_.graph_.prior->keys())) {
+        graph.prior = window_.graph_.prior;
+        addBlocks(graph.prior->keys());
+    }
     if(!initialized) {
         auto reference=graph.blocks.at(BlockKey::pose(id));
         auto pose=blockPose(reference);pose.set(window_.estimate(window_.order_.front())->T_WB.r(),pose.q());
@@ -209,10 +232,44 @@ std::shared_ptr<const BackendSnapshot> FixedLagBackend::makeSnapshot(uint64_t re
     if(gravity!=window_.graph().blocks.end()) {snapshot->estimatesGravityDirection=true;snapshot->gravityDirection=gravity->second.value;}
     for (auto id:window_.order()) snapshot->states.push_back(*window_.estimate(id));
     for (const auto& p:window_.graph().blocks) if (p.first.isCalibration()) snapshot->calibration.emplace(p.first,p.second.value);
+    std::unordered_map<uint64_t, std::vector<kinematics::Transformation>> camPoseCache;
+    camPoseCache.reserve(window_.order().size() + 4);
+    const auto& graphRef = window_.graph();
+    const auto tdIt = graphRef.blocks.find({BlockKind::CameraTimeOffset, 0});
+    const bool hasTd = tdIt != graphRef.blocks.end();
+    const double tdVal = hasTd ? tdIt->second.value[0] : 0.0;
+    snapshot->landmarks.reserve(window_.landmarks().landmarks().size());
     for(const auto& item:window_.landmarks().landmarks()) {
-        auto estimate=window_.landmark(item.first);
-        if(!estimate) throw std::runtime_error("failed to export a managed landmark");
-        snapshot->landmarks.push_back(std::move(*estimate));
+        LandmarkEstimate estimate;
+        estimate.metadata = item.second;
+        if (item.second.initialized) {
+            const auto block = graphRef.blocks.find({BlockKind::Landmark, item.first.value()});
+            if (block == graphRef.blocks.end() || block->second.value.size() != 1 || block->second.value[0] <= 0)
+                throw std::runtime_error("failed to export a managed landmark");
+            auto& camVec = camPoseCache[item.second.anchor.frameId];
+            if (item.second.anchor.cameraIndex >= camVec.size()) {
+                const size_t oldSz = camVec.size();
+                camVec.resize(item.second.anchor.cameraIndex + 1);
+                for (size_t c = oldSz; c < camVec.size(); ++c) {
+                    std::string err;
+                    if (!window_.frames().cameraPose(graphRef, StateId(item.second.anchor.frameId), c, camVec[c], err))
+                        throw std::runtime_error("failed to export a managed landmark");
+                }
+            }
+            const auto* anchorObs = window_.landmarks().find(item.second.anchor);
+            if (!anchorObs) throw std::runtime_error("failed to export a managed landmark");
+            const double dt = anchorObs->referenceTimeOffset - (hasTd ? tdVal : anchorObs->referenceTimeOffset);
+            const Eigen::Vector3d direction = timeBearing(item.second.anchorBearing, anchorObs->bearingVelocity, dt);
+            const Eigen::Vector3d pt = camVec[item.second.anchor.cameraIndex].C() * (direction / block->second.value[0])
+                + camVec[item.second.anchor.cameraIndex].r();
+            if (!pt.allFinite()) throw std::runtime_error("failed to export a managed landmark");
+            estimate.pointWorld = pt;
+            estimate.inverseDepth = block->second.value[0];
+        }
+        const auto& keys = window_.landmarks().ofLandmark(item.first);
+        estimate.observations.reserve(keys.size());
+        for (const auto& key : keys) estimate.observations.push_back(*window_.landmarks().find(key));
+        snapshot->landmarks.push_back(std::move(estimate));
     }
     if (!window_.order().empty()) {
         const auto& e=window_.epochs().at(window_.order().back());
@@ -511,13 +568,17 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
             const auto selected=policy.value_or(window_.choosePolicy());
             const auto id=selected==MarginalizationPolicy::MARGIN_OLD?window_.order().front():window_.order()[window_.size()-2];
             retired=window_.estimate(id); // Final accepted values, before erasing buffers.
-            for(const auto& item:window_.landmarks().landmarks()) if(item.second.anchor.frameId==id.value()) {
-                const auto point=window_.landmark(item.first);
-                if(!point || !point->pointWorld) continue;
-                uint64_t latest=0;
-                for(const auto& observation:point->observations) latest=std::max(latest,observation.key.frameId);
-                const auto& p=*point->pointWorld;
-                outgoingVisual.emplace(item.first,MapPoint(item.first.value(),Eigen::Vector4d(p.x(),p.y(),p.z(),1),item.second.quality,latest));
+            std::unordered_set<uint64_t> seenOutgoing;
+            for (const auto& key : window_.landmarks().inFrame(id)) {
+                const auto* obs = window_.landmarks().find(key);
+                if (!obs || !seenOutgoing.insert(obs->landmark.value()).second) continue;
+                const auto* meta = window_.landmarks().find(obs->landmark);
+                if (!meta || !meta->initialized || meta->anchor.frameId != id.value()) continue;
+                Eigen::Vector3d p;
+                if (!window_.landmarkPoint(obs->landmark, p)) continue;
+                const auto& lmKeys = window_.landmarks().ofLandmark(obs->landmark);
+                const uint64_t latest = lmKeys.empty() ? 0 : lmKeys.back().frameId;
+                outgoingVisual.emplace(obs->landmark,MapPoint(obs->landmark.value(),Eigen::Vector4d(p.x(),p.y(),p.z(),1),meta->quality,latest));
             }
             const auto marginalizationStarted=std::chrono::steady_clock::now();
             out.outgoingMs=std::chrono::duration<double,std::milli>(marginalizationStarted-outgoingStarted).count();

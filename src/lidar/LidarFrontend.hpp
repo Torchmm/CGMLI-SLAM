@@ -79,7 +79,8 @@ private:
 // ring_ 按原始雷达时间排序；gaps_ 记录扫描间缺测区间。watermark_ 是已到达的时间尾部，
 // lastHeader_ 检查扫描头严格递增，lostBefore_ 记录容量溢出等造成的不可恢复前缀。
 // consumedBefore_ 阻止迟到点回流；所有这些成员及统计在同一互斥量下访问。
-    std::deque<Point> ring_;
+    std::vector<Point> ring_;
+    size_t ringHead_=0;
     std::deque<std::pair<int64_t,int64_t>> gaps_;
     std::optional<int64_t> lastHeader_, watermark_, lostBefore_;
     int64_t consumedBefore_=0;

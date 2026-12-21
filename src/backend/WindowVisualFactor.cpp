@@ -479,7 +479,6 @@ public:
             }
         }
         if(!ba.allFinite() || !bb.allFinite()) return false;
-        const Eigen::Vector3d local=Rca_*(ba/rho)+tca_;
         Eigen::Matrix3d Ra,Rb,Re,W,cameraRotation;
         Eigen::Vector3d body,observer,rotatedBody,relativeWorld,te,pc;
         // 同帧不同相机观测中，共用的 T_WB 和 T_BR 抵消，只保留 rig 内相机几何。
@@ -487,6 +486,7 @@ public:
         if(observerPose_==0) {
             // Rig-only stereo: common T_WB and T_BR cancel algebraically. Avoid
             // constructing seven normalized/cached SE3 objects per observation.
+            const Eigen::Vector3d local=Rca_*(ba/rho)+tca_;
             pc=Rcb_.transpose()*(local-tcb_);
             if(derivatives) cameraRotation=Rcb_.transpose()*Rca_;
         } else {
@@ -494,6 +494,7 @@ public:
             // Pair entries are immutable for the complete Ceres worker phase.
             const bool poseDerivatives=derivatives && (jacobians[0] || jacobians[observerPose_] || jacobians[extrinsic_]);
             if(!pair || poseDerivatives) {
+                const Eigen::Vector3d local=Rca_*(ba/rho)+tca_;
                 Ra=cache?(*cache)[0]->rotation:Eigen::Map<const Eigen::Quaterniond>(x[0]+3).normalized().toRotationMatrix();
                 Rb=cache?(*cache)[observerPose_]->rotation:Eigen::Map<const Eigen::Quaterniond>(x[observerPose_]+3).normalized().toRotationMatrix();
                 Re=cache?(*cache)[extrinsic_]->rotation:Eigen::Map<const Eigen::Quaterniond>(x[extrinsic_]+3).normalized().toRotationMatrix();

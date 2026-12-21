@@ -474,9 +474,18 @@ namespace cgmli {
             const auto quantiles=[](ResidualStatisticsArray* target,std::array<std::vector<double>,5>& samples) {
                 if(!target) return;
                 for(size_t i=0;i<samples.size();++i) if(!samples[i].empty()) {
-                    auto& values=samples[i]; std::sort(values.begin(),values.end());
-                    (*target)[i].medianNis=values[values.size()/2];
-                    (*target)[i].p95Nis=values[size_t(std::ceil(0.95*values.size()))-1];
+                    auto& values=samples[i];
+                    const size_t medIdx = values.size()/2;
+                    const size_t p95Idx = size_t(std::ceil(0.95*values.size()))-1;
+                    std::nth_element(values.begin(), values.begin()+medIdx, values.end());
+                    (*target)[i].medianNis = values[medIdx];
+                    if (p95Idx != medIdx) {
+                        if (p95Idx > medIdx)
+                            std::nth_element(values.begin()+medIdx+1, values.begin()+p95Idx, values.end());
+                        else
+                            std::nth_element(values.begin(), values.begin()+p95Idx, values.begin()+medIdx);
+                    }
+                    (*target)[i].p95Nis = values[p95Idx];
                 }
             };
             quantiles(evaluated,allEnergies); quantiles(admitted,admittedEnergies);

@@ -56,10 +56,12 @@ ImuError::ImuError(const cgmli::ImuMeasurementDeque & imuMeasurements,
                      "Last IMU measurement included in ImuError is not new enough!"
                          << t_1 << " !<= " << imuMeasurements.back().timeStamp)
 
-  // derivatives of covariance matrix w.r.t. sigmas
-  dPdsigma_.resize(4);
-  for(size_t j=0; j<4; ++j) {
-    dPdsigma_.at(j).setZero();
+  // derivatives of covariance matrix w.r.t. sigmas (populated lazily if needed)
+  if (computeSigmaSensitivity_) {
+    dPdsigma_.resize(4);
+    for(size_t j=0; j<4; ++j) {
+      dPdsigma_.at(j).setZero();
+    }
   }
 }
 
@@ -100,6 +102,7 @@ int ImuError::append(const cgmli::kinematics::Transformation& /*T_WS*/,
 
   bool hasStarted = false;
   int i = 0;
+  Eigen::Matrix3d C = Delta_q_.toRotationMatrix();
   for (cgmli::ImuMeasurementDeque::const_iterator it = imuMeasurements.begin();
       (it + 1) != imuMeasurements.end(); ++it) {
 
@@ -171,64 +174,80 @@ int ImuError::append(const cgmli::kinematics::Transformation& /*T_WS*/,
     dq.w() = cos_theta_half;
     Eigen::Quaterniond Delta_q_1 = Delta_q_ * dq;
     // rotation matrix integral:
-    const Eigen::Matrix3d C = Delta_q_.toRotationMatrix();
     const Eigen::Matrix3d C_1 = Delta_q_1.toRotationMatrix();
     const Eigen::Vector3d acc_S_true = (0.5 * (acc_S_0 + acc_S_1)
         - speedAndBiases.segment < 3 > (6));
-    const Eigen::Matrix3d C_integral_1 = C_integral_ + 0.5 * (C + C_1) * dt;
+    const Eigen::Matrix3d C_sum = C + C_1;
+    const Eigen::Matrix3d C_integral_1 = C_integral_ + 0.5 * C_sum * dt;
     const Eigen::Vector3d acc_integral_1 = acc_integral_
-        + 0.5 * (C + C_1) * acc_S_true * dt;
+        + 0.5 * C_sum * acc_S_true * dt;
     // rotation matrix double integral:
-    C_doubleintegral_ += C_integral_ * dt + 0.25 * (C + C_1) * dt * dt;
+    C_doubleintegral_ += C_integral_ * dt + 0.25 * C_sum * dt * dt;
     acc_doubleintegral_ += acc_integral_ * dt
-        + 0.25 * (C + C_1) * acc_S_true * dt * dt;
+        + 0.25 * C_sum * acc_S_true * dt * dt;
 
     // Jacobian parts
-    dalpha_db_g_ += C_1 * cgmli::kinematics::rightJacobian(omega_S_true * dt) * dt;
-    const Eigen::Matrix3d cross_1 = dq.inverse().toRotationMatrix() * cross_
-        + cgmli::kinematics::rightJacobian(omega_S_true * dt) * dt;
+    const Eigen::Matrix3d Jr_dt = cgmli::kinematics::rightJacobian(omega_S_true * dt) * dt;
+    dalpha_db_g_ += C_1 * Jr_dt;
+    const Eigen::Matrix3d cross_1 = dq.inverse().toRotationMatrix() * cross_ + Jr_dt;
     const Eigen::Matrix3d acc_S_x = cgmli::kinematics::crossMx(acc_S_true);
-    Eigen::Matrix3d dv_db_g_1 = dv_db_g_
-        + 0.5 * dt * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
-    dp_db_g_ += dt * dv_db_g_
-        + 0.25 * dt * dt * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
+    const Eigen::Matrix3d acc_cross = C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1;
+    Eigen::Matrix3d dv_db_g_1 = dv_db_g_ + 0.5 * dt * acc_cross;
+    dp_db_g_ += dt * dv_db_g_ + 0.25 * dt * dt * acc_cross;
 
     // covariance propagation
     Eigen::Matrix<double, 15, 15> F_delta =
         Eigen::Matrix<double, 15, 15>::Identity();
     // transform
     F_delta.block<3, 3>(0, 3) = -cgmli::kinematics::crossMx(
-        acc_integral_ * dt + 0.25 * (C + C_1) * acc_S_true * dt * dt);
+        acc_integral_ * dt + 0.25 * C_sum * acc_S_true * dt * dt);
     F_delta.block<3, 3>(0, 6) = Eigen::Matrix3d::Identity() * dt;
-    F_delta.block<3, 3>(0, 9) = dt * dv_db_g_
-        + 0.25 * dt * dt * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
-    F_delta.block<3, 3>(0, 12) = -C_integral_ * dt
-        + 0.25 * (C + C_1) * dt * dt;
+    F_delta.block<3, 3>(0, 9) = dt * dv_db_g_ + 0.25 * dt * dt * acc_cross;
+    F_delta.block<3, 3>(0, 12) = -C_integral_ * dt + 0.25 * C_sum * dt * dt;
     F_delta.block<3, 3>(3, 9) = -dt * C_1;
     F_delta.block<3, 3>(6, 3) = -cgmli::kinematics::crossMx(
-        0.5 * (C + C_1) * acc_S_true * dt);
-    F_delta.block<3, 3>(6, 9) = 0.5 * dt
-        * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
-    F_delta.block<3, 3>(6, 12) = -0.5 * (C + C_1) * dt;
+        0.5 * C_sum * acc_S_true * dt);
+    F_delta.block<3, 3>(6, 9) = 0.5 * dt * acc_cross;
+    F_delta.block<3, 3>(6, 12) = -0.5 * C_sum * dt;
 
-    // Q = K * sigma_sq
-    Eigen::Matrix<double,15,15> K0 = Eigen::Matrix<double,15,15>::Zero();
-    Eigen::Matrix<double,15,15> K1 = Eigen::Matrix<double,15,15>::Zero();
-    Eigen::Matrix<double,15,15> K2 = Eigen::Matrix<double,15,15>::Zero();
-    Eigen::Matrix<double,15,15> K3 = Eigen::Matrix<double,15,15>::Zero();
-    K0.block<3,3>(3,3) = gyr_sat_mult*dt * Eigen::Matrix3d::Identity();
-    K1.block<3,3>(0,0) = 0.5 * dt*dt*dt * acc_sat_mult*acc_sat_mult*acc_sat_mult
-        * Eigen::Matrix3d::Identity();
-    K1.block<3,3>(6,6) = acc_sat_mult*dt* Eigen::Matrix3d::Identity();
-    K2.block<3,3>(9,9) = dt * Eigen::Matrix3d::Identity();
-    K3.block<3,3>(12,12) = dt * Eigen::Matrix3d::Identity();
-    dPdsigma_.at(0) = F_delta*dPdsigma_.at(0)*F_delta.transpose() + K0;
-    dPdsigma_.at(1) = F_delta*dPdsigma_.at(1)*F_delta.transpose() + K1;
-    dPdsigma_.at(2) = F_delta*dPdsigma_.at(2)*F_delta.transpose() + K2;
-    dPdsigma_.at(3) = F_delta*dPdsigma_.at(3)*F_delta.transpose() + K3;
+    if (computeSigmaSensitivity_ && dPdsigma_.size() == 4) {
+      Eigen::Matrix<double,15,15> K0 = Eigen::Matrix<double,15,15>::Zero();
+      Eigen::Matrix<double,15,15> K1 = Eigen::Matrix<double,15,15>::Zero();
+      Eigen::Matrix<double,15,15> K2 = Eigen::Matrix<double,15,15>::Zero();
+      Eigen::Matrix<double,15,15> K3 = Eigen::Matrix<double,15,15>::Zero();
+      K0.block<3,3>(3,3) = gyr_sat_mult*dt * Eigen::Matrix3d::Identity();
+      K1.block<3,3>(0,0) = 0.5 * dt*dt*dt * acc_sat_mult*acc_sat_mult*acc_sat_mult
+          * Eigen::Matrix3d::Identity();
+      K1.block<3,3>(6,6) = acc_sat_mult*dt* Eigen::Matrix3d::Identity();
+      K2.block<3,3>(9,9) = dt * Eigen::Matrix3d::Identity();
+      K3.block<3,3>(12,12) = dt * Eigen::Matrix3d::Identity();
+      dPdsigma_.at(0) = F_delta*dPdsigma_.at(0)*F_delta.transpose() + K0;
+      dPdsigma_.at(1) = F_delta*dPdsigma_.at(1)*F_delta.transpose() + K1;
+      dPdsigma_.at(2) = F_delta*dPdsigma_.at(2)*F_delta.transpose() + K2;
+      dPdsigma_.at(3) = F_delta*dPdsigma_.at(3)*F_delta.transpose() + K3;
+    } else {
+      P_delta_ = (F_delta * P_delta_ * F_delta.transpose()).eval();
+      const double sg2 = imuParameters_.sigma_g_c * imuParameters_.sigma_g_c;
+      const double sa2 = imuParameters_.sigma_a_c * imuParameters_.sigma_a_c;
+      const double sgw2 = imuParameters_.sigma_gw_c * imuParameters_.sigma_gw_c;
+      const double saw2 = imuParameters_.sigma_aw_c * imuParameters_.sigma_aw_c;
+      const double q0 = 0.5 * dt * dt * dt * acc_sat_mult * acc_sat_mult * acc_sat_mult * sa2;
+      const double q3 = gyr_sat_mult * dt * sg2;
+      const double q6 = acc_sat_mult * dt * sa2;
+      const double q9 = dt * sgw2;
+      const double q12 = dt * saw2;
+      for (int k = 0; k < 3; ++k) {
+        P_delta_(k, k) += q0;
+        P_delta_(3 + k, 3 + k) += q3;
+        P_delta_(6 + k, 6 + k) += q6;
+        P_delta_(9 + k, 9 + k) += q9;
+        P_delta_(12 + k, 12 + k) += q12;
+      }
+    }
 
     // memory shift
     Delta_q_ = Delta_q_1;
+    C = C_1;
     C_integral_ = C_integral_1;
     acc_integral_ = acc_integral_1;
     cross_ = cross_1;
@@ -244,15 +263,17 @@ int ImuError::append(const cgmli::kinematics::Transformation& /*T_WS*/,
 
   // get the weighting:
   // enforce symmetric
-  for(size_t j=0; j<4; ++j) {
-    dPdsigma_.at(j) = 0.5 * dPdsigma_.at(j) + 0.5 * dPdsigma_.at(j).transpose().eval();
+  if (computeSigmaSensitivity_ && dPdsigma_.size() == 4) {
+    for(size_t j=0; j<4; ++j) {
+      dPdsigma_.at(j) = 0.5 * dPdsigma_.at(j) + 0.5 * dPdsigma_.at(j).transpose().eval();
+    }
+    P_delta_ = dPdsigma_.at(0)*imuParameters_.sigma_g_c*imuParameters_.sigma_g_c;
+    P_delta_ += dPdsigma_.at(1)*imuParameters_.sigma_a_c*imuParameters_.sigma_a_c;
+    P_delta_ += dPdsigma_.at(2)*imuParameters_.sigma_gw_c*imuParameters_.sigma_gw_c;
+    P_delta_ += dPdsigma_.at(3)*imuParameters_.sigma_aw_c*imuParameters_.sigma_aw_c;
+  } else {
+    P_delta_ = 0.5 * P_delta_ + 0.5 * P_delta_.transpose().eval();
   }
-  // 协方差由四类连续时间噪声强度的平方加权组成：陀螺/加计白噪声及两种偏置随机游走。
-  // 随后求逆平方根形成白化矩阵；残差平方范数才对应完整相关协方差下的马氏距离。
-  P_delta_ = dPdsigma_.at(0)*imuParameters_.sigma_g_c*imuParameters_.sigma_g_c;
-  P_delta_ += dPdsigma_.at(1)*imuParameters_.sigma_a_c*imuParameters_.sigma_a_c;
-  P_delta_ += dPdsigma_.at(2)*imuParameters_.sigma_gw_c*imuParameters_.sigma_gw_c;
-  P_delta_ += dPdsigma_.at(3)*imuParameters_.sigma_aw_c*imuParameters_.sigma_aw_c;
 
   // calculate inverse and sqrt
   PseudoInverse::symmSqrtU(P_delta_, squareRootInformation_);
@@ -300,13 +321,18 @@ int ImuError::redoPreintegration(const cgmli::kinematics::Transformation& /*T_WS
   P_delta_ = Eigen::Matrix<double, 15, 15>::Zero();
 
   // derivatives of covariance matrix w.r.t. sigmas
-  dPdsigma_.resize(4);
-  for(size_t j=0; j<4; ++j) {
-    dPdsigma_.at(j).setZero();
+  if (computeSigmaSensitivity_) {
+    dPdsigma_.resize(4);
+    for(size_t j=0; j<4; ++j) {
+      dPdsigma_.at(j).setZero();
+    }
+  } else {
+    dPdsigma_.clear();
   }
 
   bool hasStarted = false;
   int i = 0;
+  Eigen::Matrix3d C = Delta_q_.toRotationMatrix();
   for (cgmli::ImuMeasurementDeque::const_iterator it = imuMeasurements_.begin();
       (it + 1) != imuMeasurements_.end(); ++it) {
 
@@ -378,69 +404,80 @@ int ImuError::redoPreintegration(const cgmli::kinematics::Transformation& /*T_WS
     dq.w() = cos_theta_half;
     Eigen::Quaterniond Delta_q_1 = Delta_q_ * dq;
     // rotation matrix integral:
-    const Eigen::Matrix3d C = Delta_q_.toRotationMatrix();
     const Eigen::Matrix3d C_1 = Delta_q_1.toRotationMatrix();
     const Eigen::Vector3d acc_S_true = (0.5 * (acc_S_0 + acc_S_1)
         - speedAndBiases.segment < 3 > (6));
-    const Eigen::Matrix3d C_integral_1 = C_integral_ + 0.5 * (C + C_1) * dt;
+    const Eigen::Matrix3d C_sum = C + C_1;
+    const Eigen::Matrix3d C_integral_1 = C_integral_ + 0.5 * C_sum * dt;
     const Eigen::Vector3d acc_integral_1 = acc_integral_
-        + 0.5 * (C + C_1) * acc_S_true * dt;
+        + 0.5 * C_sum * acc_S_true * dt;
     // rotation matrix double integral:
-    C_doubleintegral_ += C_integral_ * dt + 0.25 * (C + C_1) * dt * dt;
+    C_doubleintegral_ += C_integral_ * dt + 0.25 * C_sum * dt * dt;
     acc_doubleintegral_ += acc_integral_ * dt
-        + 0.25 * (C + C_1) * acc_S_true * dt * dt;
+        + 0.25 * C_sum * acc_S_true * dt * dt;
 
     // Jacobian parts
-    dalpha_db_g_ += C_1 * cgmli::kinematics::rightJacobian(omega_S_true * dt) * dt;
-    const Eigen::Matrix3d cross_1 = dq.inverse().toRotationMatrix() * cross_
-        + cgmli::kinematics::rightJacobian(omega_S_true * dt) * dt;
+    const Eigen::Matrix3d Jr_dt = cgmli::kinematics::rightJacobian(omega_S_true * dt) * dt;
+    dalpha_db_g_ += C_1 * Jr_dt;
+    const Eigen::Matrix3d cross_1 = dq.inverse().toRotationMatrix() * cross_ + Jr_dt;
     const Eigen::Matrix3d acc_S_x = cgmli::kinematics::crossMx(acc_S_true);
-    Eigen::Matrix3d dv_db_g_1 = dv_db_g_
-        + 0.5 * dt * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
-    dp_db_g_ += dt * dv_db_g_
-        + 0.25 * dt * dt * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
+    const Eigen::Matrix3d acc_cross = C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1;
+    Eigen::Matrix3d dv_db_g_1 = dv_db_g_ + 0.5 * dt * acc_cross;
+    dp_db_g_ += dt * dv_db_g_ + 0.25 * dt * dt * acc_cross;
 
     // covariance propagation
     Eigen::Matrix<double, 15, 15> F_delta =
         Eigen::Matrix<double, 15, 15>::Identity();
     // transform
     F_delta.block<3, 3>(0, 3) = -cgmli::kinematics::crossMx(
-        acc_integral_ * dt + 0.25 * (C + C_1) * acc_S_true * dt * dt);
+        acc_integral_ * dt + 0.25 * C_sum * acc_S_true * dt * dt);
     F_delta.block<3, 3>(0, 6) = Eigen::Matrix3d::Identity() * dt;
-    F_delta.block<3, 3>(0, 9) = dt * dv_db_g_
-        + 0.25 * dt * dt * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
-    F_delta.block<3, 3>(0, 12) = -C_integral_ * dt
-        + 0.25 * (C + C_1) * dt * dt;
+    F_delta.block<3, 3>(0, 9) = dt * dv_db_g_ + 0.25 * dt * dt * acc_cross;
+    F_delta.block<3, 3>(0, 12) = -C_integral_ * dt + 0.25 * C_sum * dt * dt;
     F_delta.block<3, 3>(3, 9) = -dt * C_1;
     F_delta.block<3, 3>(6, 3) = -cgmli::kinematics::crossMx(
-        0.5 * (C + C_1) * acc_S_true * dt);
-    F_delta.block<3, 3>(6, 9) = 0.5 * dt
-        * (C * acc_S_x * cross_ + C_1 * acc_S_x * cross_1);
-    F_delta.block<3, 3>(6, 12) = -0.5 * (C + C_1) * dt;
+        0.5 * C_sum * acc_S_true * dt);
+    F_delta.block<3, 3>(6, 9) = 0.5 * dt * acc_cross;
+    F_delta.block<3, 3>(6, 12) = -0.5 * C_sum * dt;
 
-    // Q = K * sigma_sq
-    Eigen::Matrix<double,15,15> K0 = Eigen::Matrix<double,15,15>::Zero();
-    Eigen::Matrix<double,15,15> K1 = Eigen::Matrix<double,15,15>::Zero();
-    Eigen::Matrix<double,15,15> K2 = Eigen::Matrix<double,15,15>::Zero();
-    Eigen::Matrix<double,15,15> K3 = Eigen::Matrix<double,15,15>::Zero();
-    K0.block<3,3>(3,3) = gyr_sat_mult*dt * Eigen::Matrix3d::Identity();
-    K1.block<3,3>(0,0) = 0.5 * dt*dt*dt * acc_sat_mult*acc_sat_mult*acc_sat_mult
-        * Eigen::Matrix3d::Identity();
-    K1.block<3,3>(6,6) = acc_sat_mult*dt* Eigen::Matrix3d::Identity();
-    K2.block<3,3>(9,9) = dt * Eigen::Matrix3d::Identity();
-    K3.block<3,3>(12,12) = dt * Eigen::Matrix3d::Identity();
-    dPdsigma_.at(0) = F_delta*dPdsigma_.at(0)*F_delta.transpose() + K0;
-    dPdsigma_.at(1) = F_delta*dPdsigma_.at(1)*F_delta.transpose() + K1;
-    dPdsigma_.at(2) = F_delta*dPdsigma_.at(2)*F_delta.transpose() + K2;
-    dPdsigma_.at(3) = F_delta*dPdsigma_.at(3)*F_delta.transpose() + K3;
-
-    //P_delta_ = F_delta * P_delta_ * F_delta.transpose();
-    // add noise. Note that transformations with rotation matrices can be ignored, since the noise
-    // is isotropic.
-    //F_tot = F_delta*F_tot;
+    if (computeSigmaSensitivity_ && dPdsigma_.size() == 4) {
+      Eigen::Matrix<double,15,15> K0 = Eigen::Matrix<double,15,15>::Zero();
+      Eigen::Matrix<double,15,15> K1 = Eigen::Matrix<double,15,15>::Zero();
+      Eigen::Matrix<double,15,15> K2 = Eigen::Matrix<double,15,15>::Zero();
+      Eigen::Matrix<double,15,15> K3 = Eigen::Matrix<double,15,15>::Zero();
+      K0.block<3,3>(3,3) = gyr_sat_mult*dt * Eigen::Matrix3d::Identity();
+      K1.block<3,3>(0,0) = 0.5 * dt*dt*dt * acc_sat_mult*acc_sat_mult*acc_sat_mult
+          * Eigen::Matrix3d::Identity();
+      K1.block<3,3>(6,6) = acc_sat_mult*dt* Eigen::Matrix3d::Identity();
+      K2.block<3,3>(9,9) = dt * Eigen::Matrix3d::Identity();
+      K3.block<3,3>(12,12) = dt * Eigen::Matrix3d::Identity();
+      dPdsigma_.at(0) = F_delta*dPdsigma_.at(0)*F_delta.transpose() + K0;
+      dPdsigma_.at(1) = F_delta*dPdsigma_.at(1)*F_delta.transpose() + K1;
+      dPdsigma_.at(2) = F_delta*dPdsigma_.at(2)*F_delta.transpose() + K2;
+      dPdsigma_.at(3) = F_delta*dPdsigma_.at(3)*F_delta.transpose() + K3;
+    } else {
+      P_delta_ = (F_delta * P_delta_ * F_delta.transpose()).eval();
+      const double sg2 = imuParameters_.sigma_g_c * imuParameters_.sigma_g_c;
+      const double sa2 = imuParameters_.sigma_a_c * imuParameters_.sigma_a_c;
+      const double sgw2 = imuParameters_.sigma_gw_c * imuParameters_.sigma_gw_c;
+      const double saw2 = imuParameters_.sigma_aw_c * imuParameters_.sigma_aw_c;
+      const double q0 = 0.5 * dt * dt * dt * acc_sat_mult * acc_sat_mult * acc_sat_mult * sa2;
+      const double q3 = gyr_sat_mult * dt * sg2;
+      const double q6 = acc_sat_mult * dt * sa2;
+      const double q9 = dt * sgw2;
+      const double q12 = dt * saw2;
+      for (int k = 0; k < 3; ++k) {
+        P_delta_(k, k) += q0;
+        P_delta_(3 + k, 3 + k) += q3;
+        P_delta_(6 + k, 6 + k) += q6;
+        P_delta_(9 + k, 9 + k) += q9;
+        P_delta_(12 + k, 12 + k) += q12;
+      }
+    }
 
     // memory shift
     Delta_q_ = Delta_q_1;
+    C = C_1;
     C_integral_ = C_integral_1;
     acc_integral_ = acc_integral_1;
     cross_ = cross_1;
@@ -459,13 +496,17 @@ int ImuError::redoPreintegration(const cgmli::kinematics::Transformation& /*T_WS
 
   // get the weighting:
   // enforce symmetric
-  for(size_t j=0; j<4; ++j) {
-    dPdsigma_.at(j) = 0.5 * dPdsigma_.at(j) + 0.5 * dPdsigma_.at(j).transpose().eval();
+  if (computeSigmaSensitivity_ && dPdsigma_.size() == 4) {
+    for(size_t j=0; j<4; ++j) {
+      dPdsigma_.at(j) = 0.5 * dPdsigma_.at(j) + 0.5 * dPdsigma_.at(j).transpose().eval();
+    }
+    P_delta_ = dPdsigma_.at(0)*imuParameters_.sigma_g_c*imuParameters_.sigma_g_c;
+    P_delta_ += dPdsigma_.at(1)*imuParameters_.sigma_a_c*imuParameters_.sigma_a_c;
+    P_delta_ += dPdsigma_.at(2)*imuParameters_.sigma_gw_c*imuParameters_.sigma_gw_c;
+    P_delta_ += dPdsigma_.at(3)*imuParameters_.sigma_aw_c*imuParameters_.sigma_aw_c;
+  } else {
+    P_delta_ = 0.5 * P_delta_ + 0.5 * P_delta_.transpose().eval();
   }
-  P_delta_ = dPdsigma_.at(0)*imuParameters_.sigma_g_c*imuParameters_.sigma_g_c;
-  P_delta_ += dPdsigma_.at(1)*imuParameters_.sigma_a_c*imuParameters_.sigma_a_c;
-  P_delta_ += dPdsigma_.at(2)*imuParameters_.sigma_gw_c*imuParameters_.sigma_gw_c;
-  P_delta_ += dPdsigma_.at(3)*imuParameters_.sigma_aw_c*imuParameters_.sigma_aw_c;
 
   // calculate inverse and sqrt
   PseudoInverse::symmSqrtU(P_delta_, squareRootInformation_);
@@ -496,6 +537,7 @@ void ImuError::syncFrom(const ImuError &other)
   redoCounter_ = other.redoCounter_; // Counts the number of preintegrations for statistics.
   information_ = other.information_; // The information matrix for this error term.
   squareRootInformation_ = other.squareRootInformation_; // The square root information matrix.
+  computeSigmaSensitivity_ = other.computeSigmaSensitivity_;
   dPdsigma_ = other.dPdsigma_;
 }
 
@@ -540,6 +582,7 @@ std::shared_ptr<ImuErrorBase> ImuError::clone() const
   clone->redoCounter_ = redoCounter_; // Counts the number of preintegrations for statistics.
   clone->information_ = information_; // The information matrix for this error term.
   clone->squareRootInformation_ = squareRootInformation_; // The square root information matrix.
+  clone->computeSigmaSensitivity_ = computeSigmaSensitivity_;
   clone->dPdsigma_ = dPdsigma_;
   return clone;
 }
@@ -591,6 +634,8 @@ int ImuError::propagation(const cgmli::ImuMeasurementDeque & imuMeasurements,
   double Delta_t = 0;
   bool hasStarted = false;
   int i = 0;
+  const bool needCovOrJac = (covariance != nullptr || jacobian != nullptr);
+  Eigen::Matrix3d C = Delta_q.toRotationMatrix();
   for (cgmli::ImuMeasurementDeque::const_iterator it = imuMeasurements.begin();
         (it + 1) != imuMeasurements.end(); ++it) {
 
@@ -663,69 +708,72 @@ int ImuError::propagation(const cgmli::ImuMeasurementDeque & imuMeasurements,
     dq.w() = cos_theta_half;
     Eigen::Quaterniond Delta_q_1 = Delta_q * dq;
     // rotation matrix integral:
-    const Eigen::Matrix3d C = Delta_q.toRotationMatrix();
     const Eigen::Matrix3d C_1 = Delta_q_1.toRotationMatrix();
     const Eigen::Vector3d acc_S_true = (0.5*(acc_S_0+acc_S_1) - speedAndBiases.segment<3>(6));
-    const Eigen::Matrix3d C_integral_1 = C_integral + 0.5*(C + C_1)*dt;
-    const Eigen::Vector3d acc_integral_1 = acc_integral + 0.5*(C + C_1)*acc_S_true*dt;
-    // rotation matrix double integral:
-    C_doubleintegral += C_integral*dt + 0.25*(C + C_1)*dt*dt;
-    acc_doubleintegral += acc_integral*dt + 0.25*(C + C_1)*acc_S_true*dt*dt;
+    const Eigen::Matrix3d C_sum = C + C_1;
+    const Eigen::Vector3d acc_integral_1 = acc_integral + 0.5*C_sum*acc_S_true*dt;
+    acc_doubleintegral += acc_integral*dt + 0.25*C_sum*acc_S_true*dt*dt;
 
-    // Jacobian parts
-    dalpha_db_g += dt*C_1;
-    const Eigen::Matrix3d cross_1 = dq.inverse().toRotationMatrix()*cross +
-        cgmli::kinematics::rightJacobian(omega_S_true*dt)*dt;
-    const Eigen::Matrix3d acc_S_x = cgmli::kinematics::crossMx(acc_S_true);
-    Eigen::Matrix3d dv_db_g_1 = dv_db_g + 0.5*dt*(C*acc_S_x*cross + C_1*acc_S_x*cross_1);
-    dp_db_g += dt*dv_db_g + 0.25*dt*dt*(C*acc_S_x*cross + C_1*acc_S_x*cross_1);
+    if (needCovOrJac) {
+      const Eigen::Matrix3d C_integral_1 = C_integral + 0.5*C_sum*dt;
+      C_doubleintegral += C_integral*dt + 0.25*C_sum*dt*dt;
 
-    // covariance propagation
-    if (covariance) {
-      Eigen::Matrix<double,15,15> F_delta = Eigen::Matrix<double,15,15>::Identity();
-      // transform
-      F_delta.block<3,3>(0,3) = -cgmli::kinematics::crossMx(
-            acc_integral*dt + 0.25*(C + C_1)*acc_S_true*dt*dt);
-      F_delta.block<3,3>(0,6) = Eigen::Matrix3d::Identity()*dt;
-      F_delta.block<3,3>(0,9) = dt*dv_db_g + 0.25*dt*dt*(C*acc_S_x*cross + C_1*acc_S_x*cross_1);
-      F_delta.block<3,3>(0,12) = -C_integral*dt + 0.25*(C + C_1)*dt*dt;
-      F_delta.block<3,3>(3,9) = -dt*C_1;
-      F_delta.block<3,3>(6,3) = -cgmli::kinematics::crossMx(0.5*(C + C_1)*acc_S_true*dt);
-      F_delta.block<3,3>(6,9) = 0.5*dt*(C*acc_S_x*cross + C_1*acc_S_x*cross_1);
-      F_delta.block<3,3>(6,12) = -0.5*(C + C_1)*dt;
+      // Jacobian parts
+      dalpha_db_g += dt*C_1;
+      const Eigen::Matrix3d cross_1 = dq.inverse().toRotationMatrix()*cross +
+          cgmli::kinematics::rightJacobian(omega_S_true*dt)*dt;
+      const Eigen::Matrix3d acc_S_x = cgmli::kinematics::crossMx(acc_S_true);
+      const Eigen::Matrix3d acc_cross = C*acc_S_x*cross + C_1*acc_S_x*cross_1;
+      Eigen::Matrix3d dv_db_g_1 = dv_db_g + 0.5*dt*acc_cross;
+      dp_db_g += dt*dv_db_g + 0.25*dt*dt*acc_cross;
 
-      P_delta = F_delta*P_delta*F_delta.transpose();
-      // add noise. Note that transformations with rotation matrices can be ignored, since the noise
-      // is isotropic.
-      //F_tot = F_delta*F_tot;
-      const double sigma2_dalpha = dt * sigma_g_c * sigma_g_c;
-      P_delta(3,3) += sigma2_dalpha;
-      P_delta(4,4) += sigma2_dalpha;
-      P_delta(5,5) += sigma2_dalpha;
-      const double sigma2_v = dt * sigma_a_c * imuParams.sigma_a_c;
-      P_delta(6,6) += sigma2_v;
-      P_delta(7,7) += sigma2_v;
-      P_delta(8,8) += sigma2_v;
-      const double sigma2_p = 0.5*dt*dt*sigma2_v;
-      P_delta(0,0) += sigma2_p;
-      P_delta(1,1) += sigma2_p;
-      P_delta(2,2) += sigma2_p;
-      const double sigma2_b_g = dt * imuParams.sigma_gw_c * imuParams.sigma_gw_c;
-      P_delta(9,9)   += sigma2_b_g;
-      P_delta(10,10) += sigma2_b_g;
-      P_delta(11,11) += sigma2_b_g;
-      const double sigma2_b_a = dt * imuParams.sigma_aw_c * imuParams.sigma_aw_c;
-      P_delta(12,12) += sigma2_b_a;
-      P_delta(13,13) += sigma2_b_a;
-      P_delta(14,14) += sigma2_b_a;
+      // covariance propagation
+      if (covariance) {
+        Eigen::Matrix<double,15,15> F_delta = Eigen::Matrix<double,15,15>::Identity();
+        // transform
+        F_delta.block<3,3>(0,3) = -cgmli::kinematics::crossMx(
+              acc_integral*dt + 0.25*C_sum*acc_S_true*dt*dt);
+        F_delta.block<3,3>(0,6) = Eigen::Matrix3d::Identity()*dt;
+        F_delta.block<3,3>(0,9) = dt*dv_db_g + 0.25*dt*dt*acc_cross;
+        F_delta.block<3,3>(0,12) = -C_integral*dt + 0.25*C_sum*dt*dt;
+        F_delta.block<3,3>(3,9) = -dt*C_1;
+        F_delta.block<3,3>(6,3) = -cgmli::kinematics::crossMx(0.5*C_sum*acc_S_true*dt);
+        F_delta.block<3,3>(6,9) = 0.5*dt*acc_cross;
+        F_delta.block<3,3>(6,12) = -0.5*C_sum*dt;
+
+        P_delta = (F_delta*P_delta*F_delta.transpose()).eval();
+        // add noise. Note that transformations with rotation matrices can be ignored, since the noise
+        // is isotropic.
+        const double sigma2_dalpha = dt * sigma_g_c * sigma_g_c;
+        P_delta(3,3) += sigma2_dalpha;
+        P_delta(4,4) += sigma2_dalpha;
+        P_delta(5,5) += sigma2_dalpha;
+        const double sigma2_v = dt * sigma_a_c * imuParams.sigma_a_c;
+        P_delta(6,6) += sigma2_v;
+        P_delta(7,7) += sigma2_v;
+        P_delta(8,8) += sigma2_v;
+        const double sigma2_p = 0.5*dt*dt*sigma2_v;
+        P_delta(0,0) += sigma2_p;
+        P_delta(1,1) += sigma2_p;
+        P_delta(2,2) += sigma2_p;
+        const double sigma2_b_g = dt * imuParams.sigma_gw_c * imuParams.sigma_gw_c;
+        P_delta(9,9)   += sigma2_b_g;
+        P_delta(10,10) += sigma2_b_g;
+        P_delta(11,11) += sigma2_b_g;
+        const double sigma2_b_a = dt * imuParams.sigma_aw_c * imuParams.sigma_aw_c;
+        P_delta(12,12) += sigma2_b_a;
+        P_delta(13,13) += sigma2_b_a;
+        P_delta(14,14) += sigma2_b_a;
+      }
+      C_integral = C_integral_1;
+      cross = cross_1;
+      dv_db_g = dv_db_g_1;
     }
 
     // memory shift
     Delta_q = Delta_q_1;
-    C_integral = C_integral_1;
+    C = C_1;
     acc_integral = acc_integral_1;
-    cross = cross_1;
-    dv_db_g = dv_db_g_1;
     time = nexttime;
 
     ++i;
@@ -922,15 +970,13 @@ bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double*
   const Eigen::Matrix3d C_WS_0 = T_WS_0.C();
   const Eigen::Matrix3d C_S0_W = C_WS_0.transpose();
 
-  // call the propagation
   const double Delta_t = (t1_ - t0_).toSec();
   Eigen::Matrix<double, 6, 1> Delta_b;
-  // ensure unique access
-  {
-    std::lock_guard<std::mutex> lock(preintegrationMutex_);
-    Delta_b = speedAndBiases_0.tail<6>()
-          - speedAndBiases_ref_.tail<6>();
-    if (!fixedLinearization_) redo_ = redo_ || (Delta_b.head<3>().norm() > 0.0003);
+  std::unique_lock<std::mutex> lock(preintegrationMutex_, std::defer_lock);
+  if (!fixedLinearization_) {
+    lock.lock();
+    Delta_b = speedAndBiases_0.tail<6>() - speedAndBiases_ref_.tail<6>();
+    redo_ = redo_ || (Delta_b.head<3>().norm() > 0.0003);
     if (!fixedLinearization_ && ((redo_ && ((imuMeasurements_.size() < 50) || redoPropagationAlways)) || redoCounter_==0)) {
       const int steps = redoPreintegration(T_WS_0, speedAndBiases_0);
       if(steps<=0) {
@@ -953,57 +999,29 @@ bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double*
       Delta_b.setZero();
       redo_ = false;
     }
+  } else {
+    Delta_b = speedAndBiases_0.tail<6>() - speedAndBiases_ref_.tail<6>();
   }
 
   // actual propagation output:
   {
-    std::lock_guard<std::mutex> lock(preintegrationMutex_);
-    // the above is a bit stupid, but shared read-locks only come in C++14
     const Eigen::Vector3d g_W = gravityVector;
-
-    // assign Jacobian w.r.t. x0
-    Eigen::Matrix<double,15,15> F0 =
-        Eigen::Matrix<double,15,15>::Identity(); // holds for d/db_g, d/db_a
     const Eigen::Vector3d delta_p_est_W =
         T_WS_0.r() - T_WS_1.r() + speedAndBiases_0.head<3>()*Delta_t - 0.5*g_W*Delta_t*Delta_t;
     const Eigen::Vector3d delta_v_est_W =
         speedAndBiases_0.head<3>() - speedAndBiases_1.head<3>() - g_W*Delta_t;
     const Eigen::Quaterniond Dq =
         cgmli::kinematics::deltaQ(-dalpha_db_g_*Delta_b.head<3>())*Delta_q_;
-    F0.block<3,3>(0,0) = C_S0_W;
-    F0.block<3,3>(0,3) = C_S0_W * cgmli::kinematics::crossMx(delta_p_est_W);
-    F0.block<3,3>(0,6) = C_S0_W * Eigen::Matrix3d::Identity()*Delta_t;
-    F0.block<3,3>(0,9) = dp_db_g_;
-    F0.block<3,3>(0,12) = -C_doubleintegral_;
-    F0.block<3,3>(3,3) = (cgmli::kinematics::plus(Dq*T_WS_1.q().inverse()) *
-        cgmli::kinematics::oplus(T_WS_0.q())).topLeftCorner<3,3>();
-    // Differentiate the finite bias correction Exp(phi), not just its value at
-    // phi=0. Exp(phi+dphi)=Exp(phi)*Exp(Jr(phi)*dphi) to first order.
-    // The residual is 2*vec(Exp(phi)*Delta_q*q1^-1*q0), in xyzw storage.
-    F0.block<3,3>(3,9)=finiteGyroBiasJacobian(Delta_b.head<3>(),dalpha_db_g_,
-        Delta_q_*T_WS_1.q().inverse()*T_WS_0.q());
-    F0.block<3,3>(6,3) = C_S0_W * cgmli::kinematics::crossMx(delta_v_est_W);
-    F0.block<3,3>(6,6) = C_S0_W;
-    F0.block<3,3>(6,9) = dv_db_g_;
-    F0.block<3,3>(6,12) = -C_integral_;
-
-    // assign Jacobian w.r.t. x1
-    Eigen::Matrix<double,15,15> F1 =
-        -Eigen::Matrix<double,15,15>::Identity(); // holds for the biases
-    F1.block<3,3>(0,0) = -C_S0_W;
-    F1.block<3,3>(3,3) = -(cgmli::kinematics::plus(Dq) *
-        cgmli::kinematics::oplus(T_WS_0.q()) *
-        cgmli::kinematics::plus(T_WS_1.q().inverse())).topLeftCorner<3,3>();
-    F1.block<3,3>(6,6) = -C_S0_W;
 
     // the overall error vector
     // 未白化物理误差按 [位置,旋转,速度,bg,ba] 排列；位置/速度转回起始 S0 系与预积分比较。
     // 旋转采用 2*四元数向量部的局部误差，偏置项为起点减终点；后续统一左乘平方根信息。
     Eigen::Matrix<double, 15, 1> error;
     error.segment<3>(0) =  C_S0_W * delta_p_est_W + acc_doubleintegral_
-        + F0.block<3,6>(0,9)*Delta_b;
+        + dp_db_g_*Delta_b.head<3>() - C_doubleintegral_*Delta_b.tail<3>();
     error.segment<3>(3) = 2*(Dq*(T_WS_1.q().inverse()*T_WS_0.q())).vec();
-    error.segment<3>(6) = C_S0_W * delta_v_est_W + acc_integral_ + F0.block<3,6>(6,9)*Delta_b;
+    error.segment<3>(6) = C_S0_W * delta_v_est_W + acc_integral_
+        + dv_db_g_*Delta_b.head<3>() - C_integral_*Delta_b.tail<3>();
     error.tail<6>() = speedAndBiases_0.tail<6>() - speedAndBiases_1.tail<6>();
     if (!success) {
       error.setZero(); // disable
@@ -1017,100 +1035,80 @@ bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double*
     // 重力导数先在物理位置/速度误差中按 dt²/2 与 dt 建立，再由同一平方根信息白化。
     // BodyImuFactor 若输入单位方向，还会补乘固定重力模长的链式导数。
     if(gravityJacobian) {
-      Eigen::Matrix<double,15,3> physical=Eigen::Matrix<double,15,3>::Zero();
-      physical.topRows<3>()=-0.5*Delta_t*Delta_t*C_S0_W;
-      physical.middleRows<3>(6)=-Delta_t*C_S0_W;
       Eigen::Map<Eigen::Matrix<double,15,3,Eigen::RowMajor>> J(gravityJacobian);
-      J=squareRootInformation_*physical;
+      J.noalias() = (-0.5*Delta_t*Delta_t) * (squareRootInformation_.leftCols<3>() * C_S0_W)
+          - Delta_t * (squareRootInformation_.middleCols<3>(6) * C_S0_W);
       if(!success) J.setZero();
     }
 
-    // get the Jacobians
-    if (jacobians != nullptr) {
-      if (jacobians[0] != nullptr) {
-        // Jacobian w.r.t. minimal perturbance
-        Eigen::Matrix<double, 15, 6> J0_minimal = squareRootInformation_
-            * F0.block<15, 6>(0, 0);
+    if (!jacobians) return true;
 
-        // pseudo inverse of the local parametrization Jacobian:
+    // get the Jacobians
+    if (jacobians[0] != nullptr || jacobians[1] != nullptr) {
+      Eigen::Matrix<double,15,15> F0 = Eigen::Matrix<double,15,15>::Identity();
+      F0.block<3,3>(0,0) = C_S0_W;
+      F0.block<3,3>(0,3) = C_S0_W * cgmli::kinematics::crossMx(delta_p_est_W);
+      F0.block<3,3>(0,6) = C_S0_W * Delta_t;
+      F0.block<3,3>(0,9) = dp_db_g_;
+      F0.block<3,3>(0,12) = -C_doubleintegral_;
+      F0.block<3,3>(3,3) = (cgmli::kinematics::plus(Dq*T_WS_1.q().inverse()) *
+          cgmli::kinematics::oplus(T_WS_0.q())).topLeftCorner<3,3>();
+      F0.block<3,3>(3,9)=finiteGyroBiasJacobian(Delta_b.head<3>(),dalpha_db_g_,
+          Delta_q_*T_WS_1.q().inverse()*T_WS_0.q());
+      F0.block<3,3>(6,3) = C_S0_W * cgmli::kinematics::crossMx(delta_v_est_W);
+      F0.block<3,3>(6,6) = C_S0_W;
+      F0.block<3,3>(6,9) = dv_db_g_;
+      F0.block<3,3>(6,12) = -C_integral_;
+
+      if (jacobians[0] != nullptr) {
+        Eigen::Matrix<double, 15, 6> J0_minimal;
+        J0_minimal.noalias() = squareRootInformation_.leftCols<9>() * F0.topLeftCorner<9, 6>();
         Eigen::Matrix<double, 6, 7, Eigen::RowMajor> J_lift;
         PoseManifold::minusJacobian(parameters[0], J_lift.data());
-
-        // hallucinate Jacobian w.r.t. state
-        Eigen::Map<Eigen::Matrix<double, 15, 7, Eigen::RowMajor> > J0(
-            jacobians[0]);
-        J0 = J0_minimal * J_lift;
-
-        // if requested, provide minimal Jacobians
-        if (jacobiansMinimal != nullptr) {
-          if (jacobiansMinimal[0] != nullptr) {
-            Eigen::Map<Eigen::Matrix<double, 15, 6, Eigen::RowMajor> > J0_minimal_mapped(
-                jacobiansMinimal[0]);
-            J0_minimal_mapped = J0_minimal;
-            if (!success) {
-              J0_minimal_mapped.setZero();
-            }
-          }
+        Eigen::Map<Eigen::Matrix<double, 15, 7, Eigen::RowMajor> > J0(jacobians[0]);
+        J0.noalias() = J0_minimal * J_lift;
+        if (jacobiansMinimal != nullptr && jacobiansMinimal[0] != nullptr) {
+          Eigen::Map<Eigen::Matrix<double, 15, 6, Eigen::RowMajor> > J0_minimal_mapped(jacobiansMinimal[0]);
+          J0_minimal_mapped = J0_minimal;
+          if (!success) J0_minimal_mapped.setZero();
         }
       }
       if (jacobians[1] != nullptr) {
-        Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J1(
-            jacobians[1]);
-        J1 = squareRootInformation_ * F0.block<15, 9>(0, 6);
-
-        // if requested, provide minimal Jacobians
-        if (jacobiansMinimal != nullptr) {
-          if (jacobiansMinimal[1] != nullptr) {
-            Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J1_minimal_mapped(
-                jacobiansMinimal[1]);
-            J1_minimal_mapped = J1;
-            if (!success) {
-              J1_minimal_mapped.setZero();
-            }
-          }
+        Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J1(jacobians[1]);
+        J1.noalias() = squareRootInformation_ * F0.block<15, 9>(0, 6);
+        if (jacobiansMinimal != nullptr && jacobiansMinimal[1] != nullptr) {
+          Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J1_minimal_mapped(jacobiansMinimal[1]);
+          J1_minimal_mapped = J1;
+          if (!success) J1_minimal_mapped.setZero();
         }
       }
-      if (jacobians[2] != nullptr) {
-        // Jacobian w.r.t. minimal perturbance
-        Eigen::Matrix<double, 15, 6> J2_minimal = squareRootInformation_
-                    * F1.block<15, 6>(0, 0);
-
-        // pseudo inverse of the local parametrization Jacobian:
-        Eigen::Matrix<double, 6, 7, Eigen::RowMajor> J_lift;
-        PoseManifold::minusJacobian(parameters[2], J_lift.data());
-
-        // hallucinate Jacobian w.r.t. state
-        Eigen::Map<Eigen::Matrix<double, 15, 7, Eigen::RowMajor> > J2(
-            jacobians[2]);
-        J2 = J2_minimal * J_lift;
-
-        // if requested, provide minimal Jacobians
-        if (jacobiansMinimal != nullptr) {
-          if (jacobiansMinimal[2] != nullptr) {
-            Eigen::Map<Eigen::Matrix<double, 15, 6, Eigen::RowMajor> > J2_minimal_mapped(
-                jacobiansMinimal[2]);
-            J2_minimal_mapped = J2_minimal;
-            if (!success) {
-              J2_minimal_mapped.setZero();
-            }
-          }
-        }
+    }
+    if (jacobians[2] != nullptr) {
+      Eigen::Matrix<double, 6, 6> F1_top = Eigen::Matrix<double, 6, 6>::Zero();
+      F1_top.topLeftCorner<3, 3>() = -C_S0_W;
+      F1_top.bottomRightCorner<3, 3>() = -(cgmli::kinematics::plus(Dq) *
+          cgmli::kinematics::oplus(T_WS_0.q()) *
+          cgmli::kinematics::plus(T_WS_1.q().inverse())).topLeftCorner<3,3>();
+      Eigen::Matrix<double, 15, 6> J2_minimal;
+      J2_minimal.noalias() = squareRootInformation_.leftCols<6>() * F1_top;
+      Eigen::Matrix<double, 6, 7, Eigen::RowMajor> J_lift;
+      PoseManifold::minusJacobian(parameters[2], J_lift.data());
+      Eigen::Map<Eigen::Matrix<double, 15, 7, Eigen::RowMajor> > J2(jacobians[2]);
+      J2.noalias() = J2_minimal * J_lift;
+      if (jacobiansMinimal != nullptr && jacobiansMinimal[2] != nullptr) {
+        Eigen::Map<Eigen::Matrix<double, 15, 6, Eigen::RowMajor> > J2_minimal_mapped(jacobiansMinimal[2]);
+        J2_minimal_mapped = J2_minimal;
+        if (!success) J2_minimal_mapped.setZero();
       }
-      if (jacobians[3] != nullptr) {
-        Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J3(jacobians[3]);
-        J3 = squareRootInformation_ * F1.block<15, 9>(0, 6);
-
-        // if requested, provide minimal Jacobians
-        if (jacobiansMinimal != nullptr) {
-          if (jacobiansMinimal[3] != nullptr) {
-            Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J3_minimal_mapped(
-                jacobiansMinimal[3]);
-            J3_minimal_mapped = J3;
-            if (!success) {
-              J3_minimal_mapped.setZero();
-            }
-          }
-        }
+    }
+    if (jacobians[3] != nullptr) {
+      Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J3(jacobians[3]);
+      J3.leftCols<3>().noalias() = -squareRootInformation_.middleCols<3>(6) * C_S0_W;
+      J3.rightCols<6>() = -squareRootInformation_.rightCols<6>();
+      if (jacobiansMinimal != nullptr && jacobiansMinimal[3] != nullptr) {
+        Eigen::Map<Eigen::Matrix<double, 15, 9, Eigen::RowMajor> > J3_minimal_mapped(jacobiansMinimal[3]);
+        J3_minimal_mapped = J3;
+        if (!success) J3_minimal_mapped.setZero();
       }
     }
   }
@@ -1120,6 +1118,13 @@ bool ImuError::EvaluateWithGravityVector(double const* const* parameters,double*
 bool ImuError::EvaluateWithSigmaGradientAndHessian(const double * const *parameters, double *cost,
                                                    double *gradient, double *hessian) const
 {
+  if (dPdsigma_.size() != 4) {
+    std::lock_guard<std::mutex> lock(preintegrationMutex_);
+    if (dPdsigma_.size() != 4) {
+      computeSigmaSensitivity_ = true;
+      redoPreintegration(cgmli::kinematics::Transformation(), speedAndBiases_ref_);
+    }
+  }
   // obtain residuals
   // get poses
   const cgmli::kinematics::Transformation T_WS_0(

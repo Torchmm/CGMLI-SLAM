@@ -16,6 +16,7 @@
 #include <cmath>
 #include <chrono>
 #include <numeric>
+#include <unordered_map>
 
 namespace cgmli { namespace backend {
 namespace {
@@ -141,11 +142,11 @@ Marginalizer::Marginalizer(const BackendOptions& o) : options_(o) {
 // 先确定稳定键顺序与切空间列布局，再评估选定活动因子和可选旧先验。
 // 即使标定/历史状态本轮 constant，也注册成可微块以保留其与待消变量的交叉信息。
 bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& factors,
-    bool includePrior, bool applyLoss, LinearizedSystem& out, std::string& error) const {
+    bool includePrior, bool applyLoss, LinearizedSystem& out, std::string& error, bool validateInput) const {
     out=LinearizedSystem();
     using Clock=std::chrono::steady_clock;
     const auto setupStarted=Clock::now();
-    if (!graph.valid(&error)) return false;
+    if (validateInput && !graph.valid(&error)) return false;
     std::set<BlockKey> keys;
     // Use deterministic key ordering so Jacobian columns, reference snapshots, and
     // the eventual prior share exactly the same block-to-column correspondence.
@@ -233,12 +234,9 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         useParallel=products>=size_t(n)*n*normalThreads/2;
     }
     if (!gpuNormal && (!useParallel || !accumulateNormalEquations(sparse,r,normalThreads,out))) {
-        std::vector<Eigen::Triplet<double>> entries;
-        entries.reserve(sparse.values.size());
-        for (int row=0;row<sparse.num_rows;++row)
-            for (int k=sparse.rows[row];k<sparse.rows[row+1];++k) entries.emplace_back(row,sparse.cols[k],sparse.values[k]);
-        Eigen::SparseMatrix<double> J(sparse.num_rows,n);
-        J.setFromTriplets(entries.begin(),entries.end());
+        Eigen::Map<const Eigen::SparseMatrix<double, Eigen::RowMajor, int>> J(
+            sparse.num_rows, n, static_cast<Eigen::Index>(sparse.values.size()),
+            sparse.rows.data(), sparse.cols.data(), sparse.values.data());
         out.H=Eigen::MatrixXd(J.transpose()*J); out.b=J.transpose()*r;
     }
     out.timing.normalMs=std::chrono::duration<double,std::milli>(Clock::now()-normalStarted).count();
@@ -270,7 +268,7 @@ bool Marginalizer::psdSolve(const Eigen::MatrixXd& H, const Eigen::MatrixXd& rhs
     }
     const Eigen::MatrixXd symmetric=0.5*(H+H.transpose());
 #ifdef CGMLI_ENABLE_CUDA_ORB
-    if(options_.visualBatchMode==VisualBatchMode::Schur) {
+    if(options_.visualBatchMode==VisualBatchMode::Schur && H.rows()>=48) {
         x.resize(rhs.rows(),rhs.cols());
         if(marginalCuda_->psdSolve(symmetric.data(),rhs.data(),int(rhs.rows()),int(rhs.cols()),
             options_.absoluteEigenThreshold,options_.relativeEigenThreshold,x.data()) && x.allFinite()) return true;
@@ -323,7 +321,7 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     LinearizedSystem lin;
     const auto linearizeStarted=std::chrono::steady_clock::now();
     // The previous prior is incorporated once, regardless of which victim is selected.
-    if (!linearize(graph,out.consumed,true,true,lin,out.message)) return out;
+    if (!linearize(graph,out.consumed,true,true,lin,out.message,false)) return out;
     out.linearization=lin.timing;
     auto& formation=out.formation; formation.evaluated=true;
     formation.robustCost=lin.robustCost; formation.linearizedSquaredNorm=lin.residualSquaredNorm;
@@ -342,32 +340,41 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     const auto schurStarted=std::chrono::steady_clock::now();
     out.linearizeMs=std::chrono::duration<double,std::milli>(schurStarted-linearizeStarted).count();
     std::vector<int> m,r;
-    // Partition participating tangent coordinates into marginalized m and retained r.
-    // Retained references are value copies, independent of buffers that will be erased.
+    std::vector<int> ranges,states;
     std::vector<ParameterBlock> refs;
     for (size_t i=0;i<lin.keys.size();++i) {
-        auto& indices=eliminate.count(lin.keys[i])?m:r;
-        for (int j=0;j<lin.sizes[i];++j) indices.push_back(lin.offsets[i]+j);
-        if (!eliminate.count(lin.keys[i])) refs.push_back(graph.blocks.at(lin.keys[i]));
+        if (eliminate.count(lin.keys[i])) {
+            const bool isScalarLandmark = lin.keys[i].kind==BlockKind::Landmark && lin.sizes[i]==1;
+            for (int j=0;j<lin.sizes[i];++j) {
+                const int mIdx = static_cast<int>(m.size());
+                m.push_back(lin.offsets[i]+j);
+                if (isScalarLandmark) ranges.push_back(mIdx); else states.push_back(mIdx);
+            }
+        } else {
+            for (int j=0;j<lin.sizes[i];++j) r.push_back(lin.offsets[i]+j);
+            refs.push_back(graph.blocks.at(lin.keys[i]));
+        }
     }
     const int nm=static_cast<int>(m.size()), nr=static_cast<int>(r.size());
     out.eliminatedDimension=nm; out.retainedDimension=nr;
     if (!nr) { out.success=true; return out; }
     Eigen::MatrixXd Hmm(nm,nm),Hmr(nm,nr),Hrr(nr,nr);
     Eigen::VectorXd bm(nm),br(nr);
-    for (int i=0;i<nm;++i) {
-        bm[i]=lin.b[m[i]];
-        for (int j=0;j<nm;++j) Hmm(i,j)=lin.H(m[i],m[j]);
-        for (int j=0;j<nr;++j) Hmr(i,j)=lin.H(m[i],r[j]);
+    for (int i=0;i<nm;++i) bm[i]=lin.b[m[i]];
+    for (int j=0;j<nm;++j) {
+        const int col = m[j];
+        for (int i=0;i<nm;++i) Hmm(i,j)=lin.H(m[i],col);
     }
-    for (int i=0;i<nr;++i) {
-        br[i]=lin.b[r[i]];
-        for (int j=0;j<nr;++j) Hrr(i,j)=lin.H(r[i],r[j]);
+    for (int j=0;j<nr;++j) {
+        const int col = r[j];
+        br[j]=lin.b[col];
+        for (int i=0;i<nm;++i) Hmr(i,j)=lin.H(m[i],col);
+        for (int i=0;i<nr;++i) Hrr(i,j)=lin.H(r[i],col);
     }
     const auto subtract=[&](const Eigen::MatrixXd& coupling,const Eigen::MatrixXd& solution,
         Eigen::MatrixXd& H,Eigen::VectorXd& gradient) {
 #ifdef CGMLI_ENABLE_CUDA_ORB
-        if(options_.visualBatchMode==VisualBatchMode::Schur && coupling.rows()) {
+        if(options_.visualBatchMode==VisualBatchMode::Schur && coupling.rows() && coupling.rows()*coupling.cols()>=4096) {
             Eigen::MatrixXd deviceH=H;
             Eigen::VectorXd deviceGradient=gradient;
             if(marginalCuda_->subtract(coupling.data(),solution.data(),int(coupling.rows()),int(coupling.cols()),
@@ -384,17 +391,9 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     // 先消独立标量 rho 可缩小后续状态 Schur 的稠密规模；仅当路标子块确实对角时走此路径。
     // 历史先验若已耦合多个深度，则保留联合 PSD 消元，不假设路标之间仍然独立。
     if(options_.landmarkFirstMarginalization) {
-        std::vector<int> ranges,states;
-        for(size_t k=0;k<lin.keys.size();++k) if(eliminate.count(lin.keys[k])) {
-            for(int c=0;c<lin.sizes[k];++c) {
-                const int original=lin.offsets[k]+c;
-                const int index=static_cast<int>(std::find(m.begin(),m.end(),original)-m.begin());
-                if(lin.keys[k].kind==BlockKind::Landmark && lin.sizes[k]==1) ranges.push_back(index); else states.push_back(index);
-            }
-        }
         const int nl=static_cast<int>(ranges.size()),ns=static_cast<int>(states.size());
         Eigen::MatrixXd Hll(nl,nl);
-        for(int i=0;i<nl;++i) for(int j=0;j<nl;++j) Hll(i,j)=Hmm(ranges[i],ranges[j]);
+        for(int j=0;j<nl;++j) for(int i=0;i<nl;++i) Hll(i,j)=Hmm(ranges[i],ranges[j]);
         if(nl && Hll.isDiagonal(0.0)) {
             // OLD now preserves visual evidence. Eliminate independent scalar
             // ranges first, then only the small pose/SB block. Coupled historical
@@ -440,7 +439,7 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     Eigen::MatrixXd eigenvectors(nr,nr);
     bool gpuEigen=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
-    if(options_.visualBatchMode==VisualBatchMode::Schur)
+    if(options_.visualBatchMode==VisualBatchMode::Schur && nr>=48)
         gpuEigen=marginalCuda_->eigen(H.data(),nr,eigenvalues.data(),eigenvectors.data()) &&
             eigenvalues.allFinite() && eigenvectors.allFinite();
 #endif

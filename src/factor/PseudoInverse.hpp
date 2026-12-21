@@ -134,8 +134,9 @@ static bool symmSqrtU(
 
     // symmSqrtU 返回 U=diag(1/sqrt(lambda_clamped))*V^T，因此 U^T*U 是所用的信息矩阵。
     // IMU 用 U 左乘误差和 Jacobian；这里的阈值夹紧与 Marginalizer 丢弃弱特征方向的策略不同。
-    const_cast<Eigen::MatrixBase<Derived>&>(result) = Eigen::VectorXd(
-            Eigen::VectorXd(
+    using ColVec = Eigen::Matrix<typename Derived::Scalar, Derived::RowsAtCompileTime, 1>;
+    const_cast<Eigen::MatrixBase<Derived>&>(result) = ColVec(
+            ColVec(
                 (saes.eigenvalues().array() > tolerance).select(
                     saes.eigenvalues().array().inverse(), 1.0/tolerance)).array().sqrt())
             .asDiagonal() * (saes.eigenvectors().transpose());

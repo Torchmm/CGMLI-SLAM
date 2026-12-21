@@ -36,44 +36,53 @@ public:
             dt+=shift;
             body+=motion->bodyRotation*(extrinsicPoint-motion->referencePointBody)+shift*motion->timeDerivativeBody;
         }
-        const Eigen::Vector3d point=q*body+Eigen::Map<const Eigen::Vector3d>(x[0]);
+        const Eigen::Vector3d bodyRotated = q * body;
+        const Eigen::Vector3d point=bodyRotated+Eigen::Map<const Eigen::Vector3d>(x[0]);
         const Eigen::Map<const Eigen::Vector3d> velocity(x[1]);
         Eigen::Vector3d world=point+dt*velocity;
         world-=0.5*match_.gravity*dt*dt*direction;
         residual[0]=match_.invSigma*match_.normal.dot(world-match_.center);
+        const bool needNormalBody = jacobians && (jacobians[1] || (motion && (jacobians[2] || jacobians[3])));
+        const Eigen::Vector3d normalBody = needNormalBody ? Eigen::Vector3d(q.conjugate() * match_.normal) : Eigen::Vector3d::Zero();
+        const auto validQuat = [](const double* p) {
+            const Eigen::Map<const Eigen::Vector4d> qv(p);
+            return qv.allFinite() && std::abs(qv.squaredNorm() - 1.0) < 1e-6;
+        };
 // 姿态导数先在世界左 SE(3) 扰动 [平移,旋转] 中形成 [nᵀ,(point×n)ᵀ]，
-// 再乘 MinusJacobian 转为 Ceres 7维环境参数雅可比；这里 point 已包含姿态平移。
+// 再乘 MinusJacobian 转为 Ceres 7维环境参数雅可比；平移项在此代数抵消。
         if(jacobians && jacobians[0]) {
-            Eigen::Matrix<double,1,6> local;
-            local<<match_.normal.transpose(),point.cross(match_.normal).transpose();
-            Eigen::Matrix<double,6,7,Eigen::RowMajor> lift;
-            if(!backend::LeftSE3Manifold().MinusJacobian(x[0],lift.data())) return false;
+            if(!validQuat(x[0]+3)) return false;
+            const Eigen::Vector3d w = bodyRotated.cross(match_.normal);
+            const double twoInvSigma = 2.0 * match_.invSigma;
             Eigen::Map<Eigen::Matrix<double,1,7>> J(jacobians[0]);
-            J=match_.invSigma*local*lift;
+            J.head<3>() = match_.invSigma * match_.normal.transpose();
+            J.segment<3>(3) = twoInvSigma * (q.w() * w + w.cross(q.vec())).transpose();
+            J[6] = -twoInvSigma * w.dot(q.vec());
         }
 // 9维块前三列为dt·n的世界速度导数，后六列为旋到B的法向投影偏置点雅可比。
 // 因子没有重积分，biasJacobian始终冻结在参考偏置，故较大偏置变化需由上游近似有效性门限制。
         if(jacobians && jacobians[1]) {
             Eigen::Map<Eigen::Matrix<double,1,9>> J(jacobians[1]);
             J.head<3>()=match_.invSigma*dt*match_.normal.transpose();
-            J.tail<6>()=match_.invSigma*(q.conjugate()*match_.normal).transpose()*match_.biasJacobian;
+            J.tail<6>()=match_.invSigma*normalBody.transpose()*match_.biasJacobian;
         }
 // 将世界法向经当前姿态与bodyRotation转到发射时B，再对T_BL的世界左扰动写局部行。
-// 用外参点extrinsicPoint×normal构造旋转项，再由同一LeftSE3流形lift为7维雅可比。
         if(motion && jacobians && jacobians[2]) {
-            const Eigen::Vector3d normal=motion->bodyRotation.transpose()*(q.conjugate()*match_.normal);
-            Eigen::Matrix<double,1,6> local;
-            local<<normal.transpose(),extrinsicPoint.cross(normal).transpose();
-            Eigen::Matrix<double,6,7,Eigen::RowMajor> lift;
-            if(!backend::LeftSE3Manifold().MinusJacobian(x[2],lift.data())) return false;
+            if(!validQuat(x[2]+3)) return false;
+            const Eigen::Vector3d normal=motion->bodyRotation.transpose()*normalBody;
+            const Eigen::Quaterniond q_BL(x[2][6],x[2][3],x[2][4],x[2][5]);
+            const Eigen::Vector3d w=(q_BL*xyz(match_.raw)).cross(normal);
+            const double twoInvSigma = 2.0 * match_.invSigma;
             Eigen::Map<Eigen::Matrix<double,1,7>> J(jacobians[2]);
-            J=match_.invSigma*local*lift;
+            J.head<3>() = match_.invSigma * normal.transpose();
+            J.segment<3>(3) = twoInvSigma * (q_BL.w() * w + w.cross(q_BL.vec())).transpose();
+            J[6] = -twoInvSigma * w.dot(q_BL.vec());
         }
 // 时间偏移导数除缓存点扫动外，还含显式 v_W-dt·g，避免只使用点云角速度近似。
 // 估计重力方向时的 1×3 环境导数由相应方向流形继续映至其切空间。
         if(motion && jacobians && jacobians[3]) {
             const Eigen::Vector3d g=match_.gravity*direction;
-            jacobians[3][0]=match_.invSigma*match_.normal.dot(q*motion->timeDerivativeBody+velocity-dt*g);
+            jacobians[3][0]=match_.invSigma*(normalBody.dot(motion->timeDerivativeBody)+match_.normal.dot(velocity-dt*g));
         }
         if(match_.estimateGravity && jacobians && jacobians[gravityIndex]) {
             Eigen::Map<Eigen::Matrix<double,1,3>> J(jacobians[gravityIndex]);

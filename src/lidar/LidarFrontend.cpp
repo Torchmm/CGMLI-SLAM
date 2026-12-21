@@ -6,9 +6,11 @@
 #include <backend/GravityDirection.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace cgmli::lidar {
 namespace {
@@ -28,10 +30,9 @@ struct BiasDerivatives {
 
 // 传播偏置敏感度：rotation 为世界左扰动对陀螺偏置的导数，position/velocity 的六列为 bg、ba。
 // 利用 SO(3) 左雅可比处理有限角增量，梯形加速度同时依赖段首与段尾姿态。
-BiasDerivatives advanceBias(const BiasDerivatives& start,const Motion& a,const Motion& b,
+BiasDerivatives advanceBias(const BiasDerivatives& start,const Eigen::Matrix3d& R0,const Eigen::Matrix3d& R1,
     const Eigen::Vector3d& omega,const Eigen::Vector3d& specific,double dt) {
     BiasDerivatives out;
-    const Eigen::Matrix3d R0=a.orientation.toRotationMatrix(),R1=b.orientation.toRotationMatrix();
     out.rotation=start.rotation-dt*R0*backend::leftJacobianSO3(omega*dt);
     PointBiasJacobian acceleration;
     acceleration.leftCols<3>()=-0.5*(backend::skew(R0*specific)*start.rotation+backend::skew(R1*specific)*out.rotation);
@@ -86,79 +87,107 @@ bool deskewReference(const VirtualFrame& frame,const ImuMeasurementDeque& sample
     const Eigen::Vector3d r_L0W=T_L0W.r(),r_SL=T_SL.r(),gravity=imu.g*frame.anchor.gravityDirection;
     Motion motion{frame.anchor.T_WS.q(),frame.anchor.T_WS.r(),frame.anchor.velocity};
     BiasDerivatives derivatives;
-    std::vector<PointBiasJacobian> jacobians;
-    if(biasJacobians) jacobians.reserve(frame.raw.size());
-    std::vector<PointTimeMotion> pointMotion;
-    if(timeMotion) pointMotion.reserve(frame.raw.size());
-    std::vector<Point> result;
-    result.reserve(frame.raw.size());
+    struct Segment {
+        size_t firstPoint, lastPoint;
+        int64_t left, right, start;
+        double startFraction;
+        Eigen::Vector3d aGyro, bGyro, aAcc, bAcc;
+        Motion startMotion;
+        Eigen::Matrix3d startR0;
+        BiasDerivatives startDerivatives;
+    };
+    std::vector<Segment> segs;
     size_t i=0;
     for(size_t k=1;k<samples.size() && i<frame.raw.size();++k) {
         const int64_t left=ns(samples[k-1].timeStamp),right=ns(samples[k].timeStamp);
         const int64_t start=std::max(begin,left), stop=std::min(end,right);
         if(stop<=start) continue;
         const auto& a=samples[k-1].measurement; const auto& b=samples[k].measurement;
-// 即便帧锚点截在两个IMU样本中间，仍按原left/right计算startFraction，
-// 保证帧边界裁剪不会把端点测量当成发生在裁剪时刻。
         const double startFraction=double(start-left)/double(right-left);
-// 在原始 IMU 样本上按裁剪端点插值，取段首与目标时刻的中间采样比例；
-// 偏置在帧内固定。积分 lambda 不修改 motion，因此同段点不会因点密度不同而累积不同轨迹。
-        const auto integrate=[&](int64_t time,BiasDerivatives& partial) {
-            const double f=0.5*(startFraction+double(time-left)/double(right-left));
-            const Eigen::Vector3d omega=(1-f)*a.gyroscopes+f*b.gyroscopes-frame.anchor.gyroBias;
-            const Eigen::Vector3d specific=(1-f)*a.accelerometers+f*b.accelerometers-frame.anchor.accelBias;
-            const double dt=double(time-start)*nsToSeconds;
-            const auto next=advance(motion,omega,specific,dt,gravity);
-            if(biasJacobians) partial=advanceBias(derivatives,motion,next,omega,specific,dt);
-            return next;
-        };
+        const size_t firstPoint = i;
         while(i<frame.raw.size()) {
-            auto point=frame.raw[i];
-// 先在原始雷达时钟上检查点属于整帧，再加有符号offset；点恰等end不属于当前帧。
-// 段末边界不在当前段处理，下一段从同一边界时刻的累计运动状态继续。
+            const auto& point=frame.raw[i];
             if(point.timestampNs<begin-frame.offsetNs || point.timestampNs>=end-frame.offsetNs) return false;
             const int64_t t=point.timestampNs+frame.offsetNs;
             if(t>=stop) break;
             if(t<start) return false;
-            BiasDerivatives partial;
-            const auto at=integrate(t,partial);
-            const Eigen::Vector3d ray=at.orientation*(q_SL*Eigen::Vector3d(point.x,point.y,point.z)+r_SL);
-            const Eigen::Vector3d position=q_L0W*(ray+at.position)+r_L0W;
-            if(!position.allFinite() || position.cwiseAbs().maxCoeff()>std::numeric_limits<float>::max()) return false;
-// 时间导数针对当前裁剪段的右端点，段首状态固定；同时考虑插值角速度/比力随端点移动的变化。
-// 输出 R_WS 与世界点导数供标定使用，原始 timestamp/intensity/ring 保持原值。
-            if(timeMotion) {
-                // Differentiate the clipped midpoint step with respect to its
-                // right endpoint. The left pose/sample state stays fixed.
-                const double dt=double(t-start)*nsToSeconds;
-                const double f=0.5*(startFraction+double(t-left)/double(right-left));
-                const double rate=0.5/(double(right-left)*nsToSeconds);
-                const Eigen::Vector3d omega=(1-f)*a.gyroscopes+f*b.gyroscopes-frame.anchor.gyroBias;
-                const Eigen::Vector3d specific=(1-f)*a.accelerometers+f*b.accelerometers-frame.anchor.accelBias;
-                const Eigen::Vector3d angular=motion.orientation*(backend::leftJacobianSO3(omega*dt)
-                    *(omega+dt*rate*(b.gyroscopes-a.gyroscopes)));
-                const Eigen::Matrix3d R=at.orientation.toRotationMatrix();
-                const Eigen::Vector3d accelerationRate=0.5*((motion.orientation.toRotationMatrix()+R)
-                    *(rate*(b.accelerometers-a.accelerometers))+angular.cross(R*specific));
-                pointMotion.push_back({R,at.velocity+0.5*dt*dt*accelerationRate+angular.cross(ray)});
-            }
-// ray是从S原点到雷达点的世界旋转向量，包含外参平移；小世界左旋转使点变化为
-// -skew(ray)·dtheta，因此与IMU位置偏置敏感度合并后得到世界点对bg/ba的总导数。
-            if(biasJacobians) {
-                partial.position.leftCols<3>().noalias()-=backend::skew(ray)*partial.rotation;
-                jacobians.push_back(partial.position);
-            }
-            point.x=float(position.x()); point.y=float(position.y()); point.z=float(position.z());
-            result.push_back(point);
             ++i;
         }
+        const Eigen::Matrix3d R0 = motion.orientation.toRotationMatrix();
+        if (i > firstPoint) {
+            segs.push_back({firstPoint, i, left, right, start, startFraction,
+                a.gyroscopes, b.gyroscopes, a.accelerometers, b.accelerometers, motion, R0, derivatives});
+        }
         if(i<frame.raw.size()) {
-            BiasDerivatives partial;
-            motion=integrate(stop,partial);
-            if(biasJacobians) derivatives=partial;
+            const double f=0.5*(startFraction+double(stop-left)/double(right-left));
+            const Eigen::Vector3d omega=(1-f)*a.gyroscopes+f*b.gyroscopes-frame.anchor.gyroBias;
+            const Eigen::Vector3d specific=(1-f)*a.accelerometers+f*b.accelerometers-frame.anchor.accelBias;
+            const double dt=double(stop-start)*nsToSeconds;
+            const auto next=advance(motion,omega,specific,dt,gravity);
+            if(biasJacobians) derivatives=advanceBias(derivatives,R0,next.orientation.toRotationMatrix(),omega,specific,dt);
+            motion=next;
         }
     }
     if(i!=frame.raw.size()) return false;
+    std::vector<Point> result(frame.raw.size());
+    std::vector<PointBiasJacobian> jacobians(biasJacobians ? frame.raw.size() : 0);
+    std::vector<PointTimeMotion> pointMotion(timeMotion ? frame.raw.size() : 0);
+    std::atomic<bool> ok{true};
+    const auto processSegment = [&](const Segment& seg) {
+        for (size_t idx = seg.firstPoint; idx < seg.lastPoint; ++idx) {
+            auto point = frame.raw[idx];
+            const int64_t t = point.timestampNs + frame.offsetNs;
+            const double f = 0.5 * (seg.startFraction + double(t - seg.left) / double(seg.right - seg.left));
+            const Eigen::Vector3d omega = (1 - f) * seg.aGyro + f * seg.bGyro - frame.anchor.gyroBias;
+            const Eigen::Vector3d specific = (1 - f) * seg.aAcc + f * seg.bAcc - frame.anchor.accelBias;
+            const double dt = double(t - seg.start) * nsToSeconds;
+            const auto at = advance(seg.startMotion, omega, specific, dt, gravity);
+            const Eigen::Vector3d ray = at.orientation * (q_SL * Eigen::Vector3d(point.x, point.y, point.z) + r_SL);
+            const Eigen::Vector3d position = q_L0W * (ray + at.position) + r_L0W;
+            if (!position.allFinite() || position.cwiseAbs().maxCoeff() > std::numeric_limits<float>::max()) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            const bool needR = (timeMotion != nullptr || biasJacobians != nullptr);
+            const Eigen::Matrix3d R1 = needR ? at.orientation.toRotationMatrix() : Eigen::Matrix3d::Zero();
+            if (timeMotion) {
+                const double rate = 0.5 / (double(seg.right - seg.left) * nsToSeconds);
+                const Eigen::Vector3d angular = seg.startMotion.orientation * (backend::leftJacobianSO3(omega * dt)
+                    * (omega + dt * rate * (seg.bGyro - seg.aGyro)));
+                const Eigen::Vector3d accelerationRate = 0.5 * ((seg.startR0 + R1)
+                    * (rate * (seg.bAcc - seg.aAcc)) + angular.cross(R1 * specific));
+                pointMotion[idx] = { R1, at.velocity + 0.5 * dt * dt * accelerationRate + angular.cross(ray) };
+            }
+            if (biasJacobians) {
+                BiasDerivatives partial = advanceBias(seg.startDerivatives, seg.startR0, R1, omega, specific, dt);
+                partial.position.leftCols<3>().noalias() -= backend::skew(ray) * partial.rotation;
+                jacobians[idx] = partial.position;
+            }
+            point.x = float(position.x()); point.y = float(position.y()); point.z = float(position.z());
+            result[idx] = point;
+        }
+    };
+    const size_t nThreads = frame.raw.size() >= 1024 && segs.size() > 1
+        ? std::min<size_t>({4, segs.size(), std::max<size_t>(1, std::thread::hardware_concurrency())}) : 1;
+    if (nThreads <= 1) {
+        for (const auto& seg : segs) { processSegment(seg); if (!ok.load(std::memory_order_relaxed)) return false; }
+    } else {
+        std::atomic<size_t> nextSeg{0};
+        auto worker = [&]() {
+            for (;;) {
+                if (!ok.load(std::memory_order_relaxed)) break;
+                const size_t s = nextSeg.fetch_add(1, std::memory_order_relaxed);
+                if (s >= segs.size()) break;
+                processSegment(segs[s]);
+            }
+        };
+        std::vector<std::thread> workers;
+        workers.reserve(nThreads - 1);
+        for (size_t t = 1; t < nThreads; ++t) workers.emplace_back(worker);
+        worker();
+        for (auto& w : workers) w.join();
+        if (!ok.load(std::memory_order_relaxed)) return false;
+    }
 // 只有所有原始点都找到有效 IMU 段且数值可表示为 float 时才提交输出，避免调用方拿到半帧结果。
     output.swap(result);
     if(biasJacobians) biasJacobians->swap(jacobians);
@@ -219,18 +248,37 @@ bool Frontend::submitScan(int64_t scanEndNs,std::vector<Point> points) {
         const auto lost=std::prev(first+skip)->timestampNs+1;
         lostBefore_=std::max(lostBefore_.value_or(lost),lost);
     }
-    const auto oldSize=ring_.size();
     const auto insert=first+skip;
+    const size_t activeCount = ring_.size() - ringHead_;
+    const size_t addCount = size_t(points.end() - insert);
+    if (ringHead_ > 0 && (ringHead_ >= activeCount || ring_.size() + addCount > ring_.capacity())) {
+        if (activeCount) std::memmove(ring_.data(), ring_.data() + ringHead_, activeCount * sizeof(Point));
+        ring_.resize(activeCount);
+        ringHead_ = 0;
+    }
+    const auto oldSize=ring_.size();
 // 新旧点流有时间交叠时用inplace_merge保持全局有序；相等发射时刻本实现不去重。
 // 容量限制在合并后继续执行，所有容量丢失都记录到统计和完整性边界。
-    const bool overlap=oldSize && insert!=points.end() && ring_.back().timestampNs>insert->timestampNs;
+    const bool overlap=activeCount && addCount && ring_.back().timestampNs>insert->timestampNs;
     ring_.insert(ring_.end(),insert,points.end());
-    if(overlap) std::inplace_merge(ring_.begin(),ring_.begin()+oldSize,ring_.end(),order);
-    while(ring_.size()>capacity_) {
-        const auto lost=ring_.front().timestampNs+1;
-        lostBefore_=std::max(lostBefore_.value_or(lost),lost);
-        ring_.pop_front();
-        ++stats_.overflowPoints;
+    if(overlap) {
+        const auto mergeBegin = std::lower_bound(ring_.begin() + ringHead_, ring_.begin() + oldSize,
+            insert->timestampNs, [](const Point& p, int64_t t) { return p.timestampNs < t; });
+        std::inplace_merge(mergeBegin, ring_.begin() + oldSize, ring_.end(), order);
+    }
+    const size_t newActive = ring_.size() - ringHead_;
+    if (newActive > capacity_) {
+        const size_t overflow = newActive - capacity_;
+        const auto lost = ring_[ringHead_ + overflow - 1].timestampNs + 1;
+        lostBefore_ = std::max(lostBefore_.value_or(lost), lost);
+        ringHead_ += overflow;
+        stats_.overflowPoints += overflow;
+        if (ringHead_ * 2 >= ring_.size() && ringHead_ > 4096) {
+            const size_t remain = ring_.size() - ringHead_;
+            if (remain) std::memmove(ring_.data(), ring_.data() + ringHead_, remain * sizeof(Point));
+            ring_.resize(remain);
+            ringHead_ = 0;
+        }
     }
     if(lostBefore_) while(!gaps_.empty() && gaps_.front().second<=*lostBefore_) gaps_.pop_front();
     return true;
@@ -244,16 +292,27 @@ std::optional<std::vector<Point>> Frontend::take(const Time& start,const Time& s
     std::lock_guard<std::mutex> lock(mutex_);
     const bool ready=watermark_ && *watermark_>=end;
     if(!ready && !expire) return std::nullopt;
-    while(!ring_.empty() && ring_.front().timestampNs<begin) ring_.pop_front();
+    const auto firstIt = std::lower_bound(ring_.begin() + ringHead_, ring_.end(), begin,
+        [](const Point& point,int64_t time){return point.timestampNs<time;});
+    ringHead_ = size_t(firstIt - ring_.begin());
     while(!gaps_.empty() && gaps_.front().second<=begin) gaps_.pop_front();
 // 完整性同时要求尾部已到、起点不落入丢失前缀、窗口不与已知扫描间隙相交。
 // 即使窗口不完整也移除其点并推进 consumedBefore_，避免以后把迟到片段拼成另一个帧。
     const bool complete=ready && (!lostBefore_ || begin>=*lostBefore_) && (gaps_.empty() || gaps_.front().first>=end);
-    const auto last=std::lower_bound(ring_.begin(),ring_.end(),end,
+    const auto last=std::lower_bound(ring_.begin() + ringHead_,ring_.end(),end,
         [](const Point& point,int64_t time){return point.timestampNs<time;});
     std::vector<Point> points;
-    if(complete) points.assign(ring_.begin(),last);
-    ring_.erase(ring_.begin(),last);
+    if(complete && last > ring_.begin() + ringHead_) points.assign(ring_.begin() + ringHead_, last);
+    ringHead_ = size_t(last - ring_.begin());
+    if (ringHead_ == ring_.size()) {
+        ring_.clear();
+        ringHead_ = 0;
+    } else if (ringHead_ * 2 >= ring_.size() && ringHead_ > 4096) {
+        const size_t remain = ring_.size() - ringHead_;
+        std::memmove(ring_.data(), ring_.data() + ringHead_, remain * sizeof(Point));
+        ring_.resize(remain);
+        ringHead_ = 0;
+    }
     consumedBefore_=std::max(consumedBefore_,end);
 // 返回值区分“还要等待”的nullopt和“已结束消费”的有值向量。
 // status只在结束消费时写入；帧即使不完整也不把部分点当完整几何送入下游。

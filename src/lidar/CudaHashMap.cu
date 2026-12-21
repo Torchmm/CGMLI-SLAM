@@ -14,14 +14,20 @@ namespace {
 constexpr int batchCapacity=65536;
 void check(cudaError_t e) {if(e!=cudaSuccess) throw std::runtime_error(std::string("LiDAR CUDA: ")+cudaGetErrorString(e));}
 template<class T> void reserve(T*& p,size_t count) {check(cudaMalloc(reinterpret_cast<void**>(&p),sizeof(T)*count));}
+template<class T> void reservePinned(T*& p,size_t count) {check(cudaMallocHost(reinterpret_cast<void**>(&p),sizeof(T)*count));}
 // 按需扩容输入暂存，仅申请新容量后释放旧缓存；输入会重新上传，故无需复制旧内容。
 template<class T> void growInput(T*& p,size_t& capacity,size_t count) {
     if(count<=capacity)return;
     T* replacement=nullptr;const size_t next=std::max(count,capacity*2);reserve(replacement,next);
     cudaFree(p);p=replacement;capacity=next;
 }
+template<class T> void growPinned(T*& p,size_t capacity,size_t next) {
+    if(next<=capacity)return;
+    T* replacement=nullptr;reservePinned(replacement,next);
+    cudaFreeHost(p);p=replacement;
+}
 __global__ void prune(Storage s,Options o,Vec center,uint64_t stamp,int level) {const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<o.slots&&s.slots[i].status==2&&s.nodes[s.slots[i].index].key.level==level) pruneSlot(s,o,i,center,stamp);}
+    if(i<o.slots&&s.slots[i].status==2&&s.slots[i].key.level==level) pruneSlot(s,o,i,center,stamp);}
 __global__ void rehash(Storage s,Options o,Slot* destination) {const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<o.capacity) rehashNode(s,o,i,destination);}
 // 每个线程独占一个根体素组；其后代只能由该根写者更新，哈希槽分配则借助原子操作处理碰撞。
 __global__ void update(Storage s,Options o,const Group* groups,int count,const Sample* points,uint64_t stamp) {
@@ -59,16 +65,24 @@ struct CudaHashMap::Impl {
     Query* queries=nullptr;Association* associations=nullptr;Vec* display=nullptr;int* counts=nullptr;
     unsigned long long* budgetCount=nullptr;int displayAllocated=4096;
     size_t sampleCapacity=batchCapacity,groupCapacity=batchCapacity;
+    cudaStream_t stream=nullptr;
+    Sample* hostSamples=nullptr;Group* hostGroups=nullptr;Query* hostQueries=nullptr;Association* hostAssociations=nullptr;
+    int* hostCounts=nullptr;unsigned long long* hostBudget=nullptr;
     explicit Impl(Options o):options(o) {
         try {
+            check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
             reserve(s.slots,o.slots);reserve(spareSlots,o.slots);reserve(s.nodes,o.capacity);reserve(s.allocated,1);reserve(s.freeCount,1);reserve(s.freeList,o.capacity);reserve(s.dropped,1);
             reserve(samples,batchCapacity);reserve(groups,batchCapacity);reserve(queries,batchCapacity);reserve(associations,batchCapacity);
             reserve(display,displayAllocated);reserve(counts,5);reserve(budgetCount,1);
+            reservePinned(hostSamples,batchCapacity);reservePinned(hostGroups,batchCapacity);
+            reservePinned(hostQueries,batchCapacity);reservePinned(hostAssociations,batchCapacity);
+            reservePinned(hostCounts,8);reservePinned(hostBudget,1);
             clear();
         } catch(...) {release();throw;}
     }
-    void clear() {batches=0;check(cudaMemset(s.slots,0,sizeof(Slot)*options.slots));check(cudaMemset(s.nodes,0,sizeof(Node)*options.capacity));
-        check(cudaMemset(s.allocated,0,sizeof(int)));check(cudaMemset(s.freeCount,0,sizeof(int)));check(cudaMemset(s.dropped,0,sizeof(int)));}
+    void clear() {batches=0;check(cudaMemsetAsync(s.slots,0,sizeof(Slot)*options.slots,stream));check(cudaMemsetAsync(s.nodes,0,sizeof(Node)*options.capacity,stream));
+        check(cudaMemsetAsync(s.allocated,0,sizeof(int),stream));check(cudaMemsetAsync(s.freeCount,0,sizeof(int),stream));check(cudaMemsetAsync(s.dropped,0,sizeof(int),stream));
+        check(cudaStreamSynchronize(stream));}
 // 先在候选设备池中复制已分配节点/空闲表并重哈希，同步成功才释放原池。
 // 计数器沿用原地址；空节点显式清零，避免重哈希把未初始化状态当作有效面。
     void grow(uint64_t required,int allocated,int freeCount) {
@@ -76,12 +90,13 @@ struct CudaHashMap::Impl {
         Node* nodes=nullptr;int* freeList=nullptr;Slot* slots=nullptr;Slot* spare=nullptr;
         try {
             reserve(nodes,next.capacity);reserve(freeList,next.capacity);reserve(slots,next.slots);reserve(spare,next.slots);
-            check(cudaMemset(nodes,0,sizeof(Node)*next.capacity));check(cudaMemset(slots,0,sizeof(Slot)*next.slots));
-            if(allocated)check(cudaMemcpy(nodes,s.nodes,sizeof(Node)*allocated,cudaMemcpyDeviceToDevice));
-            if(freeCount)check(cudaMemcpy(freeList,s.freeList,sizeof(int)*freeCount,cudaMemcpyDeviceToDevice));
+            check(cudaMemsetAsync(nodes+allocated,0,sizeof(Node)*(next.capacity-allocated),stream));
+            check(cudaMemsetAsync(slots,0,sizeof(Slot)*next.slots,stream));
+            if(allocated)check(cudaMemcpyAsync(nodes,s.nodes,sizeof(Node)*allocated,cudaMemcpyDeviceToDevice,stream));
+            if(freeCount)check(cudaMemcpyAsync(freeList,s.freeList,sizeof(int)*freeCount,cudaMemcpyDeviceToDevice,stream));
             Storage candidate=s;candidate.nodes=nodes;candidate.freeList=freeList;candidate.slots=slots;
-            if(allocated) {rehash<<<(allocated+255)/256,256>>>(candidate,next,slots);check(cudaGetLastError());}
-            check(cudaDeviceSynchronize());
+            if(allocated) {rehash<<<(allocated+255)/256,256,0,stream>>>(candidate,next,slots);check(cudaGetLastError());}
+            check(cudaStreamSynchronize(stream));
         } catch(...) {cudaFree(nodes);cudaFree(freeList);cudaFree(slots);cudaFree(spare);throw;}
         cudaFree(s.nodes);cudaFree(s.freeList);cudaFree(s.slots);cudaFree(spareSlots);
         s.nodes=nodes;s.freeList=freeList;s.slots=slots;spareSlots=spare;options=next;
@@ -90,54 +105,79 @@ struct CudaHashMap::Impl {
         if(required<=displayAllocated)return;
         Vec* replacement=nullptr;reserve(replacement,required);cudaFree(display);display=replacement;displayAllocated=required;
     }
-    void release() {cudaFree(s.slots);cudaFree(spareSlots);cudaFree(s.nodes);cudaFree(s.allocated);cudaFree(s.freeCount);cudaFree(s.freeList);cudaFree(s.dropped);
-        cudaFree(samples);cudaFree(groups);cudaFree(queries);cudaFree(associations);cudaFree(display);cudaFree(counts);cudaFree(budgetCount);}
+    void release() {
+        if(stream) { cudaStreamSynchronize(stream); }
+        cudaFree(s.slots);cudaFree(spareSlots);cudaFree(s.nodes);cudaFree(s.allocated);cudaFree(s.freeCount);cudaFree(s.freeList);cudaFree(s.dropped);
+        cudaFree(samples);cudaFree(groups);cudaFree(queries);cudaFree(associations);cudaFree(display);cudaFree(counts);cudaFree(budgetCount);
+        cudaFreeHost(hostSamples);cudaFreeHost(hostGroups);cudaFreeHost(hostQueries);cudaFreeHost(hostAssociations);cudaFreeHost(hostCounts);cudaFreeHost(hostBudget);
+        if(stream) { cudaStreamDestroy(stream); stream=nullptr; }
+    }
     ~Impl() {release();}
 };
 CudaHashMap::CudaHashMap(Options o):impl_(new Impl(o)) {}
 CudaHashMap::~CudaHashMap() {delete impl_;}
 void CudaHashMap::clear() {impl_->clear();}
 // 先按层从深到浅裁剪，上传输入并在设备端估算最坏新增预算，主机取回计数后扩容。
-// 每32批清墓碑重哈希，再以根组并行更新，最终 device synchronize 暴露核执行错误。
+// 每32批清墓碑重哈希，再以根组并行更新，最终 stream synchronize 暴露核执行错误。
 void CudaHashMap::insert(const std::vector<Sample>& samples,const std::vector<Group>& groups,Vec center,uint64_t stamp) {
     auto& p=*impl_;
-    growInput(p.samples,p.sampleCapacity,samples.size());growInput(p.groups,p.groupCapacity,groups.size());
+    const size_t oldSampleCap=p.sampleCapacity,oldGroupCap=p.groupCapacity;
+    growInput(p.samples,p.sampleCapacity,samples.size());growPinned(p.hostSamples,oldSampleCap,p.sampleCapacity);
+    growInput(p.groups,p.groupCapacity,groups.size());growPinned(p.hostGroups,oldGroupCap,p.groupCapacity);
     const auto pruneLevels=[&](Options options) {for(int level=options.maxLevel;level>=0;--level) {
-        prune<<<(options.slots+255)/256,256>>>(p.s,options,center,stamp,level);check(cudaGetLastError());}};
+        prune<<<(options.slots+255)/256,256,0,p.stream>>>(p.s,options,center,stamp,level);check(cudaGetLastError());}};
     pruneLevels(p.options);
-    check(cudaMemset(p.budgetCount,0,sizeof(unsigned long long)));
+    check(cudaMemsetAsync(p.budgetCount,0,sizeof(unsigned long long),p.stream));
     if(!groups.empty()) {
-        check(cudaMemcpy(p.samples,samples.data(),sizeof(Sample)*samples.size(),cudaMemcpyHostToDevice));
-        check(cudaMemcpy(p.groups,groups.data(),sizeof(Group)*groups.size(),cudaMemcpyHostToDevice));
-        budget<<<(int(groups.size())+63)/64,64>>>(p.s,p.options,p.groups,int(groups.size()),p.samples,p.budgetCount);check(cudaGetLastError());
+        std::copy(samples.begin(),samples.end(),p.hostSamples);
+        std::copy(groups.begin(),groups.end(),p.hostGroups);
+        std::sort(p.hostGroups,p.hostGroups+groups.size(),[](const Group& a,const Group& b) {
+            return (a.end-a.begin)>(b.end-b.begin);
+        });
+        check(cudaMemcpyAsync(p.samples,p.hostSamples,sizeof(Sample)*samples.size(),cudaMemcpyHostToDevice,p.stream));
+        check(cudaMemcpyAsync(p.groups,p.hostGroups,sizeof(Group)*groups.size(),cudaMemcpyHostToDevice,p.stream));
+        budget<<<(int(groups.size())+63)/64,64,0,p.stream>>>(p.s,p.options,p.groups,int(groups.size()),p.samples,p.budgetCount);check(cudaGetLastError());
     }
-    unsigned long long additional=0;int allocated=0,freeCount=0;
-    check(cudaMemcpy(&additional,p.budgetCount,sizeof(additional),cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(&allocated,p.s.allocated,sizeof(int),cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(&freeCount,p.s.freeCount,sizeof(int),cudaMemcpyDeviceToHost));
+    check(cudaMemcpyAsync(p.hostBudget,p.budgetCount,sizeof(unsigned long long),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaMemcpyAsync(p.hostCounts,p.s.allocated,sizeof(int),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaMemcpyAsync(p.hostCounts+1,p.s.freeCount,sizeof(int),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaStreamSynchronize(p.stream));
+    const unsigned long long additional=*p.hostBudget;
+    const int allocated=p.hostCounts[0],freeCount=p.hostCounts[1];
     p.grow(uint64_t(allocated-freeCount)+additional,allocated,freeCount);
     if(++p.batches%32==0) {
-        check(cudaMemset(p.spareSlots,0,sizeof(Slot)*p.options.slots));
-        rehash<<<(p.options.capacity+255)/256,256>>>(p.s,p.options,p.spareSlots);check(cudaGetLastError());std::swap(p.s.slots,p.spareSlots);
+        check(cudaMemsetAsync(p.spareSlots,0,sizeof(Slot)*p.options.slots,p.stream));
+        const int rehashN=std::max(1,allocated);
+        rehash<<<(rehashN+255)/256,256,0,p.stream>>>(p.s,p.options,p.spareSlots);check(cudaGetLastError());std::swap(p.s.slots,p.spareSlots);
     }
     if(!groups.empty()) {
-        update<<<(int(groups.size())+31)/32,32>>>(p.s,p.options,p.groups,int(groups.size()),p.samples,stamp);check(cudaGetLastError());
+        update<<<(int(groups.size())+127)/128,128,0,p.stream>>>(p.s,p.options,p.groups,int(groups.size()),p.samples,stamp);check(cudaGetLastError());
     }
-    check(cudaDeviceSynchronize());
+    check(cudaStreamSynchronize(p.stream));
 }
 // 每查询点独立关联；查询暂存上限65536，超限抛 length_error；回传拷贝保证返回数组已就绪。
 std::vector<Association> CudaHashMap::query(const std::vector<Query>& queries) const {
     auto& p=*impl_;if(queries.size()>batchCapacity) throw std::length_error("LiDAR CUDA query exceeds fixed pool");
     std::vector<Association> result(queries.size());if(queries.empty()) return result;
-    check(cudaMemcpy(p.queries,queries.data(),sizeof(Query)*queries.size(),cudaMemcpyHostToDevice));
-    associate<<<(int(queries.size())+63)/64,64>>>(p.s,p.options,p.queries,int(queries.size()),p.associations);check(cudaGetLastError());
-    check(cudaMemcpy(result.data(),p.associations,sizeof(Association)*result.size(),cudaMemcpyDeviceToHost));return result;
+    std::copy(queries.begin(),queries.end(),p.hostQueries);
+    check(cudaMemcpyAsync(p.queries,p.hostQueries,sizeof(Query)*queries.size(),cudaMemcpyHostToDevice,p.stream));
+    associate<<<(int(queries.size())+63)/64,64,0,p.stream>>>(p.s,p.options,p.queries,int(queries.size()),p.associations);check(cudaGetLastError());
+    check(cudaMemcpyAsync(p.hostAssociations,p.associations,sizeof(Association)*queries.size(),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaStreamSynchronize(p.stream));
+    std::copy(p.hostAssociations,p.hostAssociations+queries.size(),result.begin());
+    return result;
 }
 HierarchicalHashMap::Statistics CudaHashMap::statistics() const {
-    auto& p=*impl_;check(cudaMemset(p.counts,0,5*sizeof(int)));
-    countNodes<<<(p.options.capacity+255)/256,256>>>(p.s,p.options.capacity,p.counts);check(cudaGetLastError());
-    int host[5]{};check(cudaMemcpy(host,p.counts,4*sizeof(int),cudaMemcpyDeviceToHost));check(cudaMemcpy(host+4,p.s.dropped,sizeof(int),cudaMemcpyDeviceToHost));
-    return {size_t(host[0]),size_t(host[1]),size_t(host[2]),size_t(host[3]),host[4]};
+    auto& p=*impl_;
+    check(cudaMemcpyAsync(p.hostCounts+5,p.s.allocated,sizeof(int),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaStreamSynchronize(p.stream));
+    const int allocated=p.hostCounts[5];
+    check(cudaMemsetAsync(p.counts,0,5*sizeof(int),p.stream));
+    if(allocated>0) {countNodes<<<(allocated+255)/256,256,0,p.stream>>>(p.s,allocated,p.counts);check(cudaGetLastError());}
+    check(cudaMemcpyAsync(p.hostCounts,p.counts,5*sizeof(int),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaMemcpyAsync(p.hostCounts+6,p.s.dropped,sizeof(int),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaStreamSynchronize(p.stream));
+    return {size_t(p.hostCounts[0]),size_t(p.hostCounts[1]),size_t(p.hostCounts[2]),size_t(p.hostCounts[3]),p.hostCounts[6]};
 }
 // 先统计全图有效样本数，再用全局原子序号控制显示配额；GPU 线程调度可能影响具体选点顺序。
 // 该限量导出不改变节点充分统计，也不作为残差或插图输入。
@@ -145,13 +185,21 @@ std::vector<Vec> CudaHashMap::points(size_t maximum,bool centers) const {
     auto& p=*impl_;if(!maximum)return {};
     // Spatial distribution across hash indices is already decorrelated. The
     // output is display-only; selection never enters a factor or map update.
-    const auto stats=statistics();int total=0;check(cudaMemcpy(&total,p.counts+4,sizeof(int),cudaMemcpyDeviceToHost));
+    const auto stats=statistics();int total=p.hostCounts[4];
     if(centers) total=int(stats.planes);const int limit=int(std::min(maximum,size_t(total)));if(!limit) return {};
+    const int allocated=p.hostCounts[5];
+    if(allocated<=0) return {};
     p.reserveDisplay(limit);
-    check(cudaMemset(p.counts,0,sizeof(int)));
-    exportPoints<<<(p.options.capacity+255)/256,256>>>(p.s,p.options.capacity,centers,total,limit,p.counts,p.display);check(cudaGetLastError());
-    int count=0;check(cudaMemcpy(&count,p.counts,sizeof(int),cudaMemcpyDeviceToHost));count=std::min(count,limit);
-    std::vector<Vec> output(count);if(count) check(cudaMemcpy(output.data(),p.display,sizeof(Vec)*count,cudaMemcpyDeviceToHost));return output;
+    check(cudaMemsetAsync(p.counts,0,sizeof(int),p.stream));
+    exportPoints<<<(allocated+255)/256,256,0,p.stream>>>(p.s,allocated,centers,total,limit,p.counts,p.display);check(cudaGetLastError());
+    check(cudaMemcpyAsync(p.hostCounts,p.counts,sizeof(int),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaStreamSynchronize(p.stream));
+    const int count=std::min(p.hostCounts[0],limit);
+    std::vector<Vec> output(count);if(count) {
+        check(cudaMemcpyAsync(output.data(),p.display,sizeof(Vec)*count,cudaMemcpyDeviceToHost,p.stream));
+        check(cudaStreamSynchronize(p.stream));
+    }
+    return output;
 }
 namespace detail {
 namespace {
@@ -161,11 +209,20 @@ __global__ void deskewKernel(DeskewParameters p,const DeskewSegment* segments,in
 // 去畸变暂存与地图池分离；cudaDeskew 以 thread_local 持有，避免不同主机线程共享点结果缓存。
 // IMU 段池固定4096，点/结果池按需增长；析构统一 cudaFree。
 struct DeskewPool {
+    cudaStream_t stream=nullptr;
     DeskewSegment* segments=nullptr;Point* points=nullptr;DeskewResult* results=nullptr;
+    DeskewSegment* hostSegments=nullptr;Point* hostPoints=nullptr;DeskewResult* hostResults=nullptr;
     size_t pointCapacity=batchCapacity,resultCapacity=batchCapacity;
-    DeskewPool() {try {reserve(segments,4096);reserve(points,batchCapacity);reserve(results,batchCapacity);}
-        catch(...) {cudaFree(segments);cudaFree(points);cudaFree(results);throw;}}
-    ~DeskewPool() {cudaFree(segments);cudaFree(points);cudaFree(results);}
+    DeskewPool() {try {check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        reserve(segments,4096);reserve(points,batchCapacity);reserve(results,batchCapacity);
+        reservePinned(hostSegments,4096);reservePinned(hostPoints,batchCapacity);reservePinned(hostResults,batchCapacity);}
+        catch(...) {cudaFree(segments);cudaFree(points);cudaFree(results);
+        cudaFreeHost(hostSegments);cudaFreeHost(hostPoints);cudaFreeHost(hostResults);
+        if(stream) cudaStreamDestroy(stream);throw;}}
+    ~DeskewPool() {if(stream) cudaStreamSynchronize(stream);
+        cudaFree(segments);cudaFree(points);cudaFree(results);
+        cudaFreeHost(hostSegments);cudaFreeHost(hostPoints);cudaFreeHost(hostResults);
+        if(stream) cudaStreamDestroy(stream);}
 };
 }
 // 将主机已积分的段起点与原始点上传，每线程 deskewOne 独立计算一个点并回传同序结果。
@@ -174,11 +231,17 @@ void cudaDeskew(const DeskewParameters& p,const std::vector<DeskewSegment>& segm
     if(segments.size()>4096) throw std::length_error("LiDAR CUDA deskew exceeds segment pool");
     results.resize(points.size());if(points.empty()) return;
     static thread_local DeskewPool pool;
-    growInput(pool.points,pool.pointCapacity,points.size());growInput(pool.results,pool.resultCapacity,points.size());
-    check(cudaMemcpy(pool.segments,segments.data(),sizeof(DeskewSegment)*segments.size(),cudaMemcpyHostToDevice));
-    check(cudaMemcpy(pool.points,points.data(),sizeof(Point)*points.size(),cudaMemcpyHostToDevice));
-    deskewKernel<<<(int(points.size())+127)/128,128>>>(p,pool.segments,int(segments.size()),pool.points,int(points.size()),pool.results);check(cudaGetLastError());
-    check(cudaMemcpy(results.data(),pool.results,sizeof(DeskewResult)*results.size(),cudaMemcpyDeviceToHost));
+    const size_t oldPointCap=pool.pointCapacity,oldResultCap=pool.resultCapacity;
+    growInput(pool.points,pool.pointCapacity,points.size());growPinned(pool.hostPoints,oldPointCap,pool.pointCapacity);
+    growInput(pool.results,pool.resultCapacity,points.size());growPinned(pool.hostResults,oldResultCap,pool.resultCapacity);
+    std::copy(segments.begin(),segments.end(),pool.hostSegments);
+    std::copy(points.begin(),points.end(),pool.hostPoints);
+    check(cudaMemcpyAsync(pool.segments,pool.hostSegments,sizeof(DeskewSegment)*segments.size(),cudaMemcpyHostToDevice,pool.stream));
+    check(cudaMemcpyAsync(pool.points,pool.hostPoints,sizeof(Point)*points.size(),cudaMemcpyHostToDevice,pool.stream));
+    deskewKernel<<<(int(points.size())+127)/128,128,0,pool.stream>>>(p,pool.segments,int(segments.size()),pool.points,int(points.size()),pool.results);check(cudaGetLastError());
+    check(cudaMemcpyAsync(pool.hostResults,pool.results,sizeof(DeskewResult)*results.size(),cudaMemcpyDeviceToHost,pool.stream));
+    check(cudaStreamSynchronize(pool.stream));
+    std::copy(pool.hostResults,pool.hostResults+results.size(),results.begin());
 }
 }
 }

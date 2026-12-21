@@ -55,7 +55,8 @@ public:
     // already include manifold PlusJacobian. The non-const graph argument supplies Ceres
     // mutable pointer types; this Evaluate path does not intentionally modify its values.
     bool linearize(BackendGraph& graph, const std::vector<FactorId>& factors,
-        bool includePrior, bool applyLoss, LinearizedSystem& result, std::string& error) const;
+        bool includePrior, bool applyLoss, LinearizedSystem& result, std::string& error,
+        bool validateInput = true) const;
     // Rank-aware PSD solve; never adds diagonal damping to the historical prior/gauge nullspace.
     // Solves all RHS columns using the same eigensystem. Null directions use zero
     // reciprocal eigenvalue; significantly negative information is an error.

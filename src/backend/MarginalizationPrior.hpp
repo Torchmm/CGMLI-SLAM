@@ -36,11 +36,13 @@ public:
     const Eigen::MatrixXd& squareRootInformation() const { return A_; }
     const Eigen::VectorXd& residualAtReference() const { return r0_; }
 private:
+    enum class ManifoldKind { Euclidean, LeftSE3, LeftSO3, Generic };
     // offsets_ indexes tangent columns of A_, while references_ stores ambient values.
     std::vector<BlockKey> keys_;
     std::vector<int> tangentSizes_, offsets_;
     std::vector<Eigen::VectorXd> references_;
     std::vector<std::shared_ptr<::ceres::Manifold>> manifolds_;
+    std::vector<ManifoldKind> manifoldKinds_;
     Eigen::MatrixXd A_; // A^T*A is the supported Schur information matrix.
     Eigen::VectorXd r0_; // A^T*r0 is its normal-equation gradient at the reference.
 };

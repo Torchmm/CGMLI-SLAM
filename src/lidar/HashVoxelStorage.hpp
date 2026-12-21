@@ -101,51 +101,78 @@ CGMLI_LIDAR_HD inline uint64_t insertionBudget(Storage s,const Options& o,Group 
 CGMLI_LIDAR_HD inline void updateRoot(Storage s,const Options& o,Group group,const Sample* points,uint64_t stamp) {
 // 新根当前仍可访问完整输入组：每层只向父状态为Split的子体素送点，再统一拟合该层。
 // 若父已能解释为平面，不创建细层；父分裂后不靠有限显示库重建这批密集几何。
-    if(find(s,o,group.root)<0) {
+    const int existingRoot = find(s,o,group.root);
+    if(existingRoot<0) {
         // A new root has the complete input group in memory. On subdivision,
         // distribute those real points, not the 24-point display reservoir.
         // This is essential for the dense stationary startup map.
-        for(int level=0;level<=o.maxLevel;++level) {
+        int rootIdx = -1;
+        for(int i=group.begin;i<group.end;++i) {
+            const int index=ensure(s,o,group.root);
+            if(index>=0) { rootIdx=index; addSample(s.nodes[index],points[i],stamp); }
+        }
+        if(rootIdx<0) return;
+        fit(s.nodes[rootIdx],o);
+        if(s.nodes[rootIdx].state!=State::Split) return;
+        s.nodes[rootIdx].sampleCount=0;
+        for(int level=1;level<=o.maxLevel;++level) {
             for(int i=group.begin;i<group.end;++i) {
-                if(level) {
-                    const int parent=find(s,o,keyOf(points[i].point,o,level-1));
-                    if(parent<0||s.nodes[parent].state!=State::Split)continue;
-                }
+                const int parent=find(s,o,keyOf(points[i].point,o,level-1));
+                if(parent<0||s.nodes[parent].state!=State::Split)continue;
                 const int index=ensure(s,o,keyOf(points[i].point,o,level));
                 if(index>=0)addSample(s.nodes[index],points[i],stamp);
             }
+            bool anySplit=false;
             const int divisions=1<<level;
             for(int x=0;x<divisions;++x)for(int y=0;y<divisions;++y)for(int z=0;z<divisions;++z) {
                 const Key key{group.root.x*divisions+x,group.root.y*divisions+y,group.root.z*divisions+z,level};
                 const int index=find(s,o,key);if(index<0)continue;
-                fit(s.nodes[index],o);if(s.nodes[index].state==State::Split)s.nodes[index].sampleCount=0;
+                fit(s.nodes[index],o);
+                if(s.nodes[index].state==State::Split) { s.nodes[index].sampleCount=0; anySplit=true; }
             }
+            if(!anySplit) break;
         }
         return;
     }
+    if(s.nodes[existingRoot].state!=State::Split) {
+        Node& rootNode=s.nodes[existingRoot];
+        for(int i=group.begin;i<group.end;++i) addSample(rootNode,points[i],stamp);
+        fit(rootNode,o);
+        if(rootNode.state!=State::Split) return;
+        for(unsigned i=0;i<rootNode.sampleCount;++i) {
+            const int child=ensure(s,o,keyOf(rootNode.samples[i].point,o,1));
+            if(child>=0) addSample(s.nodes[child],rootNode.samples[i],stamp);
+        }
+        rootNode.sampleCount=0;
+    } else {
+        s.nodes[existingRoot].lastUpdate=stamp;
 // 已有树先沿Split路径下行，在首个非Split节点吸收新点并退出；路由父仅更新lastUpdate。
 // 随后按层拟合，只有本stamp刚更新的非Split节点参与，旧面不会无故重新播种。
-    for(int i=group.begin;i<group.end;++i) {
-        for(int level=0;level<=o.maxLevel;++level) {
-            const Key key=keyOf(points[i].point,o,level);
-            const int index=ensure(s,o,key);if(index<0) break;
-            Node& node=s.nodes[index];
-            if(node.state==State::Split) {node.lastUpdate=stamp;continue;}
-            addSample(node,points[i],stamp);break;
+        for(int i=group.begin;i<group.end;++i) {
+            for(int level=1;level<=o.maxLevel;++level) {
+                const Key key=keyOf(points[i].point,o,level);
+                const int index=ensure(s,o,key);if(index<0) break;
+                Node& node=s.nodes[index];
+                if(node.state==State::Split) {node.lastUpdate=stamp;continue;}
+                addSample(node,points[i],stamp);break;
+            }
         }
     }
 // 父节点 Split 后清 sampleCount，只保留路由和统计元数据，避免父子面同时作为重复表面竞争。
     // Breadth-first traversal by integer coordinates; no octree pointers and no
     // recursive device stack. Newly split parents seed their children once.
-    for(int level=0;level<=o.maxLevel;++level) {
+    for(int level=1;level<=o.maxLevel;++level) {
+        bool anySplit=false;
         const int divisions=1<<level;
         for(int x=0;x<divisions;++x) for(int y=0;y<divisions;++y) for(int z=0;z<divisions;++z) {
             Key key{group.root.x*divisions+x,group.root.y*divisions+y,group.root.z*divisions+z,level};
             const int index=find(s,o,key);if(index<0) continue;
             Node& node=s.nodes[index];
-            if(node.state==State::Split || node.lastUpdate!=stamp) continue;
+            if(node.state==State::Split) { anySplit=true; continue; }
+            if(node.lastUpdate!=stamp) continue;
             fit(node,o);
             if(node.state==State::Split) {
+                anySplit=true;
                 for(unsigned i=0;i<node.sampleCount;++i) {
                     const int child=ensure(s,o,keyOf(node.samples[i].point,o,level+1));
                     if(child>=0) addSample(s.nodes[child],node.samples[i],stamp);
@@ -153,35 +180,50 @@ CGMLI_LIDAR_HD inline void updateRoot(Storage s,const Options& o,Group group,con
                 node.sampleCount=0; // Parent remains routing metadata, never a second surface.
             }
         }
+        if(!anySplit) break;
     }
 }
 // 按量程计算有限搜索半径，扫描邻接根体素；只有 Split 祖先才下降细层。
 // 子体素包围盒到查询球的距离先剪枝，再调用 consider 执行面支撑/概率门控，陈旧后代不可越级竞争。
 CGMLI_LIDAR_HD inline Association query(Storage s,const Options& o,const Query& q) {
     Association best{};
-    const Key root=keyOf(q.point,o,0);
     const double radius=minimum(o.searchMax,o.searchMin+o.searchRatio*q.range);
-// 根搜索取ceil(radius/rootSize)个格子覆盖查询球，不只查当前根；
-// 细层再用点到子体素AABB的距离剪枝，真正平面选择统一交给consider。
-    const int extent=int(ceil(radius/o.rootSize));
-    const int side=2*extent+1;
-    for(int cell=0;cell<side*side*side;++cell) {
-        const Key parent{root.x+cell/(side*side)-extent,root.y+(cell/side)%side-extent,root.z+cell%side-extent,0};
+    const double radius2=radius*radius;
+    const double invRoot=1.0/o.rootSize;
+    const int minX=int(floor((q.point.x-radius)*invRoot)), maxX=int(floor((q.point.x+radius)*invRoot));
+    const int minY=int(floor((q.point.y-radius)*invRoot)), maxY=int(floor((q.point.y+radius)*invRoot));
+    const int minZ=int(floor((q.point.z-radius)*invRoot)), maxZ=int(floor((q.point.z+radius)*invRoot));
+    auto cellSep2=[&](int gx,int gy,int gz,double size) {
+        const double lx=gx*size, ly=gy*size, lz=gz*size;
+        const double dx=maximum(0.0,maximum(lx-q.point.x,q.point.x-lx-size));
+        const double dy=maximum(0.0,maximum(ly-q.point.y,q.point.y-ly-size));
+        const double dz=maximum(0.0,maximum(lz-q.point.z,q.point.z-lz-size));
+        return dx*dx+dy*dy+dz*dz;
+    };
+    Key stack[32];
+    for(int px=minX;px<=maxX;++px) for(int py=minY;py<=maxY;++py) for(int pz=minZ;pz<=maxZ;++pz) {
+        if(cellSep2(px,py,pz,o.rootSize)>radius2) continue;
+        const Key parent{px,py,pz,0};
         const int rootIndex=find(s,o,parent);if(rootIndex<0) continue;
         const auto& node=s.nodes[rootIndex];
         if(node.state!=State::Split) {consider(node,q,o,best);continue;}
-        for(int level=1;level<=o.maxLevel;++level) {
-            const int divisions=1<<level;const double size=cellSize(o,level);
-            for(int a=0;a<divisions;++a) for(int b=0;b<divisions;++b) for(int c=0;c<divisions;++c) {
-                Key key{parent.x*divisions+a,parent.y*divisions+b,parent.z*divisions+c,level};
-                // Only descend through split ancestors. Stale descendants can never
-                // compete against a retained coarser plane.
-                if(level>1) {const int ancestor=find(s,o,{int(floor(key.x/2.0)),int(floor(key.y/2.0)),int(floor(key.z/2.0)),level-1});
-                    if(ancestor<0 || s.nodes[ancestor].state!=State::Split) continue;}
-                Vec lower{key.x*size,key.y*size,key.z*size};double separation=0;
-                for(int k=0;k<3;++k) {const double d=maximum(0,maximum(lower[k]-q.point[k],q.point[k]-lower[k]-size));separation+=d*d;}
-                if(separation>radius*radius) continue;
-                const int index=find(s,o,key);if(index>=0) consider(s.nodes[index],q,o,best);
+        if(o.maxLevel<1) continue;
+        int top=0;
+        stack[top++]=parent;
+        while(top>0) {
+            const Key k=stack[--top];
+            const int childLevel=k.level+1;
+            const double size=cellSize(o,childLevel);
+            for(int a=0;a<2;++a) for(int b=0;b<2;++b) for(int c=0;c<2;++c) {
+                const Key ck{2*k.x+a,2*k.y+b,2*k.z+c,childLevel};
+                if(cellSep2(ck.x,ck.y,ck.z,size)>radius2) continue;
+                const int index=find(s,o,ck);if(index<0) continue;
+                const auto& child=s.nodes[index];
+                if(child.state==State::Split) {
+                    if(childLevel<o.maxLevel) stack[top++]=ck;
+                } else {
+                    consider(child,q,o,best);
+                }
             }
         }
     }
@@ -191,17 +233,19 @@ CGMLI_LIDAR_HD inline Association query(Storage s,const Options& o,const Query& 
 // 上层按深→浅调用确保先处理子节点，再判断父是否孤立；stamp 此函数当前未用于年龄裁剪。
 CGMLI_LIDAR_HD inline void pruneSlot(Storage s,const Options& o,int index,Vec center,uint64_t stamp) {
     auto& slot=s.slots[index];if(slot.status!=2) return;
+    const double divisions=double(1<<slot.key.level);
+    const Vec cellCenter{(floor(slot.key.x/divisions)+0.5)*o.rootSize,(floor(slot.key.y/divisions)+0.5)*o.rootSize,
+        (floor(slot.key.z/divisions)+0.5)*o.rootSize};
+    const bool outOfRadius=dot(cellCenter-center,cellCenter-center)>o.radius*o.radius;
     auto& node=s.nodes[slot.index];
-    const double divisions=double(1<<node.key.level);
-    const Vec cellCenter{(floor(node.key.x/divisions)+0.5)*o.rootSize,(floor(node.key.y/divisions)+0.5)*o.rootSize,
-        (floor(node.key.z/divisions)+0.5)*o.rootSize};
-    bool orphan=false;
-    if(node.state==State::Split) {
-        orphan=true;
+    bool prune=outOfRadius;
+    if(!prune && node.state==State::Split) {
+        bool orphan=true;
         for(int x=0;x<2&&orphan;++x) for(int y=0;y<2&&orphan;++y) for(int z=0;z<2&&orphan;++z)
             if(find(s,o,{2*node.key.x+x,2*node.key.y+y,2*node.key.z+z,node.key.level+1})>=0) orphan=false;
+        prune=orphan;
     }
-    if(!orphan&&dot(cellCenter-center,cellCenter-center)<=o.radius*o.radius) return;
+    if(!prune) return;
     node.state=State::Empty;node.sampleCount=0;slot.status=3;
 // 节点回收到空闲表，槽留墓碑保持碰撞链连通；后续批次可复用节点索引。
 // 主机/设备外层把裁剪与插入分阶段执行，因此回收后写空闲表不会与本批ensure并发弹出。

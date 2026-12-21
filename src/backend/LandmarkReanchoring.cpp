@@ -12,6 +12,7 @@
 #include <tuple>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 #include <glog/logging.h>
 
 namespace cgmli { namespace backend {
@@ -280,6 +281,11 @@ bool SlidingWindowManager::reanchorOutgoing(StateId outgoing,BackendGraph& graph
     if(!options_.autoReanchorLandmarks || frames_.epochs_.at(outgoing).visual==SensorHealth::Invalid) return true;
     std::set<BlockKey> priorKeys;
     if(graph.prior) priorKeys.insert(graph.prior->keys().begin(),graph.prior->keys().end());
+    std::unordered_set<uint64_t> externalLandmarks;
+    for(const auto& factor:graph.factors) {
+        if(store.byFactor_.count(factor.first)) continue;
+        for(auto key:factor.second.keys) if(key.kind==BlockKind::Landmark) externalLandmarks.insert(key.id);
+    }
     for(auto& item:store.landmarks_) {
         const auto original=item.second;
         if(!original.initialized || original.anchor.frameId!=outgoing.value()) continue;
@@ -288,15 +294,11 @@ bool SlidingWindowManager::reanchorOutgoing(StateId outgoing,BackendGraph& graph
         const auto why=[&](const char* reason) { if(reasons) (*reasons)[item.first]=reason; };
         if(priorKeys.count(rho)) { why("historical_prior_coupled"); continue; }
         if(!oldAnchor || oldAnchor->bearingVelocity.norm()>1e-12) { why("missing_or_time_varying_anchor"); continue; }
-        bool eligible=true;
+        bool eligible=!externalLandmarks.count(item.first.value());
         for(const auto& key:store.ofLandmark(item.first)) {
             const auto observation=store.find(key);
             if(observation->use==ObservationUse::Absorbed || observation->bearingVelocity.norm()>1e-12) eligible=false;
         }
-        // An arbitrary non-visual cost may encode the old inverse-depth chart. Without
-        // its explicit transport, changing rho would silently change that measurement.
-        for(const auto& factor:graph.factors) if(std::find(factor.second.keys.begin(),factor.second.keys.end(),rho)!=factor.second.keys.end()
-            && !store.byFactor_.count(factor.first)) eligible=false;
         if(!eligible) { why("absorbed_motion_or_external_factor"); continue; }
         Eigen::Vector3d point; kinematics::Transformation oldCamera;
         if(!pointWorld(graph,store,item.first,point,error)

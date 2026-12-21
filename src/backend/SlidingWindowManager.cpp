@@ -12,6 +12,7 @@
 #include <cmath>
 #include <chrono>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace cgmli {
     namespace backend {
@@ -805,10 +806,15 @@ namespace cgmli {
                     p.lastTransitionFrame=order_.back().value(); ++p.demotionCount;
                     event.initializations=p.initializationCount; event.resets=p.resetCount; event.demotions=p.demotionCount;
                     out.trackTransitions.push_back(std::move(event)); out.schurPreservedTracks.push_back(p.id);
+                }
+                if (!out.schurPreservedTracks.empty()) {
+                    std::unordered_set<uint64_t> preserved;
+                    preserved.reserve(out.schurPreservedTracks.size());
+                    for (auto id : out.schurPreservedTracks) preserved.insert(id.value());
                     // This identity survives; its OLD optimization coordinate did
                     // not. Exclude it from true retirement statistics/receipts.
                     out.retirements.erase(std::remove_if(out.retirements.begin(),out.retirements.end(),[&](const auto& detail) {
-                        if(detail.id!=p.id) return false;
+                        if(!preserved.count(detail.id.value())) return false;
                         if(detail.initialized) { --out.retiredMature; if(detail.survivingLive) --out.retiredMatureWithLiveViews; }
                         else --out.retiredSeeds;
                         return true;

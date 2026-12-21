@@ -7,7 +7,9 @@
 #include "CudaHashMap.hpp"
 #endif
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 namespace cgmli::lidar {
 using namespace hashvoxel;
@@ -62,20 +64,37 @@ void HierarchicalHashMap::insert(std::vector<Sample> points,Vec center,uint64_t 
         return !std::isfinite(s.point.x)||!std::isfinite(s.point.y)||!std::isfinite(s.point.z)
             ||maximum(fabs(s.point.x),maximum(fabs(s.point.y),fabs(s.point.z)))>1e6;
     }),points.end());
-    const auto less=[&](const Sample& a,const Sample& b) {const auto x=keyOf(a.point,o,0),y=keyOf(b.point,o,0);
-        return std::tie(x.x,x.y,x.z)<std::tie(y.x,y.y,y.z);};
-    std::stable_sort(points.begin(),points.end(),less);
+    struct KeyIdx { int x, y, z; uint32_t idx; };
+    std::vector<KeyIdx> keyed(points.size());
+    const double invRoot = 1.0 / o.rootSize;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const auto& pt = points[i].point;
+        keyed[i] = { int(std::floor(pt.x * invRoot)), int(std::floor(pt.y * invRoot)),
+            int(std::floor(pt.z * invRoot)), uint32_t(i) };
+    }
+    std::stable_sort(keyed.begin(), keyed.end(), [](const KeyIdx& a, const KeyIdx& b) {
+        if (a.x != b.x) return a.x < b.x;
+        if (a.y != b.y) return a.y < b.y;
+        return a.z < b.z;
+    });
+    std::vector<Sample> sorted(points.size());
+    for (size_t i = 0; i < keyed.size(); ++i) sorted[i] = points[keyed[i].idx];
+    points.swap(sorted);
     std::vector<Group> groups;
-    for(size_t i=0;i<points.size();) {const auto key=keyOf(points[i].point,o,0);size_t end=i+1;
-        while(end<points.size() && keyOf(points[end].point,o,0)==key) ++end;
-        groups.push_back({key,int(i),int(end)});i=end;}
+    for(size_t i=0;i<keyed.size();) {
+        const Key key{keyed[i].x, keyed[i].y, keyed[i].z, 0};
+        size_t end=i+1;
+        while(end<keyed.size() && keyed[end].x==key.x && keyed[end].y==key.y && keyed[end].z==key.z) ++end;
+        groups.push_back({key,int(i),int(end)});
+        i=end;
+    }
 #ifdef CGMLI_ENABLE_CUDA_ORB
     if(p.gpu) {p.gpu->insert(points,groups,center,stamp);return;}
 #endif
     auto storage=p.storage();
     const auto prune=[&](Options options) {
         for(int level=options.maxLevel;level>=0;--level) for(int i=0;i<options.slots;++i)
-            if(p.slots[i].status==2&&p.nodes[p.slots[i].index].key.level==level) pruneSlot(storage,options,i,center,stamp);
+            if(p.slots[i].status==2&&p.slots[i].key.level==level) pruneSlot(storage,options,i,center,stamp);
     };
     prune(o);
     uint64_t additional=0;for(const auto& group:groups)additional+=insertionBudget(storage,p.options,group,points.data());
@@ -93,8 +112,30 @@ std::vector<Association> HierarchicalHashMap::query(const std::vector<Query>& qu
 #ifdef CGMLI_ENABLE_CUDA_ORB
     if(p.gpu) return p.gpu->query(queries);
 #endif
-    std::vector<Association> result;result.reserve(queries.size());
-    for(const auto& point:queries) result.push_back(hashvoxel::query(p.storage(),p.options,point));return result;
+    std::vector<Association> result(queries.size());
+    const auto storage = p.storage();
+    if (queries.size() >= 256) {
+        const size_t threads = std::min<size_t>(4, std::max<size_t>(1, std::thread::hardware_concurrency()));
+        if (threads > 1) {
+            std::atomic<size_t> next{ 0 };
+            auto work = [&]() {
+                for (;;) {
+                    const size_t begin = next.fetch_add(64, std::memory_order_relaxed);
+                    if (begin >= queries.size()) break;
+                    const size_t end = std::min(begin + 64, queries.size());
+                    for (size_t i = begin; i < end; ++i) result[i] = hashvoxel::query(storage, p.options, queries[i]);
+                }
+            };
+            std::vector<std::thread> workers;
+            workers.reserve(threads - 1);
+            for (size_t t = 1; t < threads; ++t) workers.emplace_back(work);
+            work();
+            for (auto& w : workers) w.join();
+            return result;
+        }
+    }
+    for(size_t i=0;i<queries.size();++i) result[i]=hashvoxel::query(storage,p.options,queries[i]);
+    return result;
 }
 HierarchicalHashMap::Statistics HierarchicalHashMap::statistics() const {
     auto& p=*impl_;

@@ -90,6 +90,39 @@ std::vector<Point> decodePoints(const CloudLayout& c,const std::vector<CloudFiel
     result.reserve(size_t(c.width)*c.height);
     invalid=0;
     constexpr double maxFloat=std::numeric_limits<float>::max();
+    const uint16_t endianProbe=1;
+    const bool nativeBigEndian=*reinterpret_cast<const uint8_t*>(&endianProbe)==0;
+    const bool fastStandard = (nativeBigEndian == c.bigEndian)
+        && f.x->datatype == 7 && f.y->datatype == 7 && f.z->datatype == 7
+        && f.intensity->datatype == 7 && f.ring->datatype == 4 && f.timestamp->datatype == 8;
+    if (fastStandard) {
+        const uint32_t ox = f.x->offset, oy = f.y->offset, oz = f.z->offset, oi = f.intensity->offset;
+        const uint32_t oring = f.ring->offset, ots = f.timestamp->offset;
+        for (uint32_t row = 0; row < c.height; ++row) {
+            const uint8_t* rowPtr = payload.data() + size_t(row) * c.rowStep;
+            for (uint32_t col = 0; col < c.width; ++col) {
+                const uint8_t* data = rowPtr + size_t(col) * c.pointStep;
+                float x, y, z, intensity;
+                uint16_t ring;
+                double seconds;
+                std::memcpy(&x, data + ox, 4);
+                std::memcpy(&y, data + oy, 4);
+                std::memcpy(&z, data + oz, 4);
+                std::memcpy(&intensity, data + oi, 4);
+                std::memcpy(&ring, data + oring, 2);
+                std::memcpy(&seconds, data + ots, 8);
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(intensity) || !std::isfinite(seconds)) {
+                    ++invalid; continue;
+                }
+                const long double ns = static_cast<long double>(seconds) * 1000000000.0L;
+                if (ns < 0 || ns >= static_cast<long double>(std::numeric_limits<int64_t>::max()) ||
+                    ns - scanEndNs < -1000000000.0L || ns - scanEndNs > 2000000.0L)
+                    throw std::invalid_argument("point time is inconsistent with Robot last-point scan header");
+                result.push_back({x, y, z, intensity, ring, int64_t(std::round(ns))});
+            }
+        }
+        return result;
+    }
     for(uint32_t row=0;row<c.height;++row) for(uint32_t col=0;col<c.width;++col) {
         const auto* data=payload.data()+size_t(row)*c.rowStep+size_t(col)*c.pointStep;
         const auto get=[&](const CloudField* field){return pointScalar(data,*field,c.bigEndian);};

@@ -64,8 +64,19 @@ CGMLI_LIDAR_HD inline void eigen(Mat a,double* values,Mat& v) {
         if(fabs(a(1,2))>fabs(a(p,q))) {p=1;q=2;}
         if(fabs(a(p,q))<1e-14) break;
         const double angle=0.5*atan2(2*a(p,q),a(q,q)-a(p,p)),c=cos(angle),s=sin(angle);
-        Mat j=identity();j(p,p)=j(q,q)=c;j(p,q)=s;j(q,p)=-s;
-        a=transpose(j)*a*j; v=v*j;
+        const double app=a(p,p), aqq=a(q,q), apq=a(p,q);
+        a(p,p)=c*c*app - 2.0*c*s*apq + s*s*aqq;
+        a(q,q)=s*s*app + 2.0*c*s*apq + c*c*aqq;
+        a(p,q)=a(q,p)=0.0;
+        const int r=3-p-q;
+        const double apr=a(p,r), aqr=a(q,r);
+        a(p,r)=a(r,p)=c*apr - s*aqr;
+        a(q,r)=a(r,q)=s*apr + c*aqr;
+        for(int row=0;row<3;++row) {
+            const double vp=v(row,p), vq=v(row,q);
+            v(row,p)=c*vp - s*vq;
+            v(row,q)=s*vp + c*vq;
+        }
     }
     for(int i=0;i<3;++i) values[i]=maximum(0,a(i,i));
     for(int i=0;i<2;++i) for(int j=i+1;j<3;++j) if(values[j]<values[i]) {
@@ -123,8 +134,12 @@ CGMLI_LIDAR_HD inline Key keyOf(Vec p,const Options& o,int level) {const double 
 CGMLI_LIDAR_HD inline Mat measurementCovariance(Vec ray,Mat rotation,const Options& o) {
     const double r2=dot(ray,ray),tangent=r2*o.angleSigma*o.angleSigma;
     Mat c=identity()*tangent;
-    if(r2>1e-12) for(int i=0;i<3;++i) for(int j=0;j<3;++j) c(i,j)+=(o.rangeSigma*o.rangeSigma-tangent)*ray[i]*ray[j]/r2;
-    return rotation*c*transpose(rotation);
+    if(r2>1e-12) {
+        const Vec u=rotation*ray;
+        const double coeff=(o.rangeSigma*o.rangeSigma-tangent)/r2;
+        for(int i=0;i<3;++i) for(int j=0;j<3;++j) c(i,j)+=coeff*u[i]*u[j];
+    }
+    return c;
 }
 CGMLI_LIDAR_HD inline int symmetricIndex(int a,int b) {
     if(a>b) {const int t=a;a=b;b=t;}
@@ -263,17 +278,17 @@ CGMLI_LIDAR_HD inline void consider(const Node& n,const Query& q,const Options& 
     double J[6]{d.x,d.y,d.z,-n.normal.x,-n.normal.y,-n.normal.z};
     double variance=o.residualSigma*o.residualSigma+o.mapSigma*o.mapSigma+dot(n.normal,q.covariance*n.normal)
         +n.curvatureError*n.curvatureError;
-    for(int r=0;r<6;++r) for(int c=0;c<6;++c) variance+=J[r]*n.planeCovariance[6*r+c]*J[c];
+    for(int r=0;r<6;++r) {
+        variance+=J[r]*J[r]*n.planeCovariance[6*r+r];
+        double off=0;
+        for(int c=r+1;c<6;++c) off+=n.planeCovariance[6*r+c]*J[c];
+        variance+=2.0*J[r]*off;
+    }
     variance=maximum(variance,1e-12);
     const double nis=error*error/variance;
-    // Gate every candidate BEFORE ranking. Among compatible surfaces, retain
-    // geometric proximity; comparing 1-D PDF heights across different planes can
-    // jump to a farther surface just because its estimated variance is smaller.
-    const double score=fabs(error)+0.12*sqrt(d2);
-// 先判NIS再排名：已有通过面时拒绝面不能覆盖它；尚无通过面仍可保留最接近的拒绝候选供调试。
-// 返回的support>0不等于found=true，调用方必须显式检查found才可建因子。
     const bool passed=nis<=o.nis;
     if(!passed&&best.found) return;
+    const double score=fabs(error)+0.12*sqrt(d2);
     if(passed==best.found&&score>=best.score) return;
     best={passed,n.key,n.mean,n.normal,n.count,variance,nis,score,n.curvatureError};
 }

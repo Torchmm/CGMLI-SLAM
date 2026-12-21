@@ -93,7 +93,12 @@ namespace cgmli {
                 if(!f.participates()) throw std::invalid_argument("ineligible factor passed to Ceres");
                 // Resolve by stable logical keys immediately before constructing the borrowed view.
                 // The order is the factor factory's ambient parameter order, not map iteration order.
-                std::vector<double*> p;
+                if (f.keys.size() <= 8) {
+                    std::array<double*, 8> p;
+                    for (size_t i = 0; i < f.keys.size(); ++i) p[i] = graph.blocks.at(f.keys[i]).value.data();
+                    return problem.AddResidualBlock(profiled?profiled:f.cost.get(), f.loss.get(), p.data(), static_cast<int>(f.keys.size()));
+                }
+                std::vector<double*> p; p.reserve(f.keys.size());
                 for (const auto& k : f.keys) p.push_back(graph.blocks.at(k).value.data());
                 return problem.AddResidualBlock(profiled?profiled:f.cost.get(), f.loss.get(), p);
             }

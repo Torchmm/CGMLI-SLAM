@@ -210,8 +210,18 @@ public:
             sensor[i]=sensorCoordinates(body[i],T_BS_,gyro_[i]);
         }
         const double* inputs[]{sensor[0].data(),sensor[0].data()+7,sensor[1].data(),sensor[1].data()+7};
+        const bool needJac0 = jacobians && jacobians[0];
+        const bool needSb0 = jacobians && jacobians[1];
+        const bool needJac1 = jacobians && jacobians[2];
+        const bool needSb1 = jacobians && jacobians[3];
+        const bool hasLever = T_BS_.r().squaredNorm() > 0.0;
         J7 poseJac[2]; J9 sbJac[2];
-        double* sensorJac[]{poseJac[0].data(),sbJac[0].data(),poseJac[1].data(),sbJac[1].data()};
+        double* sensorJac[]{
+            needJac0 ? poseJac[0].data() : nullptr,
+            (needSb0 || (needJac0 && hasLever)) ? sbJac[0].data() : nullptr,
+            needJac1 ? poseJac[1].data() : nullptr,
+            (needSb1 || (needJac1 && hasLever)) ? sbJac[1].data() : nullptr
+        };
         if(estimateGravity_) {
             const Eigen::Vector3d gravity=gravityMagnitude_*Eigen::Map<const Eigen::Vector3d>(parameters[4]);
             if(!cost_->EvaluateWithGravityVector(inputs,residuals,jacobians?sensorJac:nullptr,nullptr,gravity,
@@ -221,23 +231,50 @@ public:
             }
         } else if(!cost_->Evaluate(inputs,residuals,jacobians?sensorJac:nullptr)) return false;
         if(!Eigen::Map<const Eigen::Matrix<double,15,1>>(residuals).allFinite()) return false;
-        if(jacobians) for(int i=0;i<2;++i) {
-            if(!jacobians[2*i] && !jacobians[2*i+1]) continue;
-            // Differentiate only the inexpensive coordinate map; preintegration and
-            // its analytic whitened Jacobians are evaluated once, not per perturbation.
-            // 这里只对廉价的 B→S 坐标映射做中心差分，预积分及其解析白化 Jacobian 只评估一次。
-            // 环境导数交给后端流形转换到左 SE(3) 局部列，避免把既有 IMU 最小坐标直接当作后端坐标。
-            Matrix16 chain;
-            for(int column=0;column<16;++column) {
-                auto plus=body[i],minus=body[i]; const double h=1e-6*std::max(1.0,std::abs(body[i][column]));
-                plus[column]+=h; minus[column]-=h;
-                chain.col(column)=(sensorCoordinates(plus,T_BS_,gyro_[i])-sensorCoordinates(minus,T_BS_,gyro_[i]))/(2*h);
+        if(jacobians) {
+            const Eigen::Quaterniond q_BS = T_BS_.q();
+            const Eigen::Matrix3d R_BS = T_BS_.C();
+            const Eigen::Vector3d p_BS = T_BS_.r();
+            Eigen::Matrix4d rightQBS;
+            rightQBS <<
+                 q_BS.w(),  q_BS.z(), -q_BS.y(), q_BS.x(),
+                -q_BS.z(),  q_BS.w(),  q_BS.x(), q_BS.y(),
+                 q_BS.y(), -q_BS.x(),  q_BS.w(), q_BS.z(),
+                -q_BS.x(), -q_BS.y(), -q_BS.z(), q_BS.w();
+            for(int i=0;i<2;++i) {
+                if(!jacobians[2*i] && !jacobians[2*i+1]) continue;
+                Matrix16 chain = Matrix16::Zero();
+                chain.block<3,3>(0,0).setIdentity();
+                chain.block<9,9>(7,7).setIdentity();
+                const Eigen::Vector4d qRaw = body[i].segment<4>(3);
+                const double qNorm = qRaw.norm();
+                const double invNorm = 1.0 / qNorm;
+                const Eigen::Vector4d qUnit = qRaw * invNorm;
+                const Eigen::Quaterniond qB(qUnit[3], qUnit[0], qUnit[1], qUnit[2]);
+                const Eigen::Matrix3d R_B = qB.toRotationMatrix();
+                Eigen::Matrix<double,3,4> qLeftT;
+                qLeftT.leftCols<3>() = qB.w() * Eigen::Matrix3d::Identity() + backend::skew(qB.vec());
+                qLeftT.rightCols<1>() = -qB.vec();
+                qLeftT *= (2.0 * invNorm); // 4 * 0.5 * invNorm
+                if (hasLever) {
+                    const Eigen::Vector3d p_BS_W = R_B * p_BS;
+                    const Eigen::Matrix3d skewPBS = backend::skew(p_BS_W);
+                    chain.block<3,4>(0,3) = -skewPBS * qLeftT;
+                    const Eigen::Vector3d omegaS = gyro_[i] - body[i].segment<3>(10);
+                    const Eigen::Vector3d vLeverW = R_B * ((R_BS * omegaS).cross(p_BS));
+                    chain.block<3,4>(7,3) = -backend::skew(vLeverW) * qLeftT;
+                    chain.block<3,3>(7,10) = skewPBS * (R_B * R_BS);
+                }
+                chain.block<4,4>(3,3) = rightQBS * (invNorm * (Eigen::Matrix4d::Identity() - qUnit * qUnit.transpose()));
+                Eigen::Matrix<double,15,16> sensorDerivative;
+                if (jacobians[2*i]) sensorDerivative.leftCols<7>() = poseJac[i]; else sensorDerivative.leftCols<7>().setZero();
+                if (jacobians[2*i+1] || (jacobians[2*i] && hasLever)) sensorDerivative.rightCols<9>() = sbJac[i];
+                else sensorDerivative.rightCols<9>().setZero();
+                const Eigen::Matrix<double,15,16> result=sensorDerivative*chain;
+                if(!result.allFinite()) return false;
+                if(jacobians[2*i]) { Eigen::Map<J7> out(jacobians[2*i]); out=result.leftCols<7>(); }
+                if(jacobians[2*i+1]) { Eigen::Map<J9> out(jacobians[2*i+1]); out=result.rightCols<9>(); }
             }
-            Eigen::Matrix<double,15,16> sensorDerivative; sensorDerivative<<poseJac[i],sbJac[i];
-            const Eigen::Matrix<double,15,16> result=sensorDerivative*chain;
-            if(!result.allFinite()) return false;
-            if(jacobians[2*i]) { Eigen::Map<J7> out(jacobians[2*i]); out=result.leftCols<7>(); }
-            if(jacobians[2*i+1]) { Eigen::Map<J9> out(jacobians[2*i+1]); out=result.rightCols<9>(); }
         }
         return true;
     }

@@ -325,6 +325,7 @@ class ImuError :
   mutable information_t squareRootInformation_; ///< The square root information of this error term.
 
   /// \brief For gradient/hessian w.r.t. the sigmas.
+  mutable bool computeSigmaSensitivity_ = false;
   mutable AlignedVector<Eigen::Matrix<double,15,15>> dPdsigma_;
 
 };

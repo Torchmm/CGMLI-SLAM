@@ -101,19 +101,25 @@ __global__ void accumulateVisualPairs(const int* rows,const int* columns,const d
     }
 }
 
-__global__ void reduceSchur(const double* pose,const double* cross,const double* diagonal,const double* g,
+__global__ void invertSchurDiagonal(const double* diagonal,int ne,double* invDiag) {
+    const int k=int(blockIdx.x*blockDim.x+threadIdx.x);
+    if(k<ne) invDiag[k]=1.0/(diagonal[k]+1e-3*fmax(diagonal[k],1e-6));
+}
+
+__global__ void reduceSchur(const double* pose,const double* cross,const double* invDiag,const double* g,
     int nr,int ne,double* outputH,double* outputG) {
     const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
     if(i>=nr*(nr+1)) return;
     const int j=i%nr;
     const bool gradient=i>=nr*nr;
     const int a=gradient?j:i/nr;
+    if(!gradient && a>j) return;
     double result=gradient?g[a]:pose[a*nr+j]+(a==j?1e-3*fmax(pose[a*nr+a],1e-6):0);
     for(int k=0;k<ne;++k) {
-        const double denominator=diagonal[k]+1e-3*fmax(diagonal[k],1e-6);
-        result-=cross[k*nr+a]*(gradient?g[nr+k]:cross[k*nr+j])/denominator;
+        result-=cross[k*nr+a]*invDiag[k]*(gradient?g[nr+k]:cross[k*nr+j]);
     }
-    if(gradient) outputG[j]=result; else outputH[i]=result;
+    if(gradient) outputG[j]=result;
+    else { outputH[i]=result; if(a!=j) outputH[j*nr+a]=result; }
 }
 
 __device__ void sumBlock(double value,double* total) {
@@ -121,11 +127,13 @@ __device__ void sumBlock(double value,double* total) {
     const int thread=int(threadIdx.x);
     values[thread]=value;
     __syncthreads();
-    for(int stride=64;stride>0;stride/=2) {
-        if(thread<stride) values[thread]+=values[thread+stride];
-        __syncthreads();
+    if(thread<64) values[thread]+=values[thread+64];
+    __syncthreads();
+    if(thread<32) {
+        double v=values[thread]+values[thread+32];
+        for(int offset=16;offset>0;offset>>=1) v+=__shfl_down_sync(0xffffffffu,v,offset);
+        if(thread==0) atomicAdd(total,v);
     }
-    if(thread==0) atomicAdd(total,values[0]);
 }
 
 __global__ void visualCost(const VisualBatchResidual* residuals,const DirectVisualLayout* layout,
@@ -237,10 +245,39 @@ __global__ void priorCharts(const GpuPriorBlock* blocks,int count,const double* 
         for(int r=0;r<b.tangentSize;++r) for(int c=0;c<state.width;++c) D[9*r+c]=double(r==c);
         return;
     }
+    const bool rotationOnly=state.chart==GpuChart::RotationOnly;
+    if(!rotationOnly && state.width==6 && b.tangentSize==6) {
+        const Eigen::Map<const retained_math::V3> rho(d), theta(d+3);
+        const double a2=theta.squaredNorm();
+        const retained_math::M3 W=retained_math::skewMatrix(theta), W2=W*W, R=retained_math::skewMatrix(rho);
+        const double c_inv=a2<1e-10?1.0/12.0+a2/720.0:(1.0-0.5*::sqrt(a2)/::tan(0.5*::sqrt(a2)))/a2;
+        const retained_math::M3 Jinv=retained_math::M3::Identity()-0.5*W+c_inv*W2;
+        double c1,c2,c3;
+        if(a2<1e-8) {
+            c1=1.0/6.0-a2/120.0+(a2*a2)/5040.0;
+            c2=1.0/24.0-a2/720.0;
+            c3=1.0/120.0-a2/2520.0;
+        } else {
+            const double a=::sqrt(a2), s=::sin(a), c=::cos(a);
+            const double a3=a2*a, a4=a2*a2, a5=a4*a;
+            c1=(a-s)/a3;
+            c2=(a2+2.0*c-2.0)/(2.0*a4);
+            c3=(2.0*a-3.0*s+a*c)/(2.0*a5);
+        }
+        const retained_math::M3 WR=W*R, RW=R*W, WRW=WR*W;
+        const retained_math::M3 Q=0.5*R+c1*(WR+RW+WRW)+c2*(W2*R+R*W2-3.0*WRW)+c3*(WR*W2+W2*RW);
+        const retained_math::M3 topRight=-Jinv*Q*Jinv;
+        for(int r=0;r<3;++r) for(int c=0;c<3;++c) {
+            D[9*r+c]=Jinv(r,c);
+            D[9*r+3+c]=topRight(r,c);
+            D[9*(r+3)+c]=0.0;
+            D[9*(r+3)+3+c]=Jinv(r,c);
+        }
+        return;
+    }
     // Differentiate only the current chart, just as the host FEJ prior does.
     constexpr double h=1e-7;
     double step[6]{},plus[7],minus[7],dp[6],dm[6];
-    const bool rotationOnly=state.chart==GpuChart::RotationOnly;
     for(int c=0;c<state.width;++c) {
         step[c]=h; retained_math::posePlus(x,step,plus,rotationOnly);
         step[c]=-h; retained_math::posePlus(x,step,minus,rotationOnly);
@@ -413,14 +450,16 @@ bool VisualCudaBatch::evaluate(const std::vector<VisualBatchInput>& inputs,const
     auto& s=*impl_;
     const auto count=inputs.size();
     if(!s.stream || !s.finishPending() || !count || count>1000000 || !s.inputs.reserve(count) ||
+        !s.hostInputs.reserve(count) ||
         !s.parameters.reserve(values.size()) || !s.hostParameters.reserve(values.size()) ||
         !s.residuals.reserve(count) || !s.hostResiduals.reserve(count) ||
         (derivatives && (!s.jacobians.reserve(jacobianSize) || !s.hostJacobians.reserve(jacobianSize)))) return false;
     const auto copy=[&](void* to,const void* from,std::size_t bytes,cudaMemcpyKind kind) {
         return cudaMemcpyAsync(to,from,bytes,kind,s.stream)==cudaSuccess;
     };
+    if(topologyChanged) std::copy(inputs.begin(),inputs.end(),s.hostInputs.data());
     std::copy(values.begin(),values.end(),s.hostParameters.data());
-    bool ok=(!topologyChanged || copy(s.inputs.data(),inputs.data(),count*sizeof(VisualBatchInput),cudaMemcpyHostToDevice))
+    bool ok=(!topologyChanged || copy(s.inputs.data(),s.hostInputs.data(),count*sizeof(VisualBatchInput),cudaMemcpyHostToDevice))
         && copy(s.parameters.data(),s.hostParameters.data(),values.size()*sizeof(double),cudaMemcpyHostToDevice);
     if(ok) {
         evaluateVisual<<<(count+127)/128,128,0,s.stream>>>(s.inputs.data(),int(count),s.parameters.data(),
@@ -682,15 +721,17 @@ bool VisualCudaBatch::readNormal(double* H,double* g,double& cost,double& residu
         s.visualRows,s.metric.data()+1,s.invalid.data());
     if(ok && s.retainedRows) retainedCost<<<(s.retainedRows+127)/128,128,0,s.stream>>>(s.retainedResidual.data(),
         s.retainedRows,s.metric.data()+1,s.invalid.data());
-    double metrics[2]{};
-    int invalid=1;
+    const std::size_t n2=std::size_t(n)*n;
+    if(!s.hostStep.reserve(n2) || !s.hostLower.reserve(n) || !s.hostMetrics.reserve(2) || !s.hostInvalid.reserve(1)) return false;
     const auto download=[&](auto* target,const auto* source,std::size_t count) {
         return cudaMemcpyAsync(target,source,count*sizeof(*source),cudaMemcpyDeviceToHost,s.stream)==cudaSuccess;
     };
-    ok=ok && cudaGetLastError()==cudaSuccess && download(H,s.pose.data(),std::size_t(n)*n) && download(g,s.gradient.data(),n)
-        && download(metrics,s.metric.data(),2) && download(&invalid,s.invalid.data(),1);
-    if(!s.finishPending() || !ok || invalid || !std::isfinite(metrics[0]) || !std::isfinite(metrics[1])) return false;
-    cost=metrics[0]; residualSquaredNorm=2*metrics[1];
+    ok=ok && cudaGetLastError()==cudaSuccess && download(s.hostStep.data(),s.pose.data(),n2) && download(s.hostLower.data(),s.gradient.data(),n)
+        && download(s.hostMetrics.data(),s.metric.data(),2) && download(s.hostInvalid.data(),s.invalid.data(),1);
+    if(!s.finishPending() || !ok || *s.hostInvalid.data() || !std::isfinite(s.hostMetrics.data()[0]) || !std::isfinite(s.hostMetrics.data()[1])) return false;
+    std::copy_n(s.hostStep.data(),n2,H);
+    std::copy_n(s.hostLower.data(),n,g);
+    cost=s.hostMetrics.data()[0]; residualSquaredNorm=2*s.hostMetrics.data()[1];
     return true;
 }
 
@@ -802,8 +843,10 @@ bool formNormal(const int* rows,const int* columns,const double* jacobians,const
     int hasCoupling=0;
     if(cudaMemcpy(&hasCoupling,coupled.data(),sizeof(int),cudaMemcpyDeviceToHost)!=cudaSuccess || hasCoupling) return false;
     if(ne) {
-        if(!reducedH.reserve(poseSize) || !reducedG.reserve(nr)) return false;
-        reduceSchur<<<(nr*(nr+1)+127)/128,128>>>(pose.data(),cross.data(),diagonal.data(),g.data(),nr,ne,
+        cuda::Array<double> invDiag;
+        if(!reducedH.reserve(poseSize) || !reducedG.reserve(nr) || !invDiag.reserve(ne)) return false;
+        invertSchurDiagonal<<<(ne+127)/128,128>>>(diagonal.data(),ne,invDiag.data());
+        reduceSchur<<<(nr*(nr+1)+127)/128,128>>>(pose.data(),cross.data(),invDiag.data(),g.data(),nr,ne,
             reducedH.data(),reducedG.data());
         if(cudaGetLastError()!=cudaSuccess || !download(out.reducedH,reducedH,poseSize) ||
             !download(out.reducedG,reducedG,nr)) return false;
@@ -890,7 +933,10 @@ struct MarginalCudaWorkspace::Impl {
     cusolverDnHandle_t eigen=nullptr;
     cublasHandle_t blas=nullptr;
     cuda::Array<double> matrix,values,work,rhs,projected,output;
+    cuda::Array<double,true> hostMatrix,hostRhs,hostOutput,hostValues;
     cuda::Array<int> status;
+    cuda::Array<int,true> hostInfo;
+    int cachedN=0, cachedLwork=0;
     bool ready=false;
     Impl() {
         ready=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)==cudaSuccess &&
@@ -908,16 +954,22 @@ struct MarginalCudaWorkspace::Impl {
     }
     bool finish(bool ok) const { return cudaStreamSynchronize(stream)==cudaSuccess && ok; }
     bool decompose(const double* H,int n) {
-        if(!ready || n<1 || n>4000 || !matrix.reserve(std::size_t(n)*n) || !values.reserve(n) || !status.reserve(1)) return false;
-        int lwork=0;
-        if(cusolverDnDsyevd_bufferSize(eigen,CUSOLVER_EIG_MODE_VECTOR,CUBLAS_FILL_MODE_LOWER,n,matrix.data(),n,
-            values.data(),&lwork)!=CUSOLVER_STATUS_SUCCESS || lwork<1 || !work.reserve(lwork)) return false;
-        int info=-1;
-        const bool ok=copy(matrix.data(),H,std::size_t(n)*n,cudaMemcpyHostToDevice) &&
+        const std::size_t n2=std::size_t(n)*n;
+        if(!ready || n<1 || n>4000 || !matrix.reserve(n2) || !hostMatrix.reserve(n2) ||
+            !values.reserve(n) || !hostValues.reserve(n) || !status.reserve(1) || !hostInfo.reserve(1)) return false;
+        if(n!=cachedN || cachedLwork<1) {
+            int lwork=0;
+            if(cusolverDnDsyevd_bufferSize(eigen,CUSOLVER_EIG_MODE_VECTOR,CUBLAS_FILL_MODE_LOWER,n,matrix.data(),n,
+                values.data(),&lwork)!=CUSOLVER_STATUS_SUCCESS || lwork<1 || !work.reserve(lwork)) return false;
+            cachedN=n; cachedLwork=lwork;
+        }
+        std::copy_n(H,n2,hostMatrix.data());
+        *hostInfo.data()=-1;
+        const bool ok=copy(matrix.data(),hostMatrix.data(),n2,cudaMemcpyHostToDevice) &&
             cusolverDnDsyevd(eigen,CUSOLVER_EIG_MODE_VECTOR,CUBLAS_FILL_MODE_LOWER,n,matrix.data(),n,
-                values.data(),work.data(),lwork,status.data())==CUSOLVER_STATUS_SUCCESS &&
-            cudaMemcpyAsync(&info,status.data(),sizeof(info),cudaMemcpyDeviceToHost,stream)==cudaSuccess;
-        return finish(ok) && info==0;
+                values.data(),work.data(),cachedLwork,status.data())==CUSOLVER_STATUS_SUCCESS &&
+            cudaMemcpyAsync(hostInfo.data(),status.data(),sizeof(int),cudaMemcpyDeviceToHost,stream)==cudaSuccess;
+        return finish(ok) && *hostInfo.data()==0;
     }
 };
 
@@ -939,8 +991,13 @@ bool MarginalCudaWorkspace::eigen(const double* H,int n,double* eigenvalues,doub
     if(!impl_) impl_=std::make_unique<Impl>();
     auto& s=*impl_;
     if(!s.decompose(H,n)) return false;
-    return s.finish(s.copy(eigenvalues,s.values.data(),n,cudaMemcpyDeviceToHost) &&
-        s.copy(eigenvectors,s.matrix.data(),std::size_t(n)*n,cudaMemcpyDeviceToHost));
+    const std::size_t n2=std::size_t(n)*n;
+    const bool ok=s.finish(s.copy(s.hostValues.data(),s.values.data(),n,cudaMemcpyDeviceToHost) &&
+        s.copy(s.hostMatrix.data(),s.matrix.data(),n2,cudaMemcpyDeviceToHost));
+    if(!ok) return false;
+    std::copy_n(s.hostValues.data(),n,eigenvalues);
+    std::copy_n(s.hostMatrix.data(),n2,eigenvectors);
+    return true;
 }
 
 bool MarginalCudaWorkspace::psdSolve(const double* H,const double* rhs,int n,int columns,double absCut,double relCut,double* solution) {
@@ -949,18 +1006,22 @@ bool MarginalCudaWorkspace::psdSolve(const double* H,const double* rhs,int n,int
     auto& s=*impl_;
     if(columns<1 || columns>4001 || !s.decompose(H,n)) return false;
     const int count=n*columns;
-    if(!s.rhs.reserve(count) || !s.projected.reserve(count) || !s.output.reserve(count)) return false;
+    if(!s.rhs.reserve(count) || !s.hostRhs.reserve(count) || !s.projected.reserve(count) ||
+        !s.output.reserve(count) || !s.hostOutput.reserve(count)) return false;
+    std::copy_n(rhs,count,s.hostRhs.data());
+    *s.hostInfo.data()=1;
     const double one=1,zero=0;
-    if(!s.copy(s.rhs.data(),rhs,count,cudaMemcpyHostToDevice) ||
+    if(!s.copy(s.rhs.data(),s.hostRhs.data(),count,cudaMemcpyHostToDevice) ||
         cublasDgemm(s.blas,CUBLAS_OP_T,CUBLAS_OP_N,n,columns,n,&one,s.matrix.data(),n,s.rhs.data(),n,&zero,
             s.projected.data(),n)!=CUBLAS_STATUS_SUCCESS) return s.finish(false);
     applyEigenCutoff<<<(count+127)/128,128,0,s.stream>>>(s.projected.data(),s.values.data(),n,count,absCut,relCut,s.status.data());
-    int invalid=1;
     const bool ok=cudaGetLastError()==cudaSuccess && cublasDgemm(s.blas,CUBLAS_OP_N,CUBLAS_OP_N,n,columns,n,&one,
         s.matrix.data(),n,s.projected.data(),n,&zero,s.output.data(),n)==CUBLAS_STATUS_SUCCESS &&
-        s.copy(solution,s.output.data(),count,cudaMemcpyDeviceToHost) &&
-        cudaMemcpyAsync(&invalid,s.status.data(),sizeof(invalid),cudaMemcpyDeviceToHost,s.stream)==cudaSuccess;
-    return s.finish(ok) && !invalid;
+        s.copy(s.hostOutput.data(),s.output.data(),count,cudaMemcpyDeviceToHost) &&
+        cudaMemcpyAsync(s.hostInfo.data(),s.status.data(),sizeof(int),cudaMemcpyDeviceToHost,s.stream)==cudaSuccess;
+    if(!s.finish(ok) || *s.hostInfo.data()) return false;
+    std::copy_n(s.hostOutput.data(),count,solution);
+    return true;
 }
 
 bool MarginalCudaWorkspace::subtract(const double* coupling,const double* solution,int nm,int nr,double* H,double* g) {
@@ -968,17 +1029,24 @@ bool MarginalCudaWorkspace::subtract(const double* coupling,const double* soluti
     if(!impl_) impl_=std::make_unique<Impl>();
     auto& s=*impl_;
     if(!s.ready || nm<1 || nr<1 || nm>4000 || nr>4000) return false;
-    if(!s.matrix.reserve(std::size_t(nm)*nr) || !s.rhs.reserve(std::size_t(nm)*(nr+1)) ||
-        !s.output.reserve(std::size_t(nr)*(nr+1))) return false;
+    const std::size_t matCount=std::size_t(nm)*nr, rhsCount=std::size_t(nm)*(nr+1), outCount=std::size_t(nr)*(nr+1);
+    if(!s.matrix.reserve(matCount) || !s.hostMatrix.reserve(matCount) ||
+        !s.rhs.reserve(rhsCount) || !s.hostRhs.reserve(rhsCount) ||
+        !s.output.reserve(outCount) || !s.hostOutput.reserve(outCount)) return false;
+    std::copy_n(coupling,matCount,s.hostMatrix.data());
+    std::copy_n(solution,rhsCount,s.hostRhs.data());
+    std::copy_n(H,std::size_t(nr)*nr,s.hostOutput.data());
+    std::copy_n(g,nr,s.hostOutput.data()+std::size_t(nr)*nr);
     const double minus=-1,one=1;
-    const bool ok=s.copy(s.matrix.data(),coupling,std::size_t(nm)*nr,cudaMemcpyHostToDevice) &&
-        s.copy(s.rhs.data(),solution,std::size_t(nm)*(nr+1),cudaMemcpyHostToDevice) &&
-        s.copy(s.output.data(),H,std::size_t(nr)*nr,cudaMemcpyHostToDevice) &&
-        s.copy(s.output.data()+nr*nr,g,nr,cudaMemcpyHostToDevice) &&
+    const bool ok=s.copy(s.matrix.data(),s.hostMatrix.data(),matCount,cudaMemcpyHostToDevice) &&
+        s.copy(s.rhs.data(),s.hostRhs.data(),rhsCount,cudaMemcpyHostToDevice) &&
+        s.copy(s.output.data(),s.hostOutput.data(),outCount,cudaMemcpyHostToDevice) &&
         cublasDgemm(s.blas,CUBLAS_OP_T,CUBLAS_OP_N,nr,nr+1,nm,&minus,s.matrix.data(),nm,s.rhs.data(),nm,
             &one,s.output.data(),nr)==CUBLAS_STATUS_SUCCESS &&
-        s.copy(H,s.output.data(),std::size_t(nr)*nr,cudaMemcpyDeviceToHost) &&
-        s.copy(g,s.output.data()+nr*nr,nr,cudaMemcpyDeviceToHost);
-    return s.finish(ok);
+        s.copy(s.hostOutput.data(),s.output.data(),outCount,cudaMemcpyDeviceToHost);
+    if(!s.finish(ok)) return false;
+    std::copy_n(s.hostOutput.data(),std::size_t(nr)*nr,H);
+    std::copy_n(s.hostOutput.data()+std::size_t(nr)*nr,nr,g);
+    return true;
 }
 }
