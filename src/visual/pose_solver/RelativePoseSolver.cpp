@@ -31,7 +31,12 @@ namespace cgmli {
                 RelativePoseEstimator(const RelativePoseCorrespondences& data, const PoseSolverOptions& options,
                     bool central, const RelativeSolveBudget* budget)
                     : PoseEstimatorAdapter(data.size(), central ? 5 : 6, 6, options), data_(data), central_(central),
-                    centre1_(data.front().ray_S1.origin), centre2_(data.front().ray_S2.origin), budget_(budget) {
+                    centre1_(data.front().ray_S1.origin), centre2_(data.front().ray_S2.origin), budget_(budget),
+                    sinMinParallaxSq_(std::pow(std::sin(options.minParallax), 2)),
+                    tanThreshold_(options.angularThreshold < 1.5 ? std::tan(options.angularThreshold) : 1e9) {
+                    origins1_.resize(sample_sz); origins2_.resize(sample_sz);
+                    bearings1_.resize(sample_sz); bearings2_.resize(sample_sz);
+                    candidates_.reserve(16);
                 }
                 void refine_model(poselib::CameraPose* model) const {
                     PoseEstimatorAdapter::refine_model(model,budget_ ? &budget_->deadline : nullptr);
@@ -41,29 +46,27 @@ namespace cgmli {
                 void generate_models(std::vector<poselib::CameraPose>* models) {
                     detail::ScopedPoseTimer timer(timing_.generationMs);
                     const auto& sample = drawMinimalSample();
-                    std::vector<Eigen::Vector3d> origins1(sample_sz), origins2(sample_sz),
-                        bearings1(sample_sz), bearings2(sample_sz);
                     bool sampleCentral = true;
                     for (std::size_t k = 0; k < sample_sz; ++k) {
                         const auto& m = data_[sample[k]];
-                        origins1[k] = m.ray_S1.origin; origins2[k] = m.ray_S2.origin;
-                        bearings1[k] = m.ray_S1.direction; bearings2[k] = m.ray_S2.direction;
-                        sampleCentral = sampleCentral && (origins1[k] - origins1[0]).norm() <= options_.originTolerance &&
-                            (origins2[k] - origins2[0]).norm() <= options_.originTolerance;
+                        origins1_[k] = m.ray_S1.origin; origins2_[k] = m.ray_S2.origin;
+                        bearings1_[k] = m.ray_S1.direction; bearings2_[k] = m.ray_S2.direction;
+                        sampleCentral = sampleCentral && (origins1_[k] - origins1_[0]).norm() <= options_.originTolerance &&
+                            (origins2_[k] - origins2_[0]).norm() <= options_.originTolerance;
                     }
-                    std::vector<poselib::CameraPose> candidates;
+                    candidates_.clear();
                     if (central_) {
 // 中心五点求解的输入顺序反转，使结果方向符合项目 T_S1S2，而不是默认的第一视图到第二视图。
-                        poselib::relpose_5pt(bearings2, bearings1, &candidates);
+                        poselib::relpose_5pt(bearings2_, bearings1_, &candidates_);
                     }
                     else {
 // A single camera pair cannot determine metric scale. Skip this minimal
 // sample; PoseLib still counts the attempt in its own stopping schedule.
                         if (sampleCentral) return;
 // PoseLib solves input 1 -> input 2. Swap the arrays to obtain T_S1S2.
-                        poselib::gen_relpose_6pt(origins2, bearings2, origins1, bearings1, &candidates);
+                        poselib::gen_relpose_6pt(origins2_, bearings2_, origins1_, bearings1_, &candidates_);
                     }
-                    for (auto candidate : candidates) {
+                    for (auto candidate : candidates_) {
                         if (!detail::validModel(candidate)) continue;
                         if (central_) {
                             const double norm = candidate.t.stableNorm();
@@ -95,7 +98,7 @@ namespace cgmli {
                     if (!baseline.allFinite()) return false;
                     const double cosine = std::clamp(a.dot(b), -1.0, 1.0);
                     const double denominator = a.cross(b).squaredNorm();
-                    if (!std::isfinite(denominator) || denominator < std::pow(std::sin(options_.minParallax), 2)) return false;
+                    if (!std::isfinite(denominator) || denominator < sinMinParallaxSq_) return false;
                     const double depth1 = (a.dot(baseline) - cosine * b.dot(baseline)) / denominator;
                     const double depth2 = (cosine * a.dot(baseline) - b.dot(baseline)) / denominator;
                     if (!std::isfinite(depth1) || !std::isfinite(depth2) ||
@@ -111,6 +114,12 @@ namespace cgmli {
                     RayIntersection intersection;
                     if (!intersect(pose, index, intersection)) return std::numeric_limits<double>::infinity();
                     const auto& m = data_[index];
+                    const double d1 = intersection.predicted1.dot(m.ray_S1.direction);
+                    if (options_.angularThreshold < 1.5 && (d1 <= 0.0 || intersection.predicted1.cross(m.ray_S1.direction).squaredNorm() > d1 * d1 * tanThreshold_ * tanThreshold_))
+                        return std::numeric_limits<double>::infinity();
+                    const double d2 = intersection.predicted2.dot(m.ray_S2.direction);
+                    if (options_.angularThreshold < 1.5 && (d2 <= 0.0 || intersection.predicted2.cross(m.ray_S2.direction).squaredNorm() > d2 * d2 * tanThreshold_ * tanThreshold_))
+                        return std::numeric_limits<double>::infinity();
 // Both observations must satisfy the threshold, including wide-angle rays.
                     return std::max(detail::angle(intersection.predicted1.normalized(), m.ray_S1.direction),
                         detail::angle(intersection.predicted2.normalized(), m.ray_S2.direction));
@@ -140,6 +149,10 @@ namespace cgmli {
                 bool central_;
                 Eigen::Vector3d centre1_, centre2_;
                 const RelativeSolveBudget* budget_;
+                double sinMinParallaxSq_;
+                double tanThreshold_;
+                mutable std::vector<Eigen::Vector3d> origins1_, origins2_, bearings1_, bearings2_;
+                mutable std::vector<poselib::CameraPose> candidates_;
             };
         }
         PoseSolverResult RelativePoseSolver::solve(const RelativePoseCorrespondences& correspondences,

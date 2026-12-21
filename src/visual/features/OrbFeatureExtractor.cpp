@@ -477,11 +477,12 @@ namespace cgmli {
         // 标准方向用圆形 patch 内灰度质心的一阶矩 atan2 计算，结果单位为度。
         // camera-aware 重力极点的方向改在参考平面估计，不直接复用该图像质心角。
         float OrbFeatureExtractor::orientation(const cv::Mat& image, const cv::Point2f& pixel) const {
+            static constexpr int kUmax[16] = { 15, 15, 15, 15, 14, 14, 14, 13, 13, 12, 11, 10, 9, 8, 6, 3 };
             const int cx = cvRound(pixel.x), cy = cvRound(pixel.y);
             double momentX = 0, momentY = 0;
             // Independently implemented intensity-centroid orientation on a circular patch.
             for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy) {
-                const int halfWidth = static_cast<int>(std::floor(std::sqrt(kPatchRadius * kPatchRadius - dy * dy)));
+                const int halfWidth = kUmax[dy < 0 ? -dy : dy];
                 const uchar* row = image.ptr<uchar>(cy + dy);
                 for (int dx = -halfWidth; dx <= halfWidth; ++dx) {
                     const double value = row[cx + dx]; momentX += dx * value; momentY += dy * value;
@@ -548,7 +549,12 @@ namespace cgmli {
                 std::vector<uint8_t> lowReady(size_t(cellCount),0);
                 auto& geometryMemo=geometryMemoScratch_; geometryMemo.clear();
                 auto& memoIndices=geometryMemoIndexScratch_[level];
-                if(options_.adaptiveGeometryCandidates) { memoIndices.create(imageSize,CV_32SC1); memoIndices.setTo(-1); }
+                auto& touchedMemo=touchedMemoScratch_; touchedMemo.clear();
+                if(options_.adaptiveGeometryCandidates) {
+                    if(memoIndices.size()!=imageSize || memoIndices.type()!=CV_32SC1) {
+                        memoIndices.create(imageSize,CV_32SC1); memoIndices.setTo(-1);
+                    }
+                }
                 // 自适应模式先只取少量几何有效候选，层容量不足时再倍增至原候选上限；关闭自适应时直接使用全上限参考路径。
                 int geometryQuota=options_.adaptiveGeometryCandidates?std::min(options_.candidatesPerCell,std::max(2,targetPerCell)):options_.candidatesPerCell;
 #ifdef CGMLI_ENABLE_CUDA_ORB
@@ -742,7 +748,9 @@ namespace cgmli {
                                 }
                                 // Cache failures too: low-FAST/replenishment must
                                 // not repeatedly evaluate an unusable warped patch.
+                                const int my=cvRound(point.pt.y), mx=cvRound(point.pt.x);
                                 memoIndex=int(geometryMemo.size()); index=memoIndex; geometryMemo.emplace_back();
+                                touchedMemo.emplace_back(my,mx);
                             }
                             KeypointGeometry geometry; geometry.levelPixel=point.pt;
                             cv::KeyPoint base=point;
@@ -836,6 +844,8 @@ namespace cgmli {
                 // a deterministic fill pass rather than sacrificing feature count.
                 for(size_t i=0;i<deferred.size() && selectableCapacity<size_t(budgets[level]);++i)
                     if(!attempted[i]) { processCell(int(deferred[i])/cols,int(deferred[i])%cols,true); attempted[i]=1; }
+                for(const auto& coord : touchedMemo) memoIndices.at<int>(coord.first,coord.second)=-1;
+                touchedMemo.clear();
                 for(auto value:attempted) if(!value) ++lastTiming_.budgetSkippedCells;
                 const auto balanceStarted=std::chrono::steady_clock::now();
                 // 分布均衡优先低负载球面方向与图像网格，再按响应择优；分组堆只保留等负载组的最强代表。

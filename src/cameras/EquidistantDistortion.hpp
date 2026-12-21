@@ -148,17 +148,17 @@ class EquidistantDistortion : public DistortionBase
       Eigen::Matrix2d* pointJacobian,
       Eigen::Matrix2Xd* parameterJacobian = nullptr) const override final
   {
-      // distortion first:
       const double u0 = pointUndistorted[0];
       const double u1 = pointUndistorted[1];
-      const double r = sqrt(u0 * u0 + u1 * u1);
-      const double theta = atan(r);
+      const double r2 = u0 * u0 + u1 * u1;
+      const double r = std::sqrt(r2);
+      const double theta = std::atan(r);
       const double theta2 = theta * theta;
       const double theta4 = theta2 * theta2;
       const double theta6 = theta4 * theta2;
       const double theta8 = theta4 * theta4;
-      const double thetad = theta
-          * (1.0 + k1_ * theta2 + k2_ * theta4 + k3_ * theta6 + k4_ * theta8);
+      const double poly = 1.0 + k1_ * theta2 + k2_ * theta4 + k3_ * theta6 + k4_ * theta8;
+      const double thetad = theta * poly;
 
       const double scaling = (r > 1e-8) ? thetad / r : 1.0;
       (*pointDistorted)[0] = scaling * u0;
@@ -166,78 +166,30 @@ class EquidistantDistortion : public DistortionBase
 
       Eigen::Matrix2d& J = *pointJacobian;
       if (r > 1e-8) {
-          // mostly matlab generated...
-          double t2;
-          double t3;
-          double t4;
-          double t6;
-          double t7;
-          double t8;
-          double t9;
-          double t11;
-          double t17;
-          double t18;
-          double t19;
-          double t20;
-          double t25;
-
-          t2 = u0 * u0;
-          t3 = u1 * u1;
-          t4 = t2 + t3;
-          t6 = atan(sqrt(t4));
-          t7 = t6 * t6;
-          t8 = 1.0 / sqrt(t4);
-          t9 = t7 * t7;
-          t11 = 1.0 / ((t2 + t3) + 1.0);
-          t17 = (((k1_ * t7 + k2_ * t9) + k3_ * t7 * t9) + k4_ * (t9 * t9)) + 1.0;
-          t18 = 1.0 / t4;
-          t19 = 1.0 / sqrt(t4 * t4 * t4);
-          t20 = t6 * t8 * t17;
-          t25 = ((k2_ * t6 * t7 * t8 * t11 * u1 * 4.0
-              + k3_ * t6 * t8 * t9 * t11 * u1 * 6.0)
-              + k4_ * t6 * t7 * t8 * t9 * t11 * u1 * 8.0)
-              + k1_ * t6 * t8 * t11 * u1 * 2.0;
-          t4 = ((k2_ * t6 * t7 * t8 * t11 * u0 * 4.0
-              + k3_ * t6 * t8 * t9 * t11 * u0 * 6.0)
-              + k4_ * t6 * t7 * t8 * t9 * t11 * u0 * 8.0)
-              + k1_ * t6 * t8 * t11 * u0 * 2.0;
-          t7 = t11 * t17 * t18 * u0 * u1;
-          J(0, 1) = (t7 + t6 * t8 * t25 * u0) - t6 * t17 * t19 * u0 * u1;
-          J(1, 1) = ((t20 - t3 * t6 * t17 * t19) + t3 * t11 * t17 * t18)
-              + t6 * t8 * t25 * u1;
-          J(0, 0) = ((t20 - t2 * t6 * t17 * t19) + t2 * t11 * t17 * t18)
-              + t6 * t8 * t4 * u0;
-          J(1, 0) = (t7 + t6 * t8 * t4 * u1) - t6 * t17 * t19 * u0 * u1;
+          const double dthetad_dtheta = 1.0 + 3.0 * k1_ * theta2 + 5.0 * k2_ * theta4
+              + 7.0 * k3_ * theta6 + 9.0 * k4_ * theta8;
+          const double coeff = (dthetad_dtheta / (1.0 + r2) - scaling) / r2;
+          const double j01 = coeff * u0 * u1;
+          J(0, 0) = scaling + coeff * u0 * u0;
+          J(0, 1) = j01;
+          J(1, 0) = j01;
+          J(1, 1) = scaling + coeff * u1 * u1;
 
           if (parameterJacobian) {
               Eigen::Matrix2Xd& Ji = *parameterJacobian;
               Ji.resize(2, NumDistortionIntrinsics);
-              // mostly matlab generated...
-              double t6;
-              double t2;
-              double t3;
-              double t8;
-              double t10;
-
-              t6 = u0 * u0 + u1 * u1;
-              t2 = atan(sqrt(t6));
-              t3 = t2 * t2;
-              t8 = t3 * t3;
-              t6 = 1.0 / sqrt(t6);
-              t10 = t8 * t8;
-              Ji(0, 0) = t2 * t3 * t6 * u0;
-              Ji(1, 0) = t2 * t3 * t6 * u1;
-              Ji(0, 1) = t2 * t8 * t6 * u0;
-              Ji(1, 1) = t2 * t8 * t6 * u1;
-              Ji(0, 2) = t2 * t3 * t8 * t6 * u0;
-              Ji(1, 2) = t2 * t3 * t8 * t6 * u1;
-              Ji(0, 3) = t2 * t6 * t10 * u0;
-              Ji(1, 3) = t2 * t6 * t10 * u1;
-
+              const double base = theta / r;
+              const double s0 = base * theta2;
+              const double s1 = base * theta4;
+              const double s2 = base * theta6;
+              const double s3 = base * theta8;
+              Ji(0, 0) = s0 * u0; Ji(1, 0) = s0 * u1;
+              Ji(0, 1) = s1 * u0; Ji(1, 1) = s1 * u1;
+              Ji(0, 2) = s2 * u0; Ji(1, 2) = s2 * u1;
+              Ji(0, 3) = s3 * u0; Ji(1, 3) = s3 * u1;
           }
       }
       else {
-          // handle limit case for [u0,u1]->0
           if (parameterJacobian) {
               parameterJacobian->resize(2, NumDistortionIntrinsics);
               parameterJacobian->setZero();
@@ -263,102 +215,57 @@ class EquidistantDistortion : public DistortionBase
       Eigen::Matrix2d* pointJacobian = nullptr,
       Eigen::Matrix2Xd* parameterJacobian = nullptr) const override final
   {
-      // decompose parameters
       const double k1 = parameters[0];
       const double k2 = parameters[1];
       const double k3 = parameters[2];
       const double k4 = parameters[3];
 
-      // distortion first:
       const double u0 = pointUndistorted[0];
       const double u1 = pointUndistorted[1];
-      const double r = sqrt(u0 * u0 + u1 * u1);
-      const double theta = atan(r);
+      const double r2 = u0 * u0 + u1 * u1;
+      const double r = std::sqrt(r2);
+      const double theta = std::atan(r);
       const double theta2 = theta * theta;
       const double theta4 = theta2 * theta2;
       const double theta6 = theta4 * theta2;
       const double theta8 = theta4 * theta4;
-      const double thetad = theta
-          * (1.0 + k1 * theta2 + k2 * theta4 + k3 * theta6 + k4 * theta8);
+      const double poly = 1.0 + k1 * theta2 + k2 * theta4 + k3 * theta6 + k4 * theta8;
+      const double thetad = theta * poly;
 
       const double scaling = (r > 1e-8) ? thetad / r : 1.0;
       (*pointDistorted)[0] = scaling * u0;
       (*pointDistorted)[1] = scaling * u1;
 
+      if (!pointJacobian) {
+          return true;
+      }
+
       Eigen::Matrix2d& J = *pointJacobian;
       if (r > 1e-8) {
-          // mostly matlab generated...
-          double t2;
-          double t3;
-          double t4;
-          double t6;
-          double t7;
-          double t8;
-          double t9;
-          double t11;
-          double t17;
-          double t18;
-          double t19;
-          double t20;
-          double t25;
-
-          t2 = u0 * u0;
-          t3 = u1 * u1;
-          t4 = t2 + t3;
-          t6 = atan(sqrt(t4));
-          t7 = t6 * t6;
-          t8 = 1.0 / sqrt(t4);
-          t9 = t7 * t7;
-          t11 = 1.0 / ((t2 + t3) + 1.0);
-          t17 = (((k1 * t7 + k2 * t9) + k3 * t7 * t9) + k4 * (t9 * t9)) + 1.0;
-          t18 = 1.0 / t4;
-          t19 = 1.0 / sqrt(t4 * t4 * t4);
-          t20 = t6 * t8 * t17;
-          t25 = ((k2 * t6 * t7 * t8 * t11 * u1 * 4.0
-              + k3 * t6 * t8 * t9 * t11 * u1 * 6.0)
-              + k4 * t6 * t7 * t8 * t9 * t11 * u1 * 8.0)
-              + k1 * t6 * t8 * t11 * u1 * 2.0;
-          t4 = ((k2 * t6 * t7 * t8 * t11 * u0 * 4.0
-              + k3 * t6 * t8 * t9 * t11 * u0 * 6.0)
-              + k4 * t6 * t7 * t8 * t9 * t11 * u0 * 8.0)
-              + k1 * t6 * t8 * t11 * u0 * 2.0;
-          t7 = t11 * t17 * t18 * u0 * u1;
-          J(0, 1) = (t7 + t6 * t8 * t25 * u0) - t6 * t17 * t19 * u0 * u1;
-          J(1, 1) = ((t20 - t3 * t6 * t17 * t19) + t3 * t11 * t17 * t18)
-              + t6 * t8 * t25 * u1;
-          J(0, 0) = ((t20 - t2 * t6 * t17 * t19) + t2 * t11 * t17 * t18)
-              + t6 * t8 * t4 * u0;
-          J(1, 0) = (t7 + t6 * t8 * t4 * u1) - t6 * t17 * t19 * u0 * u1;
+          const double dthetad_dtheta = 1.0 + 3.0 * k1 * theta2 + 5.0 * k2 * theta4
+              + 7.0 * k3 * theta6 + 9.0 * k4 * theta8;
+          const double coeff = (dthetad_dtheta / (1.0 + r2) - scaling) / r2;
+          const double j01 = coeff * u0 * u1;
+          J(0, 0) = scaling + coeff * u0 * u0;
+          J(0, 1) = j01;
+          J(1, 0) = j01;
+          J(1, 1) = scaling + coeff * u1 * u1;
 
           if (parameterJacobian) {
               Eigen::Matrix2Xd& Ji = *parameterJacobian;
               Ji.resize(2, NumDistortionIntrinsics);
-              // mostly matlab generated...
-              double t6;
-              double t2;
-              double t3;
-              double t8;
-              double t10;
-
-              t6 = u0 * u0 + u1 * u1;
-              t2 = atan(sqrt(t6));
-              t3 = t2 * t2;
-              t8 = t3 * t3;
-              t6 = 1.0 / sqrt(t6);
-              t10 = t8 * t8;
-              Ji(0, 0) = t2 * t3 * t6 * u0;
-              Ji(1, 0) = t2 * t3 * t6 * u1;
-              Ji(0, 1) = t2 * t8 * t6 * u0;
-              Ji(1, 1) = t2 * t8 * t6 * u1;
-              Ji(0, 2) = t2 * t3 * t8 * t6 * u0;
-              Ji(1, 2) = t2 * t3 * t8 * t6 * u1;
-              Ji(0, 3) = t2 * t6 * t10 * u0;
-              Ji(1, 3) = t2 * t6 * t10 * u1;
-
+              const double base = theta / r;
+              const double s0 = base * theta2;
+              const double s1 = base * theta4;
+              const double s2 = base * theta6;
+              const double s3 = base * theta8;
+              Ji(0, 0) = s0 * u0; Ji(1, 0) = s0 * u1;
+              Ji(0, 1) = s1 * u0; Ji(1, 1) = s1 * u1;
+              Ji(0, 2) = s2 * u0; Ji(1, 2) = s2 * u1;
+              Ji(0, 3) = s3 * u0; Ji(1, 3) = s3 * u1;
           }
       }
       else {
-          // handle limit case for [u0,u1]->0
           if (parameterJacobian) {
               parameterJacobian->resize(2, NumDistortionIntrinsics);
               parameterJacobian->setZero();
@@ -383,36 +290,39 @@ class EquidistantDistortion : public DistortionBase
   inline bool undistort(const Eigen::Vector2d& pointDistorted,
       Eigen::Vector2d* pointUndistorted) const override final
   {
-      // this is expensive: we solve with Gauss-Newton...
-      Eigen::Vector2d x_bar = pointDistorted;  // initialise at distorted point
-      const int n = 20;  // just 5 iterations max.
-      Eigen::Matrix2d E;  // error Jacobian
-
+      const double xd = pointDistorted[0];
+      const double yd = pointDistorted[1];
+      const double rd2 = xd * xd + yd * yd;
+      if (rd2 <= 1e-16) {
+          *pointUndistorted = pointDistorted;
+          return true;
+      }
+      const double rd = std::sqrt(rd2);
+      double theta = rd;
       bool success = false;
-      for (int i = 0; i < n; i++) {
-
-          Eigen::Vector2d x_tmp;
-
-          distort(x_bar, &x_tmp, &E);
-
-          Eigen::Vector2d e(pointDistorted - x_tmp);
-          Eigen::Vector2d du = (E.transpose() * E).inverse() * E.transpose() * e;
-
-          x_bar += du;
-
-          const double chi2 = e.dot(e);
-          if (chi2 < 1e-6) {
+      for (int i = 0; i < 16; ++i) {
+          const double t2 = theta * theta;
+          const double f = theta * (1.0 + t2 * (k1_ + t2 * (k2_ + t2 * (k3_ + t2 * k4_)))) - rd;
+          if (f * f < 1e-6) {
               success = true;
           }
-          if (chi2 < 1e-15) {
+          if (f * f < 1e-15) {
               success = true;
               break;
           }
-
+          const double df = 1.0 + t2 * (3.0 * k1_ + t2 * (5.0 * k2_ + t2 * (7.0 * k3_ + t2 * 9.0 * k4_)));
+          if (std::abs(df) < 1e-15 || !std::isfinite(df)) break;
+          theta -= f / df;
       }
-      *pointUndistorted = x_bar;
-
-      return success;
+      const double cosTheta = std::cos(theta);
+      if (!std::isfinite(theta) || cosTheta <= 1e-12) {
+          *pointUndistorted = pointDistorted;
+          return false;
+      }
+      const double scale = std::tan(theta) / rd;
+      (*pointUndistorted)[0] = scale * xd;
+      (*pointUndistorted)[1] = scale * yd;
+      return success && pointUndistorted->allFinite();
   }
 
   /// \brief Undistortion only
@@ -426,39 +336,53 @@ class EquidistantDistortion : public DistortionBase
       Eigen::Vector2d* pointUndistorted,
       Eigen::Matrix2d* pointJacobian) const override final
   {
-      // this is expensive: we solve with Gauss-Newton...
-      Eigen::Vector2d x_bar = pointDistorted;  // initialise at distorted point
-      const int n = 5;  // just 5 iterations max.
-      Eigen::Matrix2d E;  // error Jacobian
-
+      const double xd = pointDistorted[0];
+      const double yd = pointDistorted[1];
+      const double rd2 = xd * xd + yd * yd;
+      if (rd2 <= 1e-16) {
+          *pointUndistorted = pointDistorted;
+          pointJacobian->setIdentity();
+          return true;
+      }
+      const double rd = std::sqrt(rd2);
+      double theta = rd;
       bool success = false;
-      for (int i = 0; i < n; i++) {
-
-          Eigen::Vector2d x_tmp;
-
-          distort(x_bar, &x_tmp, &E);
-
-          Eigen::Vector2d e(pointDistorted - x_tmp);
-          Eigen::Vector2d dx = (E.transpose() * E).inverse() * E.transpose() * e;
-
-          x_bar += dx;
-
-          const double chi2 = e.dot(e);
-          if (chi2 < 1e-2) {
+      double t2 = theta * theta;
+      double df = 1.0;
+      for (int i = 0; i < 8; ++i) {
+          t2 = theta * theta;
+          const double f = theta * (1.0 + t2 * (k1_ + t2 * (k2_ + t2 * (k3_ + t2 * k4_)))) - rd;
+          df = 1.0 + t2 * (3.0 * k1_ + t2 * (5.0 * k2_ + t2 * (7.0 * k3_ + t2 * 9.0 * k4_)));
+          const double err2 = f * f;
+          if (err2 < 1e-2) {
               success = true;
           }
-          if (chi2 < 1e-15) {
+          if (err2 < 1e-15) {
               success = true;
               break;
           }
-
+          if (std::abs(df) < 1e-15 || !std::isfinite(df)) break;
+          theta -= f / df;
       }
-      *pointUndistorted = x_bar;
+      const double cosTheta = std::cos(theta);
+      if (!std::isfinite(theta) || cosTheta <= 1e-12 || std::abs(df) <= 1e-12) {
+          *pointUndistorted = pointDistorted;
+          pointJacobian->setIdentity();
+          return false;
+      }
+      const double r = std::tan(theta);
+      const double scale = r / rd;
+      (*pointUndistorted)[0] = scale * xd;
+      (*pointUndistorted)[1] = scale * yd;
 
-      // the Jacobian of the inverse map is simply the inverse Jacobian.
-      *pointJacobian = E.inverse();
-
-      return success;
+      const double radialInv = (1.0 + r * r) / df;
+      const double coeff = (radialInv - scale) / rd2;
+      const double j01 = coeff * xd * yd;
+      (*pointJacobian)(0, 0) = scale + coeff * xd * xd;
+      (*pointJacobian)(0, 1) = j01;
+      (*pointJacobian)(1, 0) = j01;
+      (*pointJacobian)(1, 1) = scale + coeff * yd * yd;
+      return success && pointUndistorted->allFinite() && pointJacobian->allFinite();
   }
   /// @}
 

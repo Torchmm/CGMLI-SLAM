@@ -15,7 +15,8 @@ class RotationEstimator final : public detail::PoseEstimatorAdapter {
 public:
     RotationEstimator(const RelativePoseCorrespondences& data,const PoseSolverOptions& options,
         const RelativeSolveBudget* budget)
-        : PoseEstimatorAdapter(data.size(),3,3,options),data_(data),budget_(budget) {}
+        : PoseEstimatorAdapter(data.size(),3,3,options),data_(data),budget_(budget),
+          cosThreshold_(std::cos(options.angularThreshold)) {}
     void refine_model(poselib::CameraPose* model) const {
         PoseEstimatorAdapter::refine_model(model,budget_ ? &budget_->deadline : nullptr);
     }
@@ -37,7 +38,9 @@ public:
     }
 protected:
     double angularError(const detail::Pose& pose,std::size_t i) const override {
-        return detail::angle(pose.C()*data_[i].ray_S2.direction,data_[i].ray_S1.direction);
+        const Eigen::Vector3d predicted = pose.C()*data_[i].ray_S2.direction;
+        if (predicted.dot(data_[i].ray_S1.direction) < cosThreshold_) return std::numeric_limits<double>::infinity();
+        return detail::angle(predicted,data_[i].ray_S1.direction);
     }
     bool residualForMatch(const detail::Pose& pose,std::size_t i,Eigen::VectorXd& residual) const override {
         Eigen::Vector3d value;
@@ -63,6 +66,7 @@ protected:
 private:
     const RelativePoseCorrespondences& data_;
     const RelativeSolveBudget* budget_;
+    double cosThreshold_;
 };
 }
 PoseSolverResult RotationPoseSolver::solve(const RelativePoseCorrespondences& correspondences,

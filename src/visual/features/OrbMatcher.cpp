@@ -17,8 +17,14 @@
 #include <cstring>
 #include <chrono>
 #include <map>
+#include <unordered_map>
 #include <limits>
 #include <numeric>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include "OrbMatchCuda.hpp"
 #endif
@@ -88,6 +94,20 @@ namespace cgmli {
             };
             using DescriptorWords=OrbDescriptorWords;
             int hamming(const DescriptorWords& a,const DescriptorWords& b) {
+#if defined(_MSC_VER) && defined(_M_X64) && (defined(__AVX2__) || defined(__POPCNT__))
+                return static_cast<int>(
+                    __popcnt64(a[0] ^ b[0]) + __popcnt64(a[1] ^ b[1]) +
+                    __popcnt64(a[2] ^ b[2]) + __popcnt64(a[3] ^ b[3]));
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__POPCNT__)
+                return __builtin_popcountll(a[0] ^ b[0]) + __builtin_popcountll(a[1] ^ b[1]) +
+                    __builtin_popcountll(a[2] ^ b[2]) + __builtin_popcountll(a[3] ^ b[3]);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+                const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+                const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+                const uint8x16_t d0 = vcntq_u8(veorq_u8(vld1q_u8(pa), vld1q_u8(pb)));
+                const uint8x16_t d1 = vcntq_u8(veorq_u8(vld1q_u8(pa + 16), vld1q_u8(pb + 16)));
+                return static_cast<int>(vaddlvq_u8(vaddq_u8(d0, d1)));
+#else
                 int total=0;
                 // Portable SWAR popcount: no CPU-specific POPCNT requirement and no
                 // per-comparison cv::Mat construction or descriptor alignment assumption.
@@ -99,6 +119,7 @@ namespace cgmli {
                     total+=int((x*UINT64_C(0x0101010101010101))>>56);
                 }
                 return total;
+#endif
             }
             void validateCameraIndex(const MultiFrame& frame, std::size_t camera) {
                 if (camera >= frame.numFrames()) throw std::out_of_range("ORB camera index out of range");
@@ -229,21 +250,27 @@ namespace cgmli {
                 std::abs(guidance.T_train_query.q().squaredNorm() - 1.0) > 1e-6))
                 throw std::invalid_argument("Invalid ORB guidance transform");
             if (query.empty() || train.empty()) return;
-            OrbBearings bearingsQ(query.rows), bearingsT(train.rows);
-            std::vector<bool> validQ(query.rows), validT(train.rows);
+            OrbBearings localBearingsQ, localBearingsT;
+            const bool directQueryRays = guidance.queryBearings && guidance.useSphericalGeometry;
+            const bool directTrainRays = guidance.trainBearings && guidance.useSphericalGeometry;
+            if (!directQueryRays) localBearingsQ.resize(query.rows);
+            if (!directTrainRays) localBearingsT.resize(train.rows);
+            const OrbBearings& bearingsQ = directQueryRays ? *guidance.queryBearings : localBearingsQ;
+            const OrbBearings& bearingsT = directTrainRays ? *guidance.trainBearings : localBearingsT;
+            std::vector<uint8_t> validQ(query.rows, 0), validT(train.rows, 0);
             const auto prepare=[&](const auto& keys,const auto& camera,const cv::Mat& region,
-                const auto& enabled,const OrbBearings* cached,OrbBearings& rays,std::vector<bool>& valid) {
+                const auto& enabled,const OrbBearings* cached,OrbBearings& localRays,std::vector<uint8_t>& valid) {
                 for(size_t i=0;i<keys.size();++i) {
                     if(!enabled.empty() && !enabled[i]) continue;
                     if(cached && guidance.useSphericalGeometry) {
-                        rays[i]=(*cached)[i];
-                        valid[i]=validPixel(keys[i].pt,camera.get(),region) && rays[i].allFinite()
-                            && std::abs(rays[i].squaredNorm()-1.0)<1e-6;
-                    } else valid[i]=bearingFor(keys[i],camera.get(),region,rays[i],guidance.useSphericalGeometry);
+                        const auto& ray = (*cached)[i];
+                        valid[i]=validPixel(keys[i].pt,camera.get(),region) && ray.allFinite()
+                            && std::abs(ray.squaredNorm()-1.0)<1e-6;
+                    } else valid[i]=bearingFor(keys[i],camera.get(),region,localRays[i],guidance.useSphericalGeometry);
                 }
             };
-            prepare(queryPoints,guidance.queryCamera,guidance.queryRegionMask,guidance.queryEnabled,guidance.queryBearings,bearingsQ,validQ);
-            prepare(trainPoints,guidance.trainCamera,guidance.trainRegionMask,guidance.trainEnabled,guidance.trainBearings,bearingsT,validT);
+            prepare(queryPoints,guidance.queryCamera,guidance.queryRegionMask,guidance.queryEnabled,guidance.queryBearings,localBearingsQ,validQ);
+            prepare(trainPoints,guidance.trainCamera,guidance.trainRegionMask,guidance.trainEnabled,guidance.trainBearings,localBearingsT,validT);
 
             OrbWordRows localQ,localT;
             if(!guidance.queryWords) { localQ.resize(query.rows); for(int i=0;i<query.rows;++i) std::memcpy(localQ[i].data(),query.ptr(i),32); }
@@ -253,11 +280,21 @@ namespace cgmli {
             // queryIdentities 把同地图点的多个代表行合并为一组，第二候选按不同身份竞争。
             std::vector<int> groups(query.rows); int groupCount=query.rows;
             if(guidance.queryIdentities) {
-                std::map<uint64_t,int> identities; groupCount=0;
+                std::unordered_map<uint64_t,int> identities;
+                identities.reserve(size_t(query.rows));
+                groupCount=0;
+                uint64_t prevId = 0; int prevGroup = -1;
                 for(int i=0;i<query.rows;++i) {
-                    auto inserted=identities.emplace((*guidance.queryIdentities)[i],groupCount);
+                    const uint64_t id = (*guidance.queryIdentities)[i];
+                    if(prevGroup >= 0 && id == prevId) {
+                        groups[i] = prevGroup;
+                        continue;
+                    }
+                    auto inserted=identities.emplace(id,groupCount);
                     if(inserted.second) ++groupCount;
-                    groups[i]=inserted.first->second;
+                    prevId = id;
+                    prevGroup = inserted.first->second;
+                    groups[i]=prevGroup;
                 }
             } else std::iota(groups.begin(),groups.end(),0);
             std::vector<int> priorities(groupCount,-1);

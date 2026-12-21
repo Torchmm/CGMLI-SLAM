@@ -183,11 +183,18 @@ struct OrbCudaMatcherSession::Impl {
         worker->busy=false;
     }
     const CudaOrbWords* resident(const std::vector<CudaOrbWords>& words,cudaStream_t stream) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(auto* slot=proposalWords[&words]) {
+                slot->generation=generation;
+                return cudaStreamWaitEvent(stream,slot->ready,0)==cudaSuccess?slot->device.data():nullptr;
+            }
+        }
+        std::size_t hash=words.size();
+        for(const auto& row:words) for(auto word:row) hash=(hash^word)*1099511628211ull;
         std::lock_guard<std::mutex> lock(mutex);
         auto*& slot=proposalWords[&words];
         if(!slot) {
-            std::size_t hash=words.size();
-            for(const auto& row:words) for(auto word:row) hash=(hash^word)*1099511628211ull;
             Resident* oldest=nullptr;
             for(const auto& entry:residents) {
                 if(entry->hash==hash && entry->words==words) { slot=entry.get(); break; }

@@ -119,9 +119,8 @@ namespace cgmli {
                 return residual.allFinite();
             }
             inline bool evaluate(const Pose& pose, const Indices& ids, int rowsPerMatch,
-                const ResidualFunction& residual, Eigen::VectorXd& values) {
+                const ResidualFunction& residual, Eigen::VectorXd& values, Eigen::VectorXd& matchResidual) {
                 values.resize(static_cast<Eigen::Index>(ids.size()) * rowsPerMatch);
-                Eigen::VectorXd matchResidual;
                 for (std::size_t k = 0; k < ids.size(); ++k) {
                     if (!residual(pose, ids[k], matchResidual) || matchResidual.size() != rowsPerMatch ||
                         !matchResidual.allFinite()) return false;
@@ -129,19 +128,24 @@ namespace cgmli {
                 }
                 return values.allFinite();
             }
+            inline bool evaluate(const Pose& pose, const Indices& ids, int rowsPerMatch,
+                const ResidualFunction& residual, Eigen::VectorXd& values) {
+                Eigen::VectorXd matchResidual;
+                return evaluate(pose, ids, rowsPerMatch, residual, values, matchResidual);
+            }
             // 用与实际更新相同的 oplus 图表作六列扰动；两侧合法取中心差分，仅一侧合法时退到单侧差分。
             inline bool numericalJacobian(const Pose& pose, const Indices& ids, int rowsPerMatch,
                 const ResidualFunction& residual, const ConstraintFunction& constrain,
                 const Eigen::VectorXd& values, Eigen::MatrixXd& jacobian) {
                 jacobian.resize(values.size(), 6);
+                Eigen::VectorXd vp, vm, scratch;
                 for (int k = 0; k < 6; ++k) {
                     const double h = k < 3 ? 1e-6 * std::max(1.0, pose.r().stableNorm()) : 1e-6;
                     Vector6 delta = Vector6::Zero(); delta[k] = h;
                     Pose plus(pose), minus(pose);
                     plus.oplus(delta); minus.oplus(-delta);
-                    Eigen::VectorXd vp, vm;
-                    const bool plusValid = constrain(plus) && evaluate(plus, ids, rowsPerMatch, residual, vp);
-                    const bool minusValid = constrain(minus) && evaluate(minus, ids, rowsPerMatch, residual, vm);
+                    const bool plusValid = constrain(plus) && evaluate(plus, ids, rowsPerMatch, residual, vp, scratch);
+                    const bool minusValid = constrain(minus) && evaluate(minus, ids, rowsPerMatch, residual, vm, scratch);
                     if (plusValid && minusValid) jacobian.col(k) = (vp - vm) / (2.0 * h);
                     else if (plusValid) jacobian.col(k) = (vp - values) / h;
                     else if (minusValid) jacobian.col(k) = (values - vm) / h;
@@ -171,7 +175,7 @@ namespace cgmli {
                 const double cutoff = o.angularThreshold;
                 double cost = huberCost(values, rowsPerMatch, cutoff);
                 Matrix6 normal; Vector6 gradient; bool linearizationValid=false;
-                Eigen::VectorXd matchResidual; Eigen::MatrixXd matchJacobian;
+                Eigen::VectorXd matchResidual, trial; Eigen::MatrixXd matchJacobian;
                 for (int iteration = 0; iteration < o.refinementIterations; ++iteration) {
                     if(timing) ++timing->loIterations;
                     // A rejected damping trial leaves the linearization point and
@@ -212,9 +216,8 @@ namespace cgmli {
                     // terminate before spending another complete inlier traversal.
                     if(delta.norm()<1e-9) { if(timing) ++timing->smallStepStops; break; }
                     Pose candidate(pose); candidate.oplus(delta);
-                    Eigen::VectorXd trial;
                     const bool valid = validPose(candidate) && constrain(candidate) &&
-                        evaluate(candidate, ids, rowsPerMatch, residual, trial);
+                        evaluate(candidate, ids, rowsPerMatch, residual, trial, matchResidual);
                     const double trialCost = valid ? huberCost(trial, rowsPerMatch, cutoff)
                         : std::numeric_limits<double>::infinity();
                     // 真实非线性 Huber 代价下降才提交 pose，随后降低阻尼并使线性化失效。

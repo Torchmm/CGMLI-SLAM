@@ -38,12 +38,13 @@ public:
     }
     void reserve(std::size_t size) {
         if (size <= capacity_) return;
+        const std::size_t grown = capacity_ ? std::max(size, capacity_ + capacity_ / 2) : size;
         release();
         void* memory = nullptr;
-        const auto status = Pinned ? cudaMallocHost(&memory, size * sizeof(T)) : cudaMalloc(&memory, size * sizeof(T));
+        const auto status = Pinned ? cudaMallocHost(&memory, grown * sizeof(T)) : cudaMalloc(&memory, grown * sizeof(T));
         check(status, Pinned ? "allocate pinned ORB buffer" : "allocate device ORB buffer");
         data_ = static_cast<T*>(memory);
-        capacity_ = size;
+        capacity_ = grown;
     }
     T* get() const { return data_; }
 private:
@@ -99,31 +100,33 @@ std::vector<AxisSample> resizeAxis(int input, int output) {
 }
 
 // 设备金字塔复现 8 位图像精确线性缩放：半像素坐标、固定点权重及最终取整顺序共同决定像素。
-__global__ void resizeExact(const unsigned char* input, int inputWidth, int inputHeight,
-    unsigned char* output, int width, int height, const AxisSample* xs, const AxisSample* ys) {
+__global__ void resizeExact(const unsigned char* __restrict__ input, int inputWidth, int inputHeight,
+    unsigned char* __restrict__ output, int width, int height,
+    const AxisSample* __restrict__ xs, const AxisSample* __restrict__ ys) {
     const int x = int(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = int(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= width || y >= height) return;
-    const auto sx = xs[x], sy = ys[y];
-    const int nextX = min(sx.index + 1, inputWidth - 1), nextY = min(sy.index + 1, inputHeight - 1);
-    const auto* row = input + sy.index * inputWidth;
+    const int sxIndex = __ldg(&xs[x].index), sxWeight = __ldg(&xs[x].nextWeight);
+    const int syIndex = __ldg(&ys[y].index), syWeight = __ldg(&ys[y].nextWeight);
+    const int nextX = min(sxIndex + 1, inputWidth - 1), nextY = min(syIndex + 1, inputHeight - 1);
+    const auto* row = input + syIndex * inputWidth;
     const auto* nextRow = input + nextY * inputWidth;
-    const int top = row[sx.index] * (256 - sx.nextWeight) + row[nextX] * sx.nextWeight;
-    const int bottom = nextRow[sx.index] * (256 - sx.nextWeight) + nextRow[nextX] * sx.nextWeight;
-    output[y * width + x] = static_cast<unsigned char>((top * (256 - sy.nextWeight) + bottom * sy.nextWeight + 32768) >> 16);
+    const int top = __ldg(&row[sxIndex]) * (256 - sxWeight) + __ldg(&row[nextX]) * sxWeight;
+    const int bottom = __ldg(&nextRow[sxIndex]) * (256 - sxWeight) + __ldg(&nextRow[nextX]) * sxWeight;
+    output[y * width + x] = static_cast<unsigned char>((top * (256 - syWeight) + bottom * syWeight + 32768) >> 16);
 }
 
 // 每像素计算 FAST-9 环形连续弧评分，先用四个基准方向减少不可能成为角点的工作。
-__global__ void fastScores(const unsigned char* image, int width, int height,
-    int edge, int threshold, unsigned char* scores) {
+__global__ void fastScores(const unsigned char* __restrict__ image, int width, int height,
+    int edge, int threshold, unsigned char* __restrict__ scores) {
     const int x = edge + int(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = edge + int(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= width - edge || y >= height - edge) return;
     const auto* center = image + y * width + x;
-    const int value = *center;
+    const int value = __ldg(center);
     const int cardinal[4] = {
-        center[3 * width] - value, center[3] - value,
-        center[-3 * width] - value, center[-3] - value};
+        __ldg(&center[3 * width]) - value, __ldg(&center[3]) - value,
+        __ldg(&center[-3 * width]) - value, __ldg(&center[-3]) - value};
     int bright = 0, dark = 0;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -137,7 +140,7 @@ __global__ void fastScores(const unsigned char* image, int width, int height,
         const int dy[16] = {3,3,2,1,0,-1,-2,-3,-3,-3,-2,-1,0,1,2,3};
         int differences[16];
         #pragma unroll
-        for (int i = 0; i < 16; ++i) differences[i] = center[dy[i] * width + dx[i]] - value;
+        for (int i = 0; i < 16; ++i) differences[i] = __ldg(&center[dy[i] * width + dx[i]]) - value;
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
             const int first = differences[i], last = differences[(i + 8) & 15];
@@ -259,19 +262,30 @@ __device__ double prefixAt(const DeviceLayer& layer, double x, double y) {
     const double dx = x - ix, dy = y - iy;
     const auto* a = layer.integral + iy * (layer.width + 1) + ix;
     const auto* b = a + layer.width + 1;
-    return (1 - dy) * ((1 - dx) * a[0] + dx * a[1]) + dy * ((1 - dx) * b[0] + dx * b[1]);
+    return (1 - dy) * ((1 - dx) * __ldg(a) + dx * __ldg(a + 1)) + dy * ((1 - dx) * __ldg(b) + dx * __ldg(b + 1));
 }
 
-__device__ bool sample(const DeviceLayer& layer, const OrbCudaPatch& patch, HalfSize half,
+__device__ bool sample(const DeviceLayer& layer, const OrbCudaPatch& patch, HalfSize half, double invArea,
     int dx, int dy, float& intensity) {
     const double x = patch.x + (patch.a * dx + patch.b * dy);
     const double y = patch.y + (patch.c * dx + patch.d * dy);
     const double x0 = x + 0.5 - half.x, x1 = x + 0.5 + half.x;
     const double y0 = y + 0.5 - half.y, y1 = y + 0.5 + half.y;
     if (x0 < 0 || y0 < 0 || x1 > layer.width || y1 > layer.height) return false;
-    const double sum = prefixAt(layer, x1, y1) - prefixAt(layer, x0, y1) -
-        prefixAt(layer, x1, y0) + prefixAt(layer, x0, y0);
-    intensity = static_cast<float>(sum / (4 * half.x * half.y));
+    const int ix0 = min(int(floor(x0)), layer.width - 1), ix1 = min(int(floor(x1)), layer.width - 1);
+    const int iy0 = min(int(floor(y0)), layer.height - 1), iy1 = min(int(floor(y1)), layer.height - 1);
+    const double dx0 = x0 - ix0, dx1 = x1 - ix1, dy0 = y0 - iy0, dy1 = y1 - iy1;
+    const int stride = layer.width + 1;
+    const int* row0 = layer.integral + iy0 * stride;
+    const int* row1 = layer.integral + iy1 * stride;
+    const auto query = [stride](const int* top, int x, double ddx, double ddy) {
+        const int* bot = top + stride;
+        return (1 - ddy) * ((1 - ddx) * __ldg(top + x) + ddx * __ldg(top + x + 1)) +
+               ddy * ((1 - ddx) * __ldg(bot + x) + ddx * __ldg(bot + x + 1));
+    };
+    const double sum = query(row1, ix1, dx1, dy1) - query(row1, ix0, dx0, dy1) -
+        query(row0, ix1, dx1, dy0) + query(row0, ix0, dx0, dy0);
+    intensity = static_cast<float>(sum * invArea);
     return isfinite(intensity);
 }
 
@@ -290,19 +304,19 @@ __device__ bool validSupport(const DeviceLayer& layer, const OrbCudaPatch& patch
 
 __device__ bool orientAtPole(const DeviceLayer& layer, OrbCudaPatch& patch) {
     const auto half = halfSize(patch);
+    const double invArea = 1.0 / (4 * half.x * half.y);
     double mx = 0, my = 0, mass = 0;
     for (int y = -3; y <= 3; ++y) for (int x = -3; x <= 3; ++x) {
         if (x * x + y * y > 9) continue;
         float intensity;
-        if (!sample(layer, patch, half, 4 * x, 4 * y, intensity)) return false;
+        if (!sample(layer, patch, half, invArea, 4 * x, 4 * y, intensity)) return false;
         mx += x * intensity;
         my += y * intensity;
         mass += fabsf(intensity);
     }
-    if (hypot(mx, my) <= 1e-6 * fmax(1.0, 3 * mass)) return false;
-    constexpr double pi = 3.14159265358979323846;
-    const double degrees = atan2(my, mx) * 180.0 / pi;
-    const double radians = degrees * pi / 180.0, c = cos(radians), s = sin(radians);
+    const double norm = hypot(mx, my);
+    if (norm <= 1e-6 * fmax(1.0, 3 * mass)) return false;
+    const double invNorm = 1.0 / norm, c = mx * invNorm, s = my * invNorm;
     const double a = patch.a * c + patch.b * s, b = patch.a * -s + patch.b * c;
     const double d = patch.c * -s + patch.d * c;
     patch.c = patch.c * c + patch.d * s;
@@ -319,6 +333,7 @@ __global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* p
     const int* points, const int* pairs, OrbCudaDescriptor* results) {
     __shared__ OrbCudaPatch patch;
     __shared__ HalfSize half;
+    __shared__ double invArea;
     __shared__ float samples[kPatternSize];
     __shared__ int valid;
     auto& result = results[blockIdx.x];
@@ -327,12 +342,13 @@ __global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* p
         patch = patches[blockIdx.x];
         valid = patch.aligned || orientAtPole(layer, patch);
         half = halfSize(patch);
+        invArea = 1.0 / (4 * half.x * half.y);
         result.valid = false;
     }
     __syncthreads();
     if (!valid) return;
     for (int i = int(threadIdx.x); i < kPatternSize; i += int(blockDim.x))
-        if (!sample(layer, patch, half, points[2 * i], points[2 * i + 1], samples[i])) atomicAnd(&valid, 0);
+        if (!sample(layer, patch, half, invArea, __ldg(&points[2 * i]), __ldg(&points[2 * i + 1]), samples[i])) valid = 0;
     __syncthreads();
     if (!valid) return;
     if (threadIdx.x < 32) {
@@ -340,7 +356,7 @@ __global__ void describePatches(const DeviceLayer* layers, const OrbCudaPatch* p
         const int first = int(threadIdx.x) * 8;
         for (int bit = 0; bit < 8; ++bit) {
             const int pair = 2 * (first + bit);
-            if (samples[pairs[pair]] < samples[pairs[pair + 1]]) bits |= 1u << bit;
+            if (samples[__ldg(&pairs[pair])] < samples[__ldg(&pairs[pair + 1])]) bits |= 1u << bit;
         }
         result.bytes[threadIdx.x] = bits;
     }
@@ -418,7 +434,8 @@ struct OrbCuda::Impl {
     Buffer<OrbCudaPatch> devicePatches;
     Buffer<OrbCudaPatch, true> hostPatches;
     Buffer<OrbCudaDescriptor> deviceDescriptors;
-    std::shared_ptr<DescriptorSlot> descriptorSlots[2],describedSlot;
+    std::vector<std::shared_ptr<DescriptorSlot>> descriptorSlots{16};
+    std::shared_ptr<DescriptorSlot> describedSlot;
     std::size_t describedCount=0;
     Buffer<OrbCudaDescriptor, true> hostDescriptors;
     OrbCudaTiming timing;
@@ -511,8 +528,12 @@ void OrbCuda::begin(const unsigned char* gray, std::size_t rowBytes, bool detect
     state.timing = {};
     state.integralsQueued=false;
     const auto& base = state.layers.front();
-    for (int y = 0; y < base.height; ++y)
-        std::memcpy(state.hostImage.get() + std::size_t(y) * base.width, gray + y * rowBytes, base.width);
+    if (rowBytes == std::size_t(base.width)) {
+        std::memcpy(state.hostImage.get(), gray, std::size_t(base.width) * base.height);
+    } else {
+        for (int y = 0; y < base.height; ++y)
+            std::memcpy(state.hostImage.get() + std::size_t(y) * base.width, gray + y * rowBytes, base.width);
+    }
     record(state.start, stream);
     check(cudaMemcpyAsync(base.image.get(), state.hostImage.get(), std::size_t(base.width) * base.height,
         cudaMemcpyHostToDevice, stream), "upload ORB image");

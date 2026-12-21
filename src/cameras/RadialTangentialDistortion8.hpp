@@ -179,81 +179,56 @@ class RadialTangentialDistortion8 : public DistortionBase
       if (rho_u > 9.0)
           return false; // to avoid confusion of this model
 
-      const double c = rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0;
-      const double c2 = c * c;
+      const double num = 1.0 + rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u));
+      const double c = 1.0 + rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u));
+      const double inv_c = 1.0 / c;
+      const double inv_c2 = inv_c * inv_c;
+      const double rad_dist_u = num * inv_c;
 
-      const double rad_dist_u = (1.0 + ((k3_ * rho_u + k2_) * rho_u + k1_) * rho_u)
-          / (1.0 + ((k6_ * rho_u + k5_) * rho_u + k4_) * rho_u);
       (*pointDistorted)[0] = u0 * rad_dist_u + 2.0 * p1_ * mxy_u
           + p2_ * (rho_u + 2.0 * mx_u);
       (*pointDistorted)[1] = u1 * rad_dist_u + 2.0 * p2_ * mxy_u
           + p1_ * (rho_u + 2.0 * my_u);
 
       // next the Jacobian w.r.t. changes on the undistorted point
+      const double dnum_drho = k1_ + rho_u * (2.0 * k2_ + 3.0 * k3_ * rho_u);
+      const double dc_drho = k4_ + rho_u * (2.0 * k5_ + 3.0 * k6_ * rho_u);
+      const double drad_drho2 = 2.0 * (dnum_drho * c - num * dc_drho) * inv_c2;
+      const double j_tang = 2.0 * (p1_ * u0 + p2_ * u1);
       Eigen::Matrix2d& J = *pointJacobian;
-      J(0, 0) = p1_ * u1 * 2.0 + p2_ * u0 * 6.0
-          + (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0)
-          / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0)
-          + (u0
-              * (rho_u * (u0 * (k2_ + k3_ * rho_u) * 2.0 + k3_ * u0 * rho_u * 2.0)
-                  + u0 * (k1_ + rho_u * (k2_ + k3_ * rho_u)) * 2.0))
-          / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0)
-          - u0
-          * (rho_u * (u0 * (k5_ + k6_ * rho_u) * 2.0 + k6_ * u0 * rho_u * 2.0)
-              + u0 * (k4_ + rho_u * (k5_ + k6_ * rho_u)) * 2.0)
-          * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-      J(0, 1) = p1_ * u0 * 2.0 + p2_ * u1 * 2.0
-          + (u0
-              * (rho_u * (u1 * (k2_ + k3_ * rho_u) * 2.0 + k3_ * u1 * rho_u * 2.0)
-                  + u1 * (k1_ + rho_u * (k2_ + k3_ * rho_u)) * 2.0))
-          / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0)
-          - u0
-          * (rho_u * (u1 * (k5_ + k6_ * rho_u) * 2.0 + k6_ * u1 * rho_u * 2.0)
-              + u1 * (k4_ + rho_u * (k5_ + k6_ * rho_u)) * 2.0)
-          * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-      J(1, 0) = p1_ * u0 * 2.0 + p2_ * u1 * 2.0
-          + (u1
-              * (rho_u * (u0 * (k2_ + k3_ * rho_u) * 2.0 + k3_ * u0 * rho_u * 2.0)
-                  + u0 * (k1_ + rho_u * (k2_ + k3_ * rho_u)) * 2.0))
-          / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0)
-          - u1
-          * (rho_u * (u0 * (k5_ + k6_ * rho_u) * 2.0 + k6_ * u0 * rho_u * 2.0)
-              + u0 * (k4_ + rho_u * (k5_ + k6_ * rho_u)) * 2.0)
-          * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-      J(1, 1) = p1_ * u1 * 6.0 + p2_ * u0 * 2.0
-          + (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0)
-          / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0)
-          + (u1
-              * (rho_u * (u1 * (k2_ + k3_ * rho_u) * 2.0 + k3_ * u1 * rho_u * 2.0)
-                  + u1 * (k1_ + rho_u * (k2_ + k3_ * rho_u)) * 2.0))
-          / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0)
-          - u1
-          * (rho_u * (u1 * (k5_ + k6_ * rho_u) * 2.0 + k6_ * u1 * rho_u * 2.0)
-              + u1 * (k4_ + rho_u * (k5_ + k6_ * rho_u)) * 2.0)
-          * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
+      J(0, 0) = p1_ * u1 * 2.0 + p2_ * u0 * 6.0 + rad_dist_u + mx_u * drad_drho2;
+      J(0, 1) = j_tang + mxy_u * drad_drho2;
+      J(1, 0) = j_tang + mxy_u * drad_drho2;
+      J(1, 1) = p1_ * u1 * 6.0 + p2_ * u0 * 2.0 + rad_dist_u + my_u * drad_drho2;
 
       if (parameterJacobian) {
           // the Jacobian w.r.t. intrinsics parameters
           const double rho_u2 = rho_u * rho_u;
           const double rho_u3 = rho_u * rho_u2;
+          const double r1 = rho_u * inv_c;
+          const double r2 = rho_u2 * inv_c;
+          const double r3 = rho_u3 * inv_c;
+          const double n1 = -rho_u * num * inv_c2;
+          const double n2 = -rho_u2 * num * inv_c2;
+          const double n3 = -rho_u3 * num * inv_c2;
           Eigen::Matrix2Xd& Jp = *parameterJacobian;
           Jp.resize(2, NumDistortionIntrinsics);
-          Jp(0, 0) = (u0 * rho_u) / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0);
-          Jp(0, 1) = (u0 * rho_u2) / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0);
-          Jp(0, 2) = u0 * u1 * 2.0;
-          Jp(0, 3) = (u0 * u0) * 3.0 + u1 * u1;
-          Jp(0, 4) = (u0 * rho_u3) / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0);
-          Jp(0, 5) = -u0 * rho_u * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(0, 6) = -u0 * rho_u2 * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(0, 7) = -u0 * rho_u3 * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(1, 0) = (u1 * rho_u) / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0);
-          Jp(1, 1) = (u1 * rho_u2) / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0);
-          Jp(1, 2) = u0 * u0 + (u1 * u1) * 3.0;
-          Jp(1, 3) = u0 * u1 * 2.0;
-          Jp(1, 4) = (u1 * rho_u3) / (rho_u * (k4_ + rho_u * (k5_ + k6_ * rho_u)) + 1.0);
-          Jp(1, 5) = -u1 * rho_u * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(1, 6) = -u1 * rho_u2 * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(1, 7) = -u1 * rho_u3 * (rho_u * (k1_ + rho_u * (k2_ + k3_ * rho_u)) + 1.0) * 1.0 / c2;
+          Jp(0, 0) = u0 * r1;
+          Jp(0, 1) = u0 * r2;
+          Jp(0, 2) = 2.0 * mxy_u;
+          Jp(0, 3) = 3.0 * mx_u + my_u;
+          Jp(0, 4) = u0 * r3;
+          Jp(0, 5) = u0 * n1;
+          Jp(0, 6) = u0 * n2;
+          Jp(0, 7) = u0 * n3;
+          Jp(1, 0) = u1 * r1;
+          Jp(1, 1) = u1 * r2;
+          Jp(1, 2) = mx_u + 3.0 * my_u;
+          Jp(1, 3) = 2.0 * mxy_u;
+          Jp(1, 4) = u1 * r3;
+          Jp(1, 5) = u1 * n1;
+          Jp(1, 6) = u1 * n2;
+          Jp(1, 7) = u1 * n3;
       }
       return true;
   }
@@ -291,81 +266,60 @@ class RadialTangentialDistortion8 : public DistortionBase
       if (rho_u > 9.0)
           return false; // to avoid confusion of this model
 
-      const double c = rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0;
-      const double c2 = c * c;
+      const double num = 1.0 + rho_u * (k1 + rho_u * (k2 + k3 * rho_u));
+      const double c = 1.0 + rho_u * (k4 + rho_u * (k5 + k6 * rho_u));
+      const double inv_c = 1.0 / c;
+      const double inv_c2 = inv_c * inv_c;
+      const double rad_dist_u = num * inv_c;
 
-      const double rad_dist_u = (1.0 + ((k3 * rho_u + k2) * rho_u + k1) * rho_u)
-          / (1.0 + ((k6 * rho_u + k5) * rho_u + k4) * rho_u);
       (*pointDistorted)[0] = u0 * rad_dist_u + 2.0 * p1 * mxy_u
           + p2 * (rho_u + 2.0 * mx_u);
       (*pointDistorted)[1] = u1 * rad_dist_u + 2.0 * p2 * mxy_u
           + p1 * (rho_u + 2.0 * my_u);
 
+      if (!pointJacobian) {
+          return true;
+      }
+
       // next the Jacobian w.r.t. changes on the undistorted point
+      const double dnum_drho = k1 + rho_u * (2.0 * k2 + 3.0 * k3 * rho_u);
+      const double dc_drho = k4 + rho_u * (2.0 * k5 + 3.0 * k6 * rho_u);
+      const double drad_drho2 = 2.0 * (dnum_drho * c - num * dc_drho) * inv_c2;
+      const double j_tang = 2.0 * (p1 * u0 + p2 * u1);
       Eigen::Matrix2d& J = *pointJacobian;
-      J(0, 0) = p1 * u1 * 2.0 + p2 * u0 * 6.0
-          + (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0)
-          / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0)
-          + (u0
-              * (rho_u * (u0 * (k2 + k3 * rho_u) * 2.0 + k3 * u0 * rho_u * 2.0)
-                  + u0 * (k1 + rho_u * (k2 + k3 * rho_u)) * 2.0))
-          / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0)
-          - u0
-          * (rho_u * (u0 * (k5 + k6 * rho_u) * 2.0 + k6 * u0 * rho_u * 2.0)
-              + u0 * (k4 + rho_u * (k5 + k6 * rho_u)) * 2.0)
-          * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-      J(0, 1) = p1 * u0 * 2.0 + p2 * u1 * 2.0
-          + (u0
-              * (rho_u * (u1 * (k2 + k3 * rho_u) * 2.0 + k3 * u1 * rho_u * 2.0)
-                  + u1 * (k1 + rho_u * (k2 + k3 * rho_u)) * 2.0))
-          / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0)
-          - u0
-          * (rho_u * (u1 * (k5 + k6 * rho_u) * 2.0 + k6 * u1 * rho_u * 2.0)
-              + u1 * (k4 + rho_u * (k5 + k6 * rho_u)) * 2.0)
-          * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-      J(1, 0) = p1 * u0 * 2.0 + p2 * u1 * 2.0
-          + (u1
-              * (rho_u * (u0 * (k2 + k3 * rho_u) * 2.0 + k3 * u0 * rho_u * 2.0)
-                  + u0 * (k1 + rho_u * (k2 + k3 * rho_u)) * 2.0))
-          / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0)
-          - u1
-          * (rho_u * (u0 * (k5 + k6 * rho_u) * 2.0 + k6 * u0 * rho_u * 2.0)
-              + u0 * (k4 + rho_u * (k5 + k6 * rho_u)) * 2.0)
-          * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-      J(1, 1) = p1 * u1 * 6.0 + p2 * u0 * 2.0
-          + (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0)
-          / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0)
-          + (u1
-              * (rho_u * (u1 * (k2 + k3 * rho_u) * 2.0 + k3 * u1 * rho_u * 2.0)
-                  + u1 * (k1 + rho_u * (k2 + k3 * rho_u)) * 2.0))
-          / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0)
-          - u1
-          * (rho_u * (u1 * (k5 + k6 * rho_u) * 2.0 + k6 * u1 * rho_u * 2.0)
-              + u1 * (k4 + rho_u * (k5 + k6 * rho_u)) * 2.0)
-          * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
+      J(0, 0) = p1 * u1 * 2.0 + p2 * u0 * 6.0 + rad_dist_u + mx_u * drad_drho2;
+      J(0, 1) = j_tang + mxy_u * drad_drho2;
+      J(1, 0) = j_tang + mxy_u * drad_drho2;
+      J(1, 1) = p1 * u1 * 6.0 + p2 * u0 * 2.0 + rad_dist_u + my_u * drad_drho2;
 
       if (parameterJacobian) {
           // the Jacobian w.r.t. intrinsics parameters
           const double rho_u2 = rho_u * rho_u;
           const double rho_u3 = rho_u * rho_u2;
+          const double r1 = rho_u * inv_c;
+          const double r2 = rho_u2 * inv_c;
+          const double r3 = rho_u3 * inv_c;
+          const double n1 = -rho_u * num * inv_c2;
+          const double n2 = -rho_u2 * num * inv_c2;
+          const double n3 = -rho_u3 * num * inv_c2;
           Eigen::Matrix2Xd& Jp = *parameterJacobian;
           Jp.resize(2, NumDistortionIntrinsics);
-          Jp(0, 0) = (u0 * rho_u) / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0);
-          Jp(0, 1) = (u0 * rho_u2) / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0);
-          Jp(0, 2) = u0 * u1 * 2.0;
-          Jp(0, 3) = (u0 * u0) * 3.0 + u1 * u1;
-          Jp(0, 4) = (u0 * rho_u3) / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0);
-          Jp(0, 5) = -u0 * rho_u * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(0, 6) = -u0 * rho_u2 * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(0, 7) = -u0 * rho_u3 * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(1, 0) = (u1 * rho_u) / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0);
-          Jp(1, 1) = (u1 * rho_u2) / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0);
-          Jp(1, 2) = u0 * u0 + (u1 * u1) * 3.0;
-          Jp(1, 3) = u0 * u1 * 2.0;
-          Jp(1, 4) = (u1 * rho_u3) / (rho_u * (k4 + rho_u * (k5 + k6 * rho_u)) + 1.0);
-          Jp(1, 5) = -u1 * rho_u * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(1, 6) = -u1 * rho_u2 * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
-          Jp(1, 7) = -u1 * rho_u3 * (rho_u * (k1 + rho_u * (k2 + k3 * rho_u)) + 1.0) * 1.0 / c2;
+          Jp(0, 0) = u0 * r1;
+          Jp(0, 1) = u0 * r2;
+          Jp(0, 2) = 2.0 * mxy_u;
+          Jp(0, 3) = 3.0 * mx_u + my_u;
+          Jp(0, 4) = u0 * r3;
+          Jp(0, 5) = u0 * n1;
+          Jp(0, 6) = u0 * n2;
+          Jp(0, 7) = u0 * n3;
+          Jp(1, 0) = u1 * r1;
+          Jp(1, 1) = u1 * r2;
+          Jp(1, 2) = mx_u + 3.0 * my_u;
+          Jp(1, 3) = 2.0 * mxy_u;
+          Jp(1, 4) = u1 * r3;
+          Jp(1, 5) = u1 * n1;
+          Jp(1, 6) = u1 * n2;
+          Jp(1, 7) = u1 * n3;
       }
       return true;
   }
@@ -396,8 +350,12 @@ class RadialTangentialDistortion8 : public DistortionBase
           distort(x_bar, &x_tmp, &E);
 
           Eigen::Vector2d e(pointDistorted - x_tmp);
-          Eigen::Matrix2d E2 = (E.transpose() * E);
-          Eigen::Vector2d du = E2.inverse() * E.transpose() * e;
+          const double det = E(0, 0) * E(1, 1) - E(0, 1) * E(1, 0);
+          if (std::abs(det) <= 1e-15 || !std::isfinite(det)) break;
+          const double invDet = 1.0 / det;
+          const Eigen::Vector2d du(
+              (E(1, 1) * e[0] - E(0, 1) * e[1]) * invDet,
+              (-E(1, 0) * e[0] + E(0, 0) * e[1]) * invDet);
 
           x_bar += du;
 
@@ -443,7 +401,12 @@ class RadialTangentialDistortion8 : public DistortionBase
           distort(x_bar, &x_tmp, &E);
 
           Eigen::Vector2d e(pointDistorted - x_tmp);
-          Eigen::Vector2d dx = (E.transpose() * E).inverse() * E.transpose() * e;
+          const double det = E(0, 0) * E(1, 1) - E(0, 1) * E(1, 0);
+          if (std::abs(det) <= 1e-15 || !std::isfinite(det)) break;
+          const double invDet = 1.0 / det;
+          const Eigen::Vector2d dx(
+              (E(1, 1) * e[0] - E(0, 1) * e[1]) * invDet,
+              (-E(1, 0) * e[0] + E(0, 0) * e[1]) * invDet);
 
           x_bar += dx;
 

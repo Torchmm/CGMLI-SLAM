@@ -4,6 +4,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <limits>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <map>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <tuple>
+#include <unordered_set>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <glog/logging.h>
 // DBoW2
@@ -243,18 +245,25 @@ namespace cgmli {
             if (!result.success() || result.inliers.size() < static_cast<size_t>(minInliers)
                 || result.inlierRatio < poseOptions_.absoluteInlierRatio) return false;
             std::set<LandmarkId> uniquePoints;
-            Eigen::Matrix<float, Eigen::Dynamic, kOrbDescriptorBits> bits(result.inliers.size(), kOrbDescriptorBits);
+            std::array<int, kOrbDescriptorBits> bitOnes{};
             size_t row = 0;
             for (auto index : result.inliers) {
                 if (index >= input.observations.size()) return false;
                 const auto& observation = input.observations[index]; uniquePoints.insert(observation.landmark);
                 const auto* descriptor = framesInOut->descriptors(observation.key.cameraIndex).ptr<uchar>(static_cast<int>(observation.key.keypointIndex));
-                for (int bit = 0; bit < kOrbDescriptorBits; ++bit) bits(static_cast<Eigen::Index>(row), bit) = (descriptor[bit / 8] >> (bit % 8)) & 1;
+                for (int byteIdx = 0; byteIdx < 32; ++byteIdx) {
+                    const uchar byteVal = descriptor[byteIdx];
+                    if (!byteVal) continue;
+                    for (int bit = 0; bit < 8; ++bit) if ((byteVal >> bit) & 1) ++bitOnes[byteIdx * 8 + bit];
+                }
                 ++row;
             }
             if (uniquePoints.size() < poseOptions_.minimumLoopLandmarks || row < 2) return false;
-            const auto variance = ((bits.rowwise() - bits.colwise().mean()).colwise().squaredNorm() / static_cast<float>(row - 1)).eval();
-            const float diversity = variance.cwiseSqrt().mean();
+            const float n = static_cast<float>(row);
+            const float denom = n * static_cast<float>(row - 1);
+            float sumStd = 0.0f;
+            for (int c : bitOnes) sumStd += std::sqrt(static_cast<float>(c) * (n - static_cast<float>(c)) / denom);
+            const float diversity = sumStd / static_cast<float>(kOrbDescriptorBits);
             if (diversity < (182.0f / 384.0f) && row < 20) return false;
             Eigen::Matrix<double, 6, 6> information;
             if (!frontend_pose::absoluteInformation(*framesInOut, extrinsics, input, result, poseOptions_.loopPixelSigma,
@@ -878,15 +887,19 @@ namespace cgmli {
         std::vector<bool> mask; if (!inlierMask(result, input.data.size(), mask)) return false;
         PoseDecision candidate; candidate.metric = metric; candidate.inliers = result.inliers.size();
         if (!frontend_pose::relativeWorldSeed(oldPose, predicted, result, useRotation, candidate.T_WB)) return false;
+        std::unordered_set<uint64_t> rejectedLandmarks;
         for (size_t i = 0; i < mask.size(); ++i) if (!mask[i]) {
             candidate.rejected.insert(input.observations[i].second);
+            rejectedLandmarks.insert(input.observations[i].landmark.value());
+        }
+        if (!rejectedLandmarks.empty()) {
 // A rejected track pair is not rescued by another current camera view of the
 // same tentative track. Its proposed current anchor must be rejected as well.
-            const auto landmark = input.observations[i].landmark;
             for (const auto& observation : plan.batch.observations)
-                if (observation.landmark == landmark) candidate.rejected.insert(observation.key);
+                if (rejectedLandmarks.count(observation.landmark.value())) candidate.rejected.insert(observation.key);
             for (const auto& point : plan.batch.landmarks)
-                if (point.id == landmark && point.anchor.frameId == currentFrame->id()) candidate.rejected.insert(point.anchor);
+                if (point.anchor.frameId == currentFrame->id() && rejectedLandmarks.count(point.id.value()))
+                    candidate.rejected.insert(point.anchor);
         }
         decision = std::move(candidate); return true;
     }

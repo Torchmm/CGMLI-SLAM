@@ -22,6 +22,11 @@
 #include <future>
 #include <algorithm>
 #include <mutex>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace cgmli { namespace features {
 OrbFrontendFeatures::OrbFrontendFeatures(size_t cameras, const OrbExtractorOptions& options)
@@ -210,6 +215,24 @@ void OrbFrontendFeatures::validateFrame(const MultiFrame& frame) const {
 }
 int OrbFrontendFeatures::hammingDistance(const uchar* first,const uchar* second) {
     if(!first || !second) throw std::invalid_argument("Null ORB descriptor");
+#if defined(_MSC_VER) && defined(_M_X64) && (defined(__AVX2__) || defined(__POPCNT__))
+    uint64_t a[4], b[4];
+    std::memcpy(a, first, kDescriptorBytes);
+    std::memcpy(b, second, kDescriptorBytes);
+    return static_cast<int>(
+        __popcnt64(a[0] ^ b[0]) + __popcnt64(a[1] ^ b[1]) +
+        __popcnt64(a[2] ^ b[2]) + __popcnt64(a[3] ^ b[3]));
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__POPCNT__)
+    uint64_t a[4], b[4];
+    std::memcpy(a, first, kDescriptorBytes);
+    std::memcpy(b, second, kDescriptorBytes);
+    return __builtin_popcountll(a[0] ^ b[0]) + __builtin_popcountll(a[1] ^ b[1]) +
+        __builtin_popcountll(a[2] ^ b[2]) + __builtin_popcountll(a[3] ^ b[3]);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t d0 = vcntq_u8(veorq_u8(vld1q_u8(first), vld1q_u8(second)));
+    const uint8x16_t d1 = vcntq_u8(veorq_u8(vld1q_u8(first + 16), vld1q_u8(second + 16)));
+    return static_cast<int>(vaddlvq_u8(vaddq_u8(d0, d1)));
+#else
     int result=0;
     for(int offset=0;offset<kDescriptorBytes;offset+=4) {
         // memcpy avoids alignment and strict-aliasing assumptions on cv::Mat rows.
@@ -221,5 +244,6 @@ int OrbFrontendFeatures::hammingDistance(const uchar* first,const uchar* second)
         result+=static_cast<int>((bits*0x01010101u)>>24);
     }
     return result;
+#endif
 }
 } }

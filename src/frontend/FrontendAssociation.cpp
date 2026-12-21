@@ -25,6 +25,10 @@
 #include <queue>
 #include <functional>
 #include <iterator>
+#include <unordered_map>
+#include <unordered_set>
+#include <mutex>
+#include <condition_variable>
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include <visual/features/OrbMatchCuda.hpp>
 #endif
@@ -34,6 +38,112 @@ namespace cgmli {
             using Transform = kinematics::Transformation;
             using Slot = std::tuple<LandmarkId, uint64_t, size_t>;
             using Candidate = FeatureMatchDebug;
+            struct SlotHash {
+                size_t operator()(const Slot& s) const noexcept {
+                    uint64_t h = std::get<0>(s).value() * UINT64_C(0x9e3779b97f4a7c15);
+                    h ^= std::get<1>(s) + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+                    h ^= uint64_t(std::get<2>(s)) + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+                    return size_t(h);
+                }
+            };
+            struct LandmarkIdHash {
+                size_t operator()(const LandmarkId& id) const noexcept {
+                    return std::hash<uint64_t>{}(id.value());
+                }
+            };
+            class PersistentAssociationPool {
+            public:
+                PersistentAssociationPool() = default;
+                ~PersistentAssociationPool() {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        stop_ = true;
+                    }
+                    cv_.notify_all();
+                    for (auto& w : workers_) if (w.joinable()) w.join();
+                }
+                template <class Fn>
+                void parallelFor(size_t count, size_t maxThreads, Fn&& operation) {
+                    const size_t wanted = std::min(maxThreads, count);
+                    if (wanted <= 1) {
+                        for (size_t i = 0; i < count; ++i) operation(i);
+                        return;
+                    }
+                    std::unique_lock<std::mutex> runLock(runMutex_);
+                    std::atomic<size_t> next{ 0 };
+                    std::function<void()> task = [&]() {
+                        for (;;) {
+                            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= count) break;
+                            operation(i);
+                        }
+                    };
+                    const size_t neededWorkers = wanted - 1;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        while (workers_.size() < neededWorkers) {
+                            const size_t idx = workers_.size();
+                            workers_.emplace_back([this, idx]() { workerLoop(idx); });
+                        }
+                        activeWorkers_ = neededWorkers;
+                        remaining_ = workers_.size();
+                        currentTask_ = &task;
+                        workerError_ = nullptr;
+                        ++generation_;
+                    }
+                    cv_.notify_all();
+                    std::exception_ptr mainError;
+                    try { task(); } catch (...) { mainError = std::current_exception(); }
+                    {
+                        std::unique_lock<std::mutex> lock(mutex_);
+                        doneCv_.wait(lock, [&]() { return remaining_ == 0; });
+                        currentTask_ = nullptr;
+                        if (!mainError && workerError_) mainError = workerError_;
+                    }
+                    if (mainError) std::rethrow_exception(mainError);
+                }
+            private:
+                void workerLoop(size_t workerIndex) {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        std::function<void()>* task = nullptr;
+                        bool run = false;
+                        {
+                            std::unique_lock<std::mutex> lock(mutex_);
+                            cv_.wait(lock, [&]() { return stop_ || generation_ != seen; });
+                            if (stop_) return;
+                            seen = generation_;
+                            run = workerIndex < activeWorkers_;
+                            task = currentTask_;
+                        }
+                        if (run && task) {
+                            try { (*task)(); }
+                            catch (...) {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                if (!workerError_) workerError_ = std::current_exception();
+                            }
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (remaining_ > 0 && --remaining_ == 0) doneCv_.notify_one();
+                        }
+                    }
+                }
+                std::mutex runMutex_;
+                std::mutex mutex_;
+                std::condition_variable cv_, doneCv_;
+                std::vector<std::thread> workers_;
+                std::function<void()>* currentTask_ = nullptr;
+                std::exception_ptr workerError_;
+                uint64_t generation_ = 0;
+                size_t activeWorkers_ = 0;
+                size_t remaining_ = 0;
+                bool stop_ = false;
+            };
+            PersistentAssociationPool& associationThreadPool() {
+                static PersistentAssociationPool pool;
+                return pool;
+            }
             bool usablePixel(const cameras::CameraBase& camera, const Eigen::Vector2d& pixel) {
 // CameraBase::isMasked is protected for camera implementations. Frontend
 // clients validate through the public dimensions/mask API, including finite
@@ -165,7 +275,8 @@ namespace cgmli {
 // OpenCV clone() may collapse an empty 0x32 Mat to a default empty Mat.
 // Empty cameras are legal in a rig; the zero keypoint count already agrees.
                 if (a.empty() != b.empty() || (!a.empty()
-                    && (a.size() != b.size() || a.type() != b.type() || cv::norm(a, b, cv::NORM_INF) != 0))) return false;
+                    && (a.size() != b.size() || a.type() != b.type()
+                        || ((a.data != b.data || a.step != b.step) && cv::norm(a, b, cv::NORM_INF) != 0)))) return false;
                 for (size_t i = 0; i < input.numKeypoints(c); ++i) {
                     const auto& x = input.keypoints(c)[i]; const auto& y = frozen.keypoints(c)[i];
                     if (x.pt != y.pt || x.size != y.size || x.angle != y.angle || x.octave != y.octave
@@ -263,7 +374,8 @@ namespace cgmli {
 // 容量预算同时限制观测槽与轨迹槽；只有从未优化/消费的 tracking-only 种子才可在此退役回收。
             size_t observationSlots = estimator.window().remainingObservationCapacity();
             size_t landmarkSlots = estimator.window().remainingLandmarkCapacity();
-            std::set<LandmarkId> retiredSeedIds;
+            std::unordered_set<LandmarkId, LandmarkIdHash> retiredSeedIds;
+            retiredSeedIds.reserve(256);
             for (const auto& item : estimator.window().landmarks().landmarks()) if (!item.second.initialized) {
                 ++plan.trackingSeeds;
                 bool recent = false, trackingOnly = true;
@@ -395,12 +507,7 @@ namespace cgmli {
                 candidates.insert(candidates.end(), result.matches.begin(), result.matches.end());
                 };
             const auto parallelFor = [&](size_t count, const auto& operation) {
-// 任务索引由 relaxed 原子递增分发；每任务只写自己的 Result 槽。主线程也参与执行，所有 worker join 后才归并异常和匹配。
-                std::atomic<size_t> next{ 0 }; std::vector<std::thread> workers;
-                const auto work = [&]() { for (;;) { const size_t i = next.fetch_add(1, std::memory_order_relaxed); if (i >= count) break; operation(i); } };
-                try { for (size_t t = 1; t < std::min(options.matchingThreads, count); ++t) workers.emplace_back(work); work(); }
-                catch (...) { for (auto& worker : workers) worker.join(); throw; }
-                for (auto& worker : workers) worker.join();
+                associationThreadPool().parallelFor(count, options.matchingThreads, operation);
                 };
 // 成熟地图通道按 landmark 收集多个历史代表，再针对每个目标相机选视角和距离较近的代表。
 // 同身份代表共享组号，ratio 的次近邻仍须来自另一地图点。
@@ -418,9 +525,15 @@ namespace cgmli {
                     auto& result = mapResults[t]; const auto guidanceStarted = std::chrono::steady_clock::now();
                     if(!current->numKeypoints(t)) return;
                     const auto& trainCache = immutable.at(current->id()).at(t); const auto T_CW = trainCache.T_WC.inverse();
-                    cv::Mat descriptors; std::vector<cv::KeyPoint> keys; features::OrbBearings rays;
-                    std::vector<cv::Point2f> projections;
-                    features::OrbWordRows words; std::vector<uint64_t> identities; std::vector<KeypointIdentifier> owners;
+                    const size_t maxRows = observations.size() * options.mapDescriptorsPerLandmark;
+                    cv::Mat descriptors(int(maxRows), 32, CV_8UC1);
+                    std::vector<cv::KeyPoint> keys; keys.reserve(maxRows);
+                    features::OrbBearings rays; rays.reserve(maxRows);
+                    std::vector<cv::Point2f> projections; projections.reserve(maxRows);
+                    features::OrbWordRows words; words.reserve(maxRows);
+                    std::vector<uint64_t> identities; identities.reserve(maxRows);
+                    std::vector<KeypointIdentifier> owners; owners.reserve(maxRows);
+                    std::vector<Representative> representatives;
                     Eigen::VectorXd intrinsics;current->geometry(t)->getIntrinsics(intrinsics);
                     const float searchRadius=options.okvisTracking
                         ?float(3+.5*(intrinsics[0]+intrinsics[1])*(options.imuPrediction?.06:.34)):options.searchRadiusPixels;
@@ -440,7 +553,7 @@ namespace cgmli {
                         const Eigen::Vector3d currentView = appearance?Eigen::Vector3d::UnitZ().eval():Eigen::Vector3d((world - trainCache.T_WC.r()).normalized());
                         const Eigen::Vector3d expectedBearing = pc.normalized();
                         const double distance = appearance?1.0:(world - trainCache.T_WC.r()).norm();
-                        std::vector<Representative> representatives;
+                        representatives.clear();
                         for (const auto& key : point.second) {
                             const auto& pose = immutable.at(key.frameId).at(key.cameraIndex).T_WC;
                             const Eigen::Vector3d delta = world - pose.r(); const double range = delta.norm();
@@ -461,13 +574,15 @@ namespace cgmli {
 // search centres may legitimately be outside it.
                             kp.pt=(options.okvisTracking||appearance)?current->keypoints(t).front().pt:
                                 cv::Point2f(float(projection.x()),float(projection.y()));
+                            const int outRow = int(keys.size());
+                            std::memcpy(descriptors.ptr(outRow), frame.descriptors(key.cameraIndex).ptr(int(key.keypointIndex)), 32);
                             keys.push_back(kp);projections.emplace_back(float(projection.x()),float(projection.y()));
                             words.push_back(immutable.at(key.frameId).at(key.cameraIndex).words[key.keypointIndex]);
-                            descriptors.push_back(frame.descriptors(key.cameraIndex).row(int(key.keypointIndex)));
                             rays.push_back(expectedBearing); identities.push_back(point.first.value()); owners.push_back(key);
                         }
                     }
                     if (keys.empty()) return;
+                    descriptors = descriptors.rowRange(0, int(keys.size()));
                     features::OrbMatchGuidance guidance;
                     guidance.cudaSession=cudaMatcher;
                     if(descriptorSource) guidance.deviceTrain=descriptorSource->cudaDescriptorRows(t);
@@ -692,13 +807,22 @@ namespace cgmli {
             runJobs(primary);
             if (plan.stagedUsed && !matureOnly && !seedsOnly && !motionOnly) {
                 const auto weakCoverage = [&](std::vector<size_t>& counts, std::vector<unsigned>& sectors,std::vector<size_t>& existingCounts) {
-                    std::vector<std::set<size_t>> covered(current->numFrames()),existingCovered(current->numFrames());
-                    sectors.assign(current->numFrames(), 0); counts.assign(current->numFrames(), 0);
-                    existingCounts.assign(current->numFrames(),0);
+                    const size_t numCams = current->numFrames();
+                    std::vector<std::vector<uint8_t>> covered(numCams), existingCovered(numCams);
+                    for (size_t c = 0; c < numCams; ++c) {
+                        const size_t nk = current->numKeypoints(c);
+                        covered[c].assign(nk, 0);
+                        existingCovered[c].assign(nk, 0);
+                    }
+                    sectors.assign(numCams, 0); counts.assign(numCams, 0);
+                    existingCounts.assign(numCams, 0);
                     const auto cover = [&](const KeypointIdentifier& key) {
                         if (key.frameId != current->id()) return;
                         const auto& point = current->keypoints(key.cameraIndex)[key.keypointIndex].pt;
-                        covered[key.cameraIndex].insert(key.keypointIndex);
+                        if (!covered[key.cameraIndex][key.keypointIndex]) {
+                            covered[key.cameraIndex][key.keypointIndex] = 1;
+                            ++counts[key.cameraIndex];
+                        }
                         const int sector = int(point.x >= current->geometry(key.cameraIndex)->imageWidth() * 0.5)
                             + 2 * int(point.y >= current->geometry(key.cameraIndex)->imageHeight() * 0.5);
                         sectors[key.cameraIndex] |= 1u << sector;
@@ -706,13 +830,16 @@ namespace cgmli {
                     for (const auto& match : candidates) {
                         cover(match.first); cover(match.second);
                         if(match.first.frameId!=current->id()
-                            && plan.sources.at(StateId(match.first.frameId))->landmarkId(match.first.cameraIndex,match.first.keypointIndex))
-                            existingCovered[match.second.cameraIndex].insert(match.second.keypointIndex);
+                            && plan.sources.at(StateId(match.first.frameId))->landmarkId(match.first.cameraIndex,match.first.keypointIndex)) {
+                            if (!existingCovered[match.second.cameraIndex][match.second.keypointIndex]) {
+                                existingCovered[match.second.cameraIndex][match.second.keypointIndex] = 1;
+                                ++existingCounts[match.second.cameraIndex];
+                            }
+                        }
                     }
-                    std::vector<uint8_t> weak(current->numFrames(), 0);
-                    for (size_t c = 0; c < current->numFrames(); ++c) if (current->numKeypoints(c)) {
-                        counts[c] = covered[c].size(); const unsigned mask = sectors[c];
-                        existingCounts[c]=existingCovered[c].size();
+                    std::vector<uint8_t> weak(numCams, 0);
+                    for (size_t c = 0; c < numCams; ++c) if (current->numKeypoints(c)) {
+                        const unsigned mask = sectors[c];
                         const bool twoSectors = mask && (mask & (mask - 1));
 // New texture candidates do not certify continuation of the
 // map/seed identities. Retain a small independent existing-ID
@@ -794,7 +921,8 @@ namespace cgmli {
 // 归并后先按距离和端点排序，建立关键点所有权与 (landmark,frame,camera) 槽占用。
 // 这种确定顺序使线程执行时序不影响最终轨迹身份。
             std::map<KeypointIdentifier, LandmarkId> assigned;
-            std::set<Slot> occupied;
+            std::unordered_set<Slot, SlotHash> occupied;
+            occupied.reserve(1024);
             std::map<LandmarkId,std::vector<KeypointIdentifier>> currentViews;
 // Only selected feature frames can be candidate endpoints. Avoid
 // rebuilding two trees from every observation in the whole window.
@@ -1133,6 +1261,10 @@ namespace cgmli {
                 };
             struct Promotion { LandmarkId id; double rho,parallax; size_t bin; };
             std::vector<Promotion> promotions;
+            std::unordered_map<uint64_t, size_t> seedAnchorIndex;
+            seedAnchorIndex.reserve(plan.batch.seedAnchors.size() + 64);
+            for (size_t i = 0; i < plan.batch.seedAnchors.size(); ++i)
+                seedAnchorIndex[plan.batch.seedAnchors[i].id.value()] = i;
             for (const auto& item : anchors) {
                 auto& all = views[item.first];
                 if(!estimator.isObservationConsumed(item.second)) all.push_back(item.second);
@@ -1157,9 +1289,13 @@ namespace cgmli {
                         anchorKey=*replacement;
 // Seed reference selection transports no optimized rho or prior.
 // The backend applies it atomically after these raw views exist.
-                        auto update=std::find_if(plan.batch.seedAnchors.begin(),plan.batch.seedAnchors.end(),[&](const auto& value) { return value.id==item.first; });
-                        if(update==plan.batch.seedAnchors.end()) plan.batch.seedAnchors.push_back({item.first,anchorKey});
-                        else update->anchor=anchorKey;
+                        auto sit = seedAnchorIndex.find(item.first.value());
+                        if (sit == seedAnchorIndex.end()) {
+                            seedAnchorIndex[item.first.value()] = plan.batch.seedAnchors.size();
+                            plan.batch.seedAnchors.push_back({item.first,anchorKey});
+                        } else {
+                            plan.batch.seedAnchors[sit->second].anchor = anchorKey;
+                        }
                     }
                 }
                 const bool transient=!stable(anchorKey);
@@ -1254,6 +1390,13 @@ namespace cgmli {
                 if(options.maxActiveInitialized) limit=std::min(limit,active>=options.maxActiveInitialized?size_t(0):options.maxActiveInitialized-active);
             }
 // 若升级预算受限，优先稀疏的世界 bearing 方位格，再优先大视差，最后 ID 打破平局，避免新点全挤在同一方向。
+            std::unordered_map<uint64_t, size_t> landmarkBatchIndex, initBatchIndex;
+            landmarkBatchIndex.reserve(plan.batch.landmarks.size() + 64);
+            for (size_t i = 0; i < plan.batch.landmarks.size(); ++i)
+                landmarkBatchIndex[plan.batch.landmarks[i].id.value()] = i;
+            initBatchIndex.reserve(plan.batch.initializations.size() + 64);
+            for (size_t i = 0; i < plan.batch.initializations.size(); ++i)
+                initBatchIndex[plan.batch.initializations[i].id.value()] = i;
             std::array<size_t,32> occupancy{};
             for(size_t accepted=0;accepted<limit;++accepted) {
                 auto best=limit==promotions.size()?promotions.begin()+accepted:std::min_element(promotions.begin()+accepted,promotions.end(),[&](const auto& a,const auto& b) {
@@ -1262,12 +1405,14 @@ namespace cgmli {
                     return a.id<b.id;
                 });
                 std::iter_swap(promotions.begin()+accepted,best); const auto& chosen=promotions[accepted]; ++occupancy[chosen.bin];
-                auto inserted=std::find_if(plan.batch.landmarks.begin(),plan.batch.landmarks.end(),[&](const auto& x) { return x.id==chosen.id; });
-                if(inserted!=plan.batch.landmarks.end()) inserted->inverseDepth=chosen.rho;
+                auto lit = landmarkBatchIndex.find(chosen.id.value());
+                if (lit != landmarkBatchIndex.end()) plan.batch.landmarks[lit->second].inverseDepth = chosen.rho;
                 else {
-                    auto previous=std::find_if(plan.batch.initializations.begin(),plan.batch.initializations.end(),[&](const auto& value) { return value.id==chosen.id; });
-                    if(previous==plan.batch.initializations.end()) plan.batch.initializations.push_back({chosen.id,chosen.rho});
-                    else previous->inverseDepth=chosen.rho;
+                    auto iit = initBatchIndex.find(chosen.id.value());
+                    if (iit == initBatchIndex.end()) {
+                        initBatchIndex[chosen.id.value()] = plan.batch.initializations.size();
+                        plan.batch.initializations.push_back({chosen.id,chosen.rho});
+                    } else plan.batch.initializations[iit->second].inverseDepth = chosen.rho;
                 }
             }
             plan.deferredPromotionBudget+=promotions.size()-limit;

@@ -81,9 +81,11 @@ namespace cgmli {
             template<class Pixel> class BasicSparseBoxSampler {
             public:
                 BasicSparseBoxSampler(const cv::Mat& integral,const Eigen::Vector2d& half)
-                    : integral_(integral),half_(half),area_(4*half.x()*half.y()),
+                    : integral_(integral),half_(half),invArea_(1.0/(4*half.x()*half.y())),
                       valid_(integral.type()==cv::traits::Type<Pixel>::value && integral.cols>=2 && integral.rows>=2
-                          && half.allFinite() && half.minCoeff()>=0.5) {}
+                          && half.allFinite() && half.minCoeff()>=0.5),
+                      base_(valid_?integral.ptr<Pixel>(0):nullptr),
+                      stride_(valid_?integral.step1():0) {}
                 bool valid() const { return valid_; }
                 // 由四个分数前缀查询作矩形面积差，除以盒面积得到均值。
                 // 支持同时覆盖上下边界和右下端点，使用 cols-2/rows-2 限制双线性索引基点。
@@ -102,17 +104,19 @@ namespace cgmli {
                     const auto query=[](const Pixel* a,const Pixel* b,int x,double dx,double dy) {
                         return (1-dy)*((1-dx)*a[x]+dx*a[x+1])+dy*((1-dx)*b[x]+dx*b[x+1]);
                     };
-                    const Pixel* top0=integral_.ptr<Pixel>(iy0); const Pixel* bottom0=integral_.ptr<Pixel>(iy0+1);
-                    const Pixel* top1=integral_.ptr<Pixel>(iy1); const Pixel* bottom1=integral_.ptr<Pixel>(iy1+1);
+                    const Pixel* top0=base_+size_t(iy0)*stride_; const Pixel* bottom0=top0+stride_;
+                    const Pixel* top1=base_+size_t(iy1)*stride_; const Pixel* bottom1=top1+stride_;
                     const double sum=query(top1,bottom1,ix1,dx1,dy1)-query(top1,bottom1,ix0,dx0,dy1)
                         -query(top0,bottom0,ix1,dx1,dy0)+query(top0,bottom0,ix0,dx0,dy0);
-                    value=static_cast<float>(sum/area_); return std::isfinite(value);
+                    value=static_cast<float>(sum*invArea_); return std::isfinite(value);
                 }
             private:
                 const cv::Mat& integral_;
                 Eigen::Vector2d half_;
-                double area_;
+                double invArea_;
                 bool valid_;
+                const Pixel* base_;
+                size_t stride_;
             };
             using SparseBoxSampler=BasicSparseBoxSampler<double>; // Independent double reference remains available.
             inline bool sparseBoxIntensity(const cv::Mat& integral, const Eigen::Vector2d& pixel,

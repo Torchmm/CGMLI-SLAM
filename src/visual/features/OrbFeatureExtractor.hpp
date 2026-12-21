@@ -208,6 +208,7 @@ namespace cgmli {
             std::vector<int> groupNextScratch_,candidateOrderScratch_;
             std::vector<GeometryMemo> geometryMemoScratch_;
             std::vector<cv::Mat> geometryMemoIndexScratch_;
+            std::vector<std::pair<int,int>> touchedMemoScratch_;
             bool staticMasksReady_=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
             std::unique_ptr<detail::OrbCuda> cuda_;
