@@ -4,6 +4,49 @@
 #include <PoseLib/robust/ransac_impl.h>
 #include <algorithm>
 namespace cgmli { namespace pose_solver { namespace detail {
+// With independent motion support, score the prediction and all minimal
+// models first. Refine the best complete consensus once, instead of running
+// LM on every record-breaking intermediate draw. The regular recovery path
+// below keeps PoseLib's LO scheduling.
+template<class Estimator>
+poselib::RansacStats runMotionRansac(Estimator& estimator,const poselib::RansacOptions& options,
+    poselib::CameraPose* best,const RelativeSolveBudget& budget) {
+    poselib::RansacStats stats{};
+    stats.model_score=std::numeric_limits<double>::max();
+    const auto consider=[&](const poselib::CameraPose& model) {
+        std::size_t count=0;
+        const double score=estimator.score_model(model,&count,stats.model_score);
+        if(score<stats.model_score) {
+            *best=model;
+            stats.model_score=score;
+            stats.num_inliers=count;
+        }
+    };
+    if(options.score_initial_model && !budget.expired()) consider(*best);
+    std::vector<poselib::CameraPose> models;
+    while(stats.iterations<options.max_iterations && !budget.expired()) {
+        models.clear();
+        estimator.generate_models(&models);
+        ++stats.iterations;
+        for(const auto& model:models) {
+            if(budget.expired()) return stats;
+            consider(model);
+        }
+        if(stats.iterations>=options.min_iterations && stats.num_inliers) {
+            const double ratio=double(stats.num_inliers)/estimator.num_data;
+            const double miss=1.-std::pow(ratio,estimator.sample_sz);
+            if(miss<=0 || stats.iterations*std::log(miss)<=options.dyn_num_trials_mult*std::log1p(-options.success_prob)) break;
+        }
+    }
+    if(!budget.expired() && stats.num_inliers>=estimator.sample_sz) {
+        auto refined=*best;
+        estimator.refine_model(&refined);
+        ++stats.refinements;
+        if(!budget.expired()) consider(refined);
+    }
+    return stats;
+}
+
 /// Use the same PoseLib score and adaptive-confidence update in both modes.
 /// The real-time path checks the clock before launches and before scoring a
 /// completed sample. In-progress minimal kernels cannot be preempted.

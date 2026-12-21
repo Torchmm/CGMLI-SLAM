@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -97,6 +98,20 @@ void rejects(const std::function<void()>& operation) {
     bool threw=false; try { operation(); } catch(const std::exception&) { threw=true; }
     require(threw,"Malformed input was accepted");
 }
+void concurrentReads(HiltiBinReader& reader) {
+    auto images=std::async(std::launch::async,[&] {
+        for(int i=0;i<80;++i) {
+            const auto image=reader.readImage(reader.cameras()[0][0]);
+            require(image.image.at<cv::Vec3b>(0,0)==cv::Vec3b(30,20,10),"concurrent image offset changed");
+        }
+    });
+    for(int i=0;i<80;++i) {
+        const auto cloud=reader.readLidar(reader.lidar()[0],i%2!=0);
+        require(cloud.points.size()==(i%2?2:0),"payload skip changed next read");
+        require(reader.readImu(reader.imu()[0]).gyro[0]==13.25,"concurrent IMU offset changed");
+    }
+    images.get();
+}
 void converterCsvFastPath(const std::filesystem::path& directory) {
     splitFixture(directory,fixture());
     std::ifstream manifest(directory/"summary.json"); const auto summary=YAML::Load(manifest);
@@ -117,6 +132,7 @@ void converterCsvFastPath(const std::filesystem::path& directory) {
     std::filesystem::last_write_time(csvPath,std::filesystem::file_time_type::clock::now()+std::chrono::seconds(1));
     {
         HiltiBinReader reader(directory);
+        concurrentReads(reader);
         require(reader.statistics().reusedCsv && reader.records().size()==7,"completed converter CSV should avoid binary scan");
         require(reader.readImu(reader.imu()[0]).gyro[0]==13.25,"deferred IMU header/payload validation failed");
         require(reader.readImage(reader.cameras()[0][0]).image.at<cv::Vec3b>(0,0)==cv::Vec3b(30,20,10),"CSV image offset is wrong");
@@ -256,6 +272,7 @@ int main() {
         stereoStreaming(path);
         {
             HiltiBinReader reader(path);
+            concurrentReads(reader);
             require(reader.records().size()==7,"Wrong selected record count");
             const auto image=reader.readImage(reader.cameras()[0][0]);
             require(image.image.type()==CV_8UC3 && image.image.cols==2,"Wrong image layout");

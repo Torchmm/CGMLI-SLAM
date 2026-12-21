@@ -8,6 +8,8 @@
 #include <visual/pose_solver/RelativePoseSolver.hpp>
 #include "PoseEstimatorAdapter.hpp"
 #include "BudgetedRansac.hpp"
+#include <opencv2/core/utility.hpp>
+#include <array>
 #include <PoseLib/solvers/gen_relpose_6pt.h>
 #include <PoseLib/solvers/relpose_5pt.h>
 #include <PoseLib/robust/ransac_impl.h>
@@ -25,12 +27,14 @@ namespace cgmli {
             struct RayIntersection {
                 EIGEN_MAKE_ALIGNED_OPERATOR_NEW
                     Eigen::Vector3d predicted1, predicted2;
+                double u,v;
             };
             class RelativePoseEstimator final : public detail::PoseEstimatorAdapter {
             public:
                 RelativePoseEstimator(const RelativePoseCorrespondences& data, const PoseSolverOptions& options,
-                    bool central, const RelativeSolveBudget* budget)
-                    : PoseEstimatorAdapter(data.size(), central ? 5 : 6, 6, options), data_(data), central_(central),
+                    bool central, const RelativeSolveBudget* budget,const detail::Pose* prediction,bool rotationOnly=false)
+                    : PoseEstimatorAdapter(data.size(), rotationOnly ? 3 : prediction ? 2 : central ? 5 : 6, 6, options),
+                    data_(data), central_(central), prediction_(prediction),
                     centre1_(data.front().ray_S1.origin), centre2_(data.front().ray_S2.origin), budget_(budget) {
                 }
                 void refine_model(poselib::CameraPose* model) const {
@@ -40,7 +44,90 @@ namespace cgmli {
 // 非中心整批中抽到单中心相机对样本时直接跳过，该次尝试仍计入 PoseLib 停止预算。
                 void generate_models(std::vector<poselib::CameraPose>* models) {
                     detail::ScopedPoseTimer timer(timing_.generationMs);
+                    if(!central_ && !prediction_ && budget_) {
+                        // Draw in the original PROSAC order. Independent six-point
+                        // polynomial solves share workers; score in draw order.
+                        if(batchCursor_==batch_.size()) {
+                            for(auto& job:batch_) {
+                                job.sample=drawMinimalSample();
+                                job.models.clear();
+                            }
+                            cv::parallel_for_(cv::Range(0,int(batch_.size())),[&](const cv::Range& r) {
+                                for(int i=r.start;i<r.end;++i)
+                                    if(!budget_->expired()) solveSample(batch_[i].sample,&batch_[i].models);
+                            },double(batch_.size()));
+                            batchCursor_=0;
+                        }
+                        models->swap(batch_[batchCursor_++].models);
+                        generatedModels+=models->size();
+                        ++budget_->sixPointDraws;
+                        return;
+                    }
                     const auto& sample = drawMinimalSample();
+                    if(prediction_ && sample_sz==3) {
+                        // With rotation known, each correspondence supplies one
+                        // plane for t. Three independent planes recover scale
+                        // directly from the calibrated, non-central rig.
+                        ++budget_->translationDraws;
+                        const auto& R=prediction_->C();
+                        Eigen::Vector3d n[3];
+                        double d[3];
+                        for(int k=0;k<3;++k) {
+                            const auto& m=data_[sample[k]];
+                            n[k]=m.ray_S1.direction.cross(R*m.ray_S2.direction);
+                            const double length=n[k].norm();
+                            if(length<=std::sin(options_.minParallax)) return;
+                            n[k]/=length;
+                            d[k]=n[k].dot(m.ray_S1.origin-R*m.ray_S2.origin);
+                        }
+                        const Eigen::Vector3d a=n[1].cross(n[2]);
+                        const double det=n[0].dot(a);
+                        if(std::abs(det)<1e-6) return;
+                        const Eigen::Vector3d t=(d[0]*a+d[1]*n[2].cross(n[0])+d[2]*n[0].cross(n[1]))/det;
+                        if(!t.allFinite()) return;
+                        const detail::Pose pose(t,prediction_->q());
+                        RayIntersection hit;
+                        for(auto i:sample) if(!intersect(pose,i,hit)) return;
+                        models->push_back(detail::toPoseLib(pose));
+                        ++generatedModels;
+                        return;
+                    }
+                    if(prediction_) {
+                        // Each generalized epipolar plane constrains the translation:
+                        // (d1 x R d2) . t = (d1 x R d2) . (o1 - R o2).
+                        // Intersect two planes with the sphere of predicted travel.
+                        // The two roots are proposals only. LO is free in all six
+                        // dimensions and finish() still tests full metric rank.
+                        const auto& R=prediction_->C();
+                        Eigen::Vector3d n[2];
+                        double d[2];
+                        for(int k=0;k<2;++k) {
+                            const auto& m=data_[sample[k]];
+                            n[k]=m.ray_S1.direction.cross(R*m.ray_S2.direction);
+                            const double norm=n[k].norm();
+                            if(norm<=std::sin(options_.minParallax)) return;
+                            n[k]/=norm;
+                            d[k]=n[k].dot(m.ray_S1.origin-R*m.ray_S2.origin);
+                        }
+                        const Eigen::Vector3d axis=n[0].cross(n[1]);
+                        const double det=axis.squaredNorm();
+                        if(det<1e-12) return;
+                        const Eigen::Vector3d center=(d[0]*n[1]-d[1]*n[0]).cross(axis)/det;
+                        const double radius2=prediction_->r().squaredNorm()-center.squaredNorm();
+                        if(!(radius2>=0)) return;
+                        const Eigen::Vector3d displacement=axis*std::sqrt(radius2/det);
+                        for(double sign:{1.,-1.}) {
+                            const detail::Pose pose(center+sign*displacement,prediction_->q());
+                            RayIntersection check;
+                            if(!intersect(pose,sample[0],check) || !intersect(pose,sample[1],check)) continue;
+                            models->push_back(detail::toPoseLib(pose)); ++generatedModels;
+                        }
+                        return;
+                    }
+                    solveSample(sample,models);
+                    generatedModels+=models->size();
+                }
+                void solveSample(const detail::Indices& sample,std::vector<poselib::CameraPose>* models) const {
                     std::vector<Eigen::Vector3d> origins1(sample_sz), origins2(sample_sz),
                         bearings1(sample_sz), bearings2(sample_sz);
                     bool sampleCentral = true;
@@ -82,7 +169,7 @@ namespace cgmli {
                             if (!intersect(pose, i, intersection)) { cheiral = false; break; }
                         }
                         if (!cheiral) continue;
-                        models->push_back(candidate); ++generatedModels;
+                        models->push_back(candidate);
                     }
                 }
                 bool normalizeCentralPose(detail::Pose& pose) const { return constrain(pose); }
@@ -101,6 +188,7 @@ namespace cgmli {
                     if (!std::isfinite(depth1) || !std::isfinite(depth2) ||
                         depth1 <= options_.minRayDepth || depth2 <= options_.minRayDepth) return false;
                     const Eigen::Vector3d midpoint = 0.5 * (depth1 * a + baseline + depth2 * b);
+                    output.u=depth1; output.v=depth2;
                     output.predicted1 = midpoint;
                     output.predicted2 = pose.C().transpose() * (midpoint - baseline);
                     return output.predicted1.allFinite() && output.predicted2.allFinite() &&
@@ -125,6 +213,40 @@ namespace cgmli {
                     residual.resize(6); residual.head<3>() = r1; residual.tail<3>() = r2;
                     return true;
                 }
+                bool hasAnalyticLinearization() const override { return budget_ && !central_; }
+                // Differentiate the two closest positive depths and the midpoint.
+                // Pose::oplus adds translation and left-multiplies rotation only.
+                bool linearizeMatch(const detail::Pose& pose,std::size_t i,Eigen::VectorXd& residual,
+                                    Eigen::MatrixXd& J) const override {
+                    RayIntersection hit;
+                    if(!intersect(pose,i,hit)) return false;
+                    const auto& m=data_[i];
+                    const auto& R=pose.C();
+                    const auto& a=m.ray_S1.direction;
+                    const Eigen::Vector3d b=R*m.ray_S2.direction,origin=R*m.ray_S2.origin;
+                    const Eigen::Vector3d l=origin+pose.r()-m.ray_S1.origin;
+                    const double c=a.dot(b),det=a.cross(b).squaredNorm();
+                    using Derivative=Eigen::Matrix<double,3,6>;
+                    Derivative B,L;
+                    B.leftCols<3>().setZero(); B.rightCols<3>()=-detail::crossMatrix(b);
+                    L.leftCols<3>().setIdentity(); L.rightCols<3>()=-detail::crossMatrix(origin);
+                    using Row=Eigen::Matrix<double,1,6>;
+                    const Row dc=a.transpose()*B, da=a.transpose()*L, db=b.transpose()*L+l.transpose()*B;
+                    const Row du=(da-c*db+(2*c*hit.u-b.dot(l))*dc)/det;
+                    const Row dv=(c*da-db+(2*c*hit.v+a.dot(l))*dc)/det;
+                    const Derivative first=.5*(a*du+L+b*dv+hit.v*B);
+                    Derivative second=first-L;
+                    second.rightCols<3>()+=detail::crossMatrix(hit.predicted1-l);
+                    Eigen::Vector3d r1,r2;
+                    Eigen::Matrix3d D1,D2;
+                    if(!detail::sphericalLinearization(hit.predicted1,a,r1,D1) ||
+                       !detail::sphericalLinearization(hit.predicted2,m.ray_S2.direction,r2,D2)) return false;
+                    residual.resize(6); residual.head<3>()=r1; residual.tail<3>()=r2;
+                    J.resize(6,6);
+                    J.topRows<3>().noalias()=D1*first;
+                    J.bottomRows<3>().noalias()=(D2*R.transpose())*second;
+                    return J.allFinite();
+                }
 // 中心解每次优化步后重新把相机中心基线归一化，固定不可观测尺度；广义非中心解不施加这个约束。
                 bool constrain(detail::Pose& pose) const override {
                     if (!central_) return true;
@@ -136,8 +258,12 @@ namespace cgmli {
                     pose.set(translation, rotation); return true;
                 }
             private:
+                struct Job { detail::Indices sample; std::vector<poselib::CameraPose> models; };
+                std::array<Job,4> batch_;
+                size_t batchCursor_=batch_.size();
                 const RelativePoseCorrespondences& data_;
                 bool central_;
+                const detail::Pose* prediction_;
                 Eigen::Vector3d centre1_, centre2_;
                 const RelativeSolveBudget* budget_;
             };
@@ -159,7 +285,13 @@ namespace cgmli {
             if (data.size() < std::max(sampleSize, options_.minInliers)) {
                 result.status = SolverStatus::InsufficientCorrespondences; return result;
             }
-            RelativePoseEstimator estimator(data, options_, central,budget);
+            const bool guided=budget && budget->inertialProposals && !budget->recovery && !central &&
+                initialT_S1S2 && initialT_S1S2->r().norm()>options_.originTolerance;
+            // Minimal draw size changes only the RANSAC proposal and confidence
+            // schedule. Require at least six final inliers for a generalized pose.
+            auto checked=options_;
+            checked.minInliers=std::max(sampleSize,options_.minInliers);
+            RelativePoseEstimator estimator(data,checked,central,budget,guided?initialT_S1S2:nullptr);
             poselib::CameraPose best;
             auto ransacOptions = options_.ransac;
             ransacOptions.score_initial_model = initialT_S1S2 != nullptr;
@@ -172,6 +304,26 @@ namespace cgmli {
                     ransacOptions.score_initial_model = false;
                 }
                 else best = detail::toPoseLib(prior);
+            }
+            if(guided && !budget->expired()) {
+                auto verified=estimator.verifyPrediction(best,6,true,&budget->deadline);
+                if(verified.success()) return verified;
+            }
+            if(guided) {
+                const auto stats=detail::runMotionRansac(estimator,ransacOptions,&best,*budget);
+                return estimator.finish(best,stats,6,true);
+            }
+            if(budget && budget->inertialRotation && !central && initialT_S1S2 && !budget->expired()) {
+                RelativePoseEstimator gyro(data,checked,false,budget,initialT_S1S2,true);
+                auto gyroOptions=ransacOptions;
+                gyroOptions.score_initial_model=false;
+                poselib::CameraPose seed;
+                const auto stats=detail::runMotionRansac(gyro,gyroOptions,&seed,*budget);
+                if(stats.num_inliers>=checked.minInliers) {
+                    auto candidate=gyro.finish(seed,stats,6,true);
+                    if(candidate.success() && candidate.inlierRatio>=budget->requiredInlierRatio)
+                        return candidate;
+                }
             }
             const auto stats = budget
                 ? detail::runBudgetedRansac(estimator,ransacOptions,&best,*budget,

@@ -26,6 +26,15 @@
 #include <factor/BodyImuFactor.hpp>
 /// \brief cgmli Main namespace of this package.
 namespace cgmli {
+    double FrontendAssociationReport::translationConfidence(const Eigen::Vector3d& worldAxis) const {
+        if(!committed || !trackingAccepted || !metricPose || !worldAxis.allFinite() ||
+           !bearingInformation.allFinite() || !std::isfinite(inlierRatio) || !std::isfinite(angularRmsFraction))
+            return 0.;
+        const double leverage=worldAxis.dot(bearingInformation*worldAxis);
+        return std::clamp(leverage,0.,1.)*std::clamp(inlierRatio,0.,1.)*std::min(1.,inliers/20.)*
+            std::clamp(1.-angularRmsFraction*angularRmsFraction,0.,1.);
+    }
+
     using OrbFeatures = features::OrbFrontendFeatures;
     static constexpr int kOrbDescriptorBytes = OrbFeatures::kDescriptorBytes;
     static constexpr int kOrbDescriptorBits = OrbFeatures::kDescriptorBits;
@@ -409,12 +418,29 @@ namespace cgmli {
             relativePoseCache.realtimePolicy=params.estimator.enforce_realtime &&
                 frontend_pose::recoveryEnabled("CGMLI_RELATIVE_BUDGET");
             relativePoseCache.translationUncertain=recovery.translationUncertain;
-            const auto solveProposal=[&]() {
+            // SECOND_NEW can retire the scan anchor while preserving its
+            // constraint in the prior. Use the post-NIS interval endpoint,
+            // never a guessed window index or an uncommitted current scan.
+            if(params.mode==SlamMode::Lvio && relativePoseCache.realtimePolicy && inertialMotion &&
+                estimator.numFrames()>=2) {
+                const auto previous=estimator.window().estimate(estimator.stateIdByAge(1));
+                // A current preintegrated edge still provides rotation if
+                // the previous metric scan or visual translation is missing.
+                relativePoseCache.inertialRotation=previous && elapsed>0 &&
+                    elapsed<=params.estimator.max_imu_interval_seconds;
+                relativePoseCache.inertialProposals=!recovery.translationUncertain && previous && supportedScanEnd_ &&
+                    previous->timestamp==*supportedScanEnd_ &&
+                    (previous->visual==backend::SensorHealth::Valid || (isInitialized_ && trackingLost_));
+            }
+            const auto solveAbsolute=[&]() {
                 decision=PoseDecision{}; decision.T_WB=predicted;
-                if(runRansac3d2d(estimator,plan,decision)) {
+                if(runRansac3d2d(estimator,plan,decision,false,relativePoseCache.inertialProposals)) {
                     if(consistent(decision)) return true;
                     if(decision.reducedBudget && runRansac3d2d(estimator,plan,decision,true) && consistent(decision)) return true;
                 }
+                return false;
+            };
+            const auto solveRelative=[&]() {
                 decision=PoseDecision{}; decision.T_WB=predicted;
                 return runRansac2d2d(estimator,plan,decision,&relativePoseCache) && consistent(decision);
             };
@@ -444,7 +470,11 @@ namespace cgmli {
                 plan.broadFallback=plan.broadFallback || previous.broadFallback;
                 plan.expansionJobs+=previous.expansionJobs; plan.broadJobs+=previous.broadJobs;
                 plan.deferredStereoJobs+=previous.deferredStereoJobs;
+                plan.adaptiveRounds+=previous.adaptiveRounds; plan.savedHistoryJobs+=previous.savedHistoryJobs;
             };
+            // Finish the guided staged consensus first. Only an actual
+            // retry may release the healthy-track landmark promotion limits.
+            const auto solveProposal=[&]() { return solveAbsolute() || solveRelative(); };
             bool accepted=solveProposal();
             if(!accepted && plan.stagedUsed) {
                 auto previous=std::move(plan);
@@ -589,6 +619,9 @@ namespace cgmli {
             lastReport_.trackingAccepted = accepted;
             lastReport_.trackingPath=accepted?(decision.metric?"c_metric":"c_rotation"):"c_degraded";
             lastReport_.metricPose = accepted && decision.metric; lastReport_.inliers = decision.inliers;
+            lastReport_.inlierRatio=decision.inlierRatio;
+            lastReport_.angularRmsFraction=decision.angularRmsFraction;
+            lastReport_.bearingInformation=decision.bearingInformation;
             lastReport_.newTracks = plan.batch.landmarks.size(); lastReport_.newObservations = plan.batch.observations.size();
             lastReport_.initializedTracks = plan.batch.initializations.size();
             for (const auto& landmark : plan.batch.landmarks) if (landmark.inverseDepth) ++lastReport_.initializedTracks;
@@ -603,7 +636,7 @@ namespace cgmli {
                 << std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
             estimator.synchronizeFrame(id,*framesInOut);
             const double totalMs=milliseconds(started);
-            if(VLOG_IS_ON(1) || id.value()%30==0 || totalMs>200 || plan.sources.empty() || plan.poseFallback)
+            if(VLOG_IS_ON(1) || id.value()%30==0 || totalMs>200 || poseMs>40 || plan.sources.empty() || plan.poseFallback)
                 LOG(INFO)<<"[Timing][Frontend] frame="<<id.value()<<" prepare_ms="<<plan.preparationMs
                     <<" prepare_frames_ms="<<plan.framePreparationMs<<" prepare_map_ms="<<plan.mapPreparationMs
                     <<" prepare_rays_ms="<<plan.rayPreparationMs
@@ -619,8 +652,13 @@ namespace cgmli {
                     <<" new_track_limit="<<plan.admittedTrackLimit<<" capacity_skipped="<<plan.capacitySkipped
                     <<" retired_seeds="<<plan.retiredSeeds
                     <<" staged="<<plan.stagedUsed<<" broad_fallback="<<plan.broadFallback<<" pose_fallback="<<plan.poseFallback
+                    <<" trusted_motion="<<relativePoseCache.inertialProposals<<" guided="<<relativePoseCache.guided
+                    <<" relative_calls="<<relativePoseCache.relativeCalls<<" relative_draws="<<relativePoseCache.draws
+                    <<" gyro_draws="<<relativePoseCache.translationDraws<<" six_point_draws="<<relativePoseCache.sixPointDraws
+                    <<" verified_predictions="<<relativePoseCache.verified
                     <<" map_jobs="<<plan.mapJobs<<" seed_jobs="<<plan.seedJobs
                     <<" deferred_stereo_jobs="<<plan.deferredStereoJobs<<" stereo_keyframe_retry="<<stereoKeyframeRetry
+                    <<" adaptive_rounds="<<plan.adaptiveRounds<<" saved_history_jobs="<<plan.savedHistoryJobs
                     <<" expansion_jobs="<<plan.expansionJobs<<" broad_jobs="<<plan.broadJobs
                     <<" fallback_reason="<<plan.stageFallbackReason
                     <<" total_ms="<<totalMs;
@@ -639,7 +677,7 @@ namespace cgmli {
         return true;
     }
     bool Frontend::runRansac3d2d(const Estimator& estimator, const frontend_association::Plan& plan,
-        PoseDecision& decision,bool forceFullBudget) const {
+        PoseDecision& decision,bool forceFullBudget,bool trustedPrediction) const {
         const auto& currentFrame = plan.current;
         const auto prepareStarted=std::chrono::steady_clock::now();
         const auto input = frontend_pose::absoluteInput(*currentFrame,plan.finitePoints,poseExtrinsics(estimator,*currentFrame));
@@ -661,18 +699,21 @@ namespace cgmli {
             return false;
         }
         const auto initial = estimator.pose(StateId(currentFrame->id()));
-        const bool reducedBudget=!forceFullBudget && poseOptions_.adaptiveAbsoluteBudget && isInitialized_ && !trackingLost_
+        const bool healthyPrior=!forceFullBudget && (trustedPrediction || poseOptions_.adaptiveAbsoluteBudget)
+            && isInitialized_ && !trackingLost_
             && absoluteBudgetEpochs_%poseOptions_.fullRansacPeriod!=0
-            && frontend_pose::absolutePredictionHealthy(input.data,initial,poseOptions_)
+            && frontend_pose::absolutePredictionHealthy(input.data,initial,poseOptions_);
+        const bool reducedBudget=healthyPrior && poseOptions_.adaptiveAbsoluteBudget
             && poseOptions_.trackingMinIterations<options.ransac.min_iterations;
         const auto fullMinimum=options.ransac.min_iterations;
         if(reducedBudget) options.ransac.min_iterations=poseOptions_.trackingMinIterations;
         const double prepareMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prepareStarted).count();
         const auto solveStarted=std::chrono::steady_clock::now();
-        auto result = pose_solver::AbsolutePoseSolver(options).solve(input.data, &initial);
+        auto result = pose_solver::AbsolutePoseSolver(options).solve(input.data, &initial,healthyPrior && trustedPrediction);
+        const bool verifiedPrediction=healthyPrior && trustedPrediction && result.success() && !result.iterations;
         size_t attemptedIterations=result.iterations,attemptedModels=result.generatedModels;
         bool budgetFallback=false;
-        if(reducedBudget && (!result.success() || result.inliers.size()<options.minInliers
+        if((verifiedPrediction || reducedBudget) && (!result.success() || result.inliers.size()<options.minInliers
             || result.inlierRatio<poseOptions_.budgetPredictionInlierRatio
             || result.rmsAngularError>poseOptions_.budgetPredictionRmsFraction*options.angularThreshold
             || (result.pose.r()-initial.r()).norm()>0.1
@@ -694,7 +735,7 @@ namespace cgmli {
         if(VLOG_IS_ON(1) || prepareMs+solveMs>30 || currentFrame->id()%30==0) LOG(INFO)<<"[Timing][Pose] frame="<<currentFrame->id()
             <<" kind=absolute prepare_ms="<<prepareMs<<" solve_ms="<<solveMs<<" correspondences="<<input.data.size()
             <<" inliers="<<result.inliers.size()<<" iterations="<<result.iterations<<" refinements="<<result.refinements
-            <<" generated_models="<<result.generatedModels<<" reduced_budget="<<reducedBudget<<" budget_fallback="<<budgetFallback
+            <<" generated_models="<<result.generatedModels<<" verified_prediction="<<verifiedPrediction<<" reduced_budget="<<reducedBudget<<" budget_fallback="<<budgetFallback
             <<" forced_full_budget="<<forceFullBudget<<" attempted_iterations="<<attemptedIterations<<" attempted_models="<<attemptedModels
             <<" budget_epoch="<<absoluteBudgetEpochs_
             <<" generation_ms="<<result.timing.generationMs<<" scoring_ms="<<result.timing.scoringMs
@@ -714,7 +755,23 @@ namespace cgmli {
         for (auto index : result.inliers) distinct.insert(input.observations[index].landmark);
         if (distinct.size() < poseOptions_.minimumAbsoluteInliers) return false;
         PoseDecision candidate; candidate.T_WB = result.pose; candidate.metric = true; candidate.inliers = result.inliers.size();
-        candidate.reducedBudget=reducedBudget && !budgetFallback;
+        candidate.inlierRatio=result.inlierRatio;
+        candidate.angularRmsFraction=result.rmsAngularError/options.angularThreshold;
+        // Fixed-world landmark bearing derivative (I - b b^T)/range.
+        // Normalize the translation information by total inverse range^2.
+        // Relative-only seeds have no independently verified map depth.
+        double weightSum=0;
+        for(auto index:result.inliers) {
+            const auto& m=input.data[index];
+            const Eigen::Vector3d line=m.point_W-result.pose.r()-result.pose.C()*m.ray_S.origin;
+            const double range2=line.squaredNorm();
+            if(!(range2>1e-12)) continue;
+            const double weight=1./range2;
+            candidate.bearingInformation.noalias()+=weight*(Eigen::Matrix3d::Identity()-weight*line*line.transpose());
+            weightSum+=weight;
+        }
+        if(weightSum>0) candidate.bearingInformation/=weightSum;
+        candidate.reducedBudget=(verifiedPrediction || reducedBudget) && !budgetFallback;
         for (size_t i = 0; i < mask.size(); ++i) if (!mask[i]) candidate.rejected.insert(input.observations[i].key);
         decision = std::move(candidate); return true;
     }
@@ -802,24 +859,35 @@ namespace cgmli {
         };
         if(bounded && Clock::now()>=relativeCache->deadline) return false;
         pose_solver::RelativeSolveBudget budget;
-        if(bounded) { budget.deadline=relativeCache->deadline; budget.recovery=degraded; }
-        const auto rotation = pose_solver::RotationPoseSolver(options).solve(input.data, &initial,bounded?&budget:nullptr);
-// This is an exact short circuit of the selection rule below: once this
-// accepted rotation exceeds rotationDominanceRatio, a relative solution
-// could NEVER be selected. Preserve IMU translation and do not invent scale.
-        const bool rotationDominant=accepted(rotation) && rotation.inlierRatio>poseOptions_.rotationDominanceRatio;
-        pose_solver::PoseSolverResult relative;
+        if(bounded) {
+            budget.deadline=relativeCache->deadline;
+            budget.recovery=degraded && !relativeCache->inertialProposals;
+            // Reference and propagated current pose share a world frame,
+            // including after SECOND_NEW removed an intermediate state.
+            budget.inertialProposals=relativeCache->inertialProposals;
+            budget.inertialRotation=relativeCache->inertialRotation;
+            budget.requiredInlierRatio=poseOptions_.relativeInlierRatio;
+        }
+        const auto rotationOptions=options;
         if(rank && degraded && reliable.size()>=6) {
             options.ransac.progressive_sampling=true;
             options.ransac.max_prosac_iterations=60;
         }
+        const bool cacheMatches = relativeCache && relativeCache->valid
+            && relativeCache->currentFrameId == currentFrame->id()
+            && relativeCache->referenceFrameId == oldFrame->id()
+            && sameRelativeInputExactly(relativeCache->input, input)
+            && samePoseExactly(relativeCache->initial, initial)
+            && samePoseSolverOptionsExactly(relativeCache->options, options);
+        const auto rotation = cacheMatches ? relativeCache->rotation :
+            pose_solver::RotationPoseSolver(rotationOptions).solve(input.data, &initial,bounded?&budget:nullptr);
+        if(bounded && !cacheMatches) {
+            relativeCache->draws+=rotation.iterations;
+            relativeCache->verified+=rotation.success() && !rotation.iterations;
+        }
+        const bool rotationDominant=accepted(rotation) && rotation.inlierRatio>poseOptions_.rotationDominanceRatio;
+        pose_solver::PoseSolverResult relative;
         if(!rotationDominant) {
-            const bool cacheMatches = relativeCache && relativeCache->valid
-                && relativeCache->currentFrameId == currentFrame->id()
-                && relativeCache->referenceFrameId == oldFrame->id()
-                && sameRelativeInputExactly(relativeCache->input, input)
-                && samePoseExactly(relativeCache->initial, initial)
-                && samePoseSolverOptionsExactly(relativeCache->options, options);
             if(cacheMatches) {
 // Cache both successful and failed solves (including NoConsensus).
 // Inlier indices are safe because the ordered input was compared exactly.
@@ -830,7 +898,13 @@ namespace cgmli {
                     const bool fresh=std::any_of(reliable.begin(),reliable.end(),[&](LandmarkId id) {
                         return !relativeCache->triedReliable.count(id);
                     });
-                    shouldSolve = !budget.expired() && (!relativeCache->attempted || fresh);
+                    // On a staged miss with no reliable translation, the
+                    // caller retries the full association immediately. Run
+                    // generalized RANSAC once on that larger correspondence
+                    // set instead of spending the recovery budget twice.
+                    const bool expanding=plan.stagedUsed && !plan.poseFallback &&
+                        budget.inertialRotation && !budget.inertialProposals;
+                    shouldSolve = !expanding && !budget.expired() && (!relativeCache->attempted || fresh);
                     if (shouldSolve) {
                         std::set<std::pair<size_t,size_t>> centers;
                         size_t parallax=0;
@@ -858,6 +932,13 @@ namespace cgmli {
                     relativeCache->initial = initial;
                     relativeCache->options = options;
                     relativeCache->result = relative;
+                    relativeCache->rotation=rotation;
+                    ++relativeCache->relativeCalls;
+                    relativeCache->draws+=relative.iterations;
+                    relativeCache->verified+=relative.success() && !relative.iterations;
+                    relativeCache->guided+=budget.inertialProposals;
+                    relativeCache->translationDraws+=budget.translationDraws;
+                    relativeCache->sixPointDraws+=budget.sixPointDraws;
                 }
             }
         }
@@ -877,6 +958,8 @@ namespace cgmli {
             << " metric=" << metric << " inliers=" << result.inliers.size();
         std::vector<bool> mask; if (!inlierMask(result, input.data.size(), mask)) return false;
         PoseDecision candidate; candidate.metric = metric; candidate.inliers = result.inliers.size();
+        candidate.inlierRatio=result.inlierRatio;
+        candidate.angularRmsFraction=result.rmsAngularError/options.angularThreshold;
         if (!frontend_pose::relativeWorldSeed(oldPose, predicted, result, useRotation, candidate.T_WB)) return false;
         for (size_t i = 0; i < mask.size(); ++i) if (!mask[i]) {
             candidate.rejected.insert(input.observations[i].second);
@@ -945,11 +1028,13 @@ namespace cgmli {
     void Frontend::resetTrackingState(bool acceptedInitialization) {
         startupMetricStreak_ = 0; // 后端拒绝的临界第12帧不能解除启动尺度保护。
         absoluteBudgetEpochs_=0;
+        supportedScanEnd_.reset();
         isInitialized_=acceptedInitialization; trackingLost_=true;
         lastAssociatedState_=StateId(); lastReport_=FrontendAssociationReport();
     }
     void Frontend::clear() {
         matchingMotion_.clear();
+        supportedScanEnd_.reset();
         startupMetricStreak_ = 0;
         absoluteBudgetEpochs_=0;
         orbFeatures_.clear(); dBow_.reset(); isInitialized_ = false; trackingLost_ = false;

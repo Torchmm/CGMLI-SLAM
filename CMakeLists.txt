@@ -160,6 +160,7 @@ endif()
 if(BUILD_TESTING)
     add_executable(cgmli_selected_restoration_test src/backend/tests/SelectedRestorationTest.cpp
         src/backend/tests/ManagedWindowRegression.cpp src/frontend/tests/FrontendBackendRegression.cpp
+        src/frontend/tests/FrontendPoseRegression.cpp
         src/pipeline/tests/NativeSlamRegression.cpp)
     target_compile_definitions(cgmli_selected_restoration_test PRIVATE CGMLI_EMBED_MODULE_TESTS)
     target_link_libraries(cgmli_selected_restoration_test PRIVATE cgmli_core)

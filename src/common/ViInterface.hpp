@@ -192,6 +192,7 @@ struct TrackingState {
   bool recognisedPlace; ///< Has this fram recognised a place / relocalised / loop-closed?
   bool isFullGraphOptimising; ///< Is the background loop closure optimisation currently ongoing?
   StateId currentKeyframeId; ///< The ID of the current keyframe.
+  uint64_t segment=0; ///< Increments on stationary reinitialization. Each segment has a separate world frame.
 };
 
 class ConstantVelocityPropagator {

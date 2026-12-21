@@ -225,10 +225,53 @@ namespace cgmli {
                     if(item.second.initialized && item.second.anchor.frameId==id.value())return false;
             e->second.keyframe = keyframe; return true;
         }
+        namespace {
+        // Share one eligibility check between the eviction preview and the private
+        // commit graph. A prior on the middle velocity/bias or another state
+        // constraint requires Schur bridging, even when raw IMU samples exist.
+        struct ImuBridge {
+            FactorId incoming=0, outgoing=0;
+            size_t count=0;
+            bool external=false;
+            bool canReplay() const { return count==2 && incoming && outgoing && !external; }
+        };
+        ImuBridge inspectImuBridge(const BackendGraph& graph,StateId left,StateId middle,StateId right) {
+            ImuBridge bridge;
+            const auto pose=BlockKey::pose(middle),speed=BlockKey::speedBias(middle);
+            if(graph.prior) {
+                const auto& keys=graph.prior->keys();
+                bridge.external=std::find(keys.begin(),keys.end(),speed)!=keys.end();
+            }
+            for(const auto& item:graph.factors) {
+                const auto& f=item.second;
+                if(f.lifecycle!=FactorLifecycle::Active || f.kind==FactorKind::Visual) continue;
+                if(f.kind!=FactorKind::Imu) {
+                    if(std::any_of(f.keys.begin(),f.keys.end(),[&](auto key){return key==pose || key==speed;}))
+                        bridge.external=true;
+                    continue;
+                }
+                if(std::find(f.keys.begin(),f.keys.end(),pose)==f.keys.end()) continue;
+                ++bridge.count;
+                if(!f.imuReplay) continue;
+                if(f.keys[0]==BlockKey::pose(left) && f.keys[2]==pose) bridge.incoming=item.first;
+                if(f.keys[0]==pose && f.keys[2]==BlockKey::pose(right)) bridge.outgoing=item.first;
+            }
+            return bridge;
+        }
+        }
         MarginalizationPolicy SlidingWindowManager::choosePolicy() const {
             // The frontend decides whether the penultimate epoch deserves long-term
             // retention. A non-keyframe is removed while the newest prediction survives.
             if (size() < 2 || frames_.epochs_.at(order_[size() - 2]).keyframe) return MarginalizationPolicy::MARGIN_OLD;
+            // During long visual outages repeated SECOND_NEW would eventually
+            // replace two short edges with a storage-only interval. Keep the
+            // intermediate state instead. Explicit eviction requests bypass this.
+            if(size()>=3) {
+                const auto left=order_[size()-3],middle=order_[size()-2],right=order_.back();
+                if((frames_.epochs_.at(right).timestamp-frames_.epochs_.at(left).timestamp).toSec()>options_.maxImuIntervalSeconds
+                    && inspectImuBridge(graph_,left,middle,right).canReplay())
+                    return MarginalizationPolicy::MARGIN_OLD;
+            }
             return MarginalizationPolicy::MARGIN_SECOND_NEW;
         }
         bool SlidingWindowManager::canOptimizeLatestTwo() const {
@@ -292,39 +335,28 @@ namespace cgmli {
             // 且待退 speedBias 尚未在旧先验中时，才可用拼接原始样本的新边替代两条旧边；否则保持 Schur 桥接。
             if(redundant && order_.size()>=3) {
                 const auto left=order_[order_.size()-3],right=order_.back();
-                std::vector<FactorId> incident;
-                bool externalStateConstraint=false;
-                for(const auto& item:graph.factors) if(item.second.lifecycle==FactorLifecycle::Active
-                    && item.second.kind!=FactorKind::Imu && item.second.kind!=FactorKind::Visual)
-                    for(auto key:item.second.keys) if(key.isState() && key.id==out.removed.value()) externalStateConstraint=true;
-                for(const auto& item:graph.factors) if(item.second.kind==FactorKind::Imu
-                    && item.second.lifecycle==FactorLifecycle::Active
-                    && std::find(item.second.keys.begin(),item.second.keys.end(),BlockKey::pose(out.removed))!=item.second.keys.end())
-                    incident.push_back(item.first);
+                const auto bridge=inspectImuBridge(graph,left,out.removed,right);
                 // A native second-newest SB must not already carry an absorbed IMU
                 // bridge. Mixing that bridge with replay would double-count samples.
                 // External/non-replayable factors retain the exact Schur fallback.
-                out.imuMode=incident.empty()?"none":"prior_bridge";
-                if(incident.size()==2 && !externalStateConstraint && !priorKeys.count(BlockKey::speedBias(out.removed))) {
-                    auto a=incident[0],b=incident[1];
-                    if(graph.factors.at(a).keys.front()!=BlockKey::pose(left)) std::swap(a,b);
+                out.imuMode=bridge.count?"prior_bridge":"none";
+                if(bridge.canReplay()) {
+                    const auto a=bridge.incoming,b=bridge.outgoing;
                     const auto& first=graph.factors.at(a); const auto& second=graph.factors.at(b);
-                    if(first.imuReplay && second.imuReplay) {
-                        FactorRecord merged;
-                        if(!factor::mergeBodyImuRecords(first,second,*estimate(left),*estimate(right),
-                            options_.maxImuSamplesPerEpoch,merged,error,options_.maxImuIntervalSeconds,options_.incrementalImu)) return false;
-                        if(!nextFactorId_) { error="IMU merge factor ID exhausted"; return false; }
-                        merged.id=nextFactorId_++; merged.lifecycle=FactorLifecycle::Active;
-                        frames.records_.at(right).imuSamples=std::make_shared<const ImuMeasurementDeque>(merged.imuReplay->samples);
-                        discarded.push_back({a,FactorKind::Imu,FactorLifecycle::Rejected,"replaced by concatenated IMU interval"});
-                        discarded.push_back({b,FactorKind::Imu,FactorLifecycle::Rejected,"replaced by concatenated IMU interval"});
-                        graph.factors.erase(a); graph.factors.erase(b);
-                        const bool enabled=merged.solveEnabled;
-                        const bool appended=merged.imuReplay->integrationMode=="incremental";
-                        if(enabled) { if(appended) ++out.incrementalImuMerges; else ++out.fullImuMerges; }
-                        graph.factors.emplace(merged.id,std::move(merged));
-                        out.replacedImuFactors=2; out.imuMode=!enabled?"suppressed_duration":appended?"incremental":"reintegrated";
-                    }
+                    FactorRecord merged;
+                    if(!factor::mergeBodyImuRecords(first,second,*estimate(left),*estimate(right),
+                        options_.maxImuSamplesPerEpoch,merged,error,options_.maxImuIntervalSeconds,options_.incrementalImu)) return false;
+                    if(!nextFactorId_) { error="IMU merge factor ID exhausted"; return false; }
+                    merged.id=nextFactorId_++; merged.lifecycle=FactorLifecycle::Active;
+                    frames.records_.at(right).imuSamples=std::make_shared<const ImuMeasurementDeque>(merged.imuReplay->samples);
+                    discarded.push_back({a,FactorKind::Imu,FactorLifecycle::Rejected,"replaced by concatenated IMU interval"});
+                    discarded.push_back({b,FactorKind::Imu,FactorLifecycle::Rejected,"replaced by concatenated IMU interval"});
+                    graph.factors.erase(a); graph.factors.erase(b);
+                    const bool enabled=merged.solveEnabled;
+                    const bool appended=merged.imuReplay->integrationMode=="incremental";
+                    if(enabled) { if(appended) ++out.incrementalImuMerges; else ++out.fullImuMerges; }
+                    graph.factors.emplace(merged.id,std::move(merged));
+                    out.replacedImuFactors=2; out.imuMode=!enabled?"suppressed_duration":appended?"incremental":"reintegrated";
                 }
             }
             // 建立不能随意更换深度坐标的路标集合：未知来源因子或非活动依赖可能隐含旧 rho 的约束。
@@ -522,9 +554,11 @@ namespace cgmli {
             for(const auto& key:support) if(key.frameId==outgoing.value() && !landmarks_.consumed(key)) return true;
             return false;
         }
-        // 窗口退出事务：先复制图/路标/帧，再准备坐标和 IMU，选择消元集合，形成先验，
-        // 清理被消费因子与变量，重建允许迁移的深度，最后一起提交；任意中间错误不替换原窗口。
         MarginalizationReport SlidingWindowManager::marginalize(MarginalizationPolicy policy, const LandmarkReanchorHook& reanchor) {
+            return marginalizeImpl(policy,reanchor,false);
+        }
+        MarginalizationReport SlidingWindowManager::marginalizeImpl(MarginalizationPolicy policy,
+            const LandmarkReanchorHook& reanchor,bool checkpointed) {
             // Phase 1: select the victim without editing the live graph. OLD is the
             // chronological front; SECOND_NEW is index size()-2, never the latest state.
             MarginalizationReport out; out.policy = policy;
@@ -538,8 +572,20 @@ namespace cgmli {
             out.landmarksBefore=landmarks_.size(); out.removedKeyframe=frames_.epochs_.at(out.removed).keyframe;
             const auto stageMs=[](auto start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
             const auto copyStarted=std::chrono::steady_clock::now();
-            BackendGraph candidate = graph_;
-            LandmarkStore candidateLandmarks=landmarks_;
+            // IMU replay reads the original blocks. Inside a checkpointed step,
+            // transfer the observation trees and keep only their ordered keys
+            // for the removal receipt. Public eviction and hooks retain isolation.
+            BackendGraph candidate;
+            candidate.blocks=graph_.blocks;
+            candidate.prior=graph_.prior;
+            if(checkpointed && !reanchor) candidate.factors.swap(graph_.factors);
+            else candidate.factors=graph_.factors;
+            std::vector<KeypointIdentifier> previousKeys;
+            previousKeys.reserve(landmarks_.observations_.size());
+            for(const auto& item:landmarks_.observations_) previousKeys.push_back(item.first);
+            LandmarkStore candidateLandmarks;
+            if(checkpointed && !reanchor) candidateLandmarks=std::move(landmarks_);
+            else candidateLandmarks=landmarks_;
             FrameStore candidateFrames=frames_;
             out.topologyCopyMs=stageMs(copyStarted);
             // Parameter vectors are copied, while immutable cost/manifold/prior objects
@@ -847,7 +893,13 @@ namespace cgmli {
             }
             candidateLandmarks.eraseFrame(out.removed);
             out.landmarksAfter=candidateLandmarks.size();
-            for(const auto& item:landmarks_.observations_) if(!candidateLandmarks.find(item.first)) out.removedObservations.push_back(item.first);
+            auto current=candidateLandmarks.observations_.begin();
+            const auto end=candidateLandmarks.observations_.end();
+            for(const auto& key:previousKeys) {
+                while(current!=end && current->first<key) ++current;
+                if(current==end || !(current->first==key)) out.removedObservations.push_back(key);
+                else ++current;
+            }
             SlidingWindowManager staged(*this,std::move(candidate),std::move(candidateLandmarks),std::move(candidateFrames));
             staged.frames_.erase(out.removed);
             staged.order_.erase(std::find(staged.order_.begin(),staged.order_.end(),out.removed));

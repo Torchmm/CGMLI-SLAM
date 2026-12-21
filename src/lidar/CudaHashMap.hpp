@@ -10,7 +10,7 @@ class CudaHashMap {
 public:
     explicit CudaHashMap(hashvoxel::Options);
     ~CudaHashMap();
-    void insert(const std::vector<hashvoxel::Sample>&,const std::vector<hashvoxel::Group>&,hashvoxel::Vec,uint64_t);
+    size_t insert(const std::vector<hashvoxel::Sample>&,std::vector<hashvoxel::Group>&,hashvoxel::Vec,uint64_t);
     std::vector<hashvoxel::Association> query(const std::vector<hashvoxel::Query>&) const;
     std::vector<hashvoxel::Vec> points(size_t,bool) const;
     HierarchicalHashMap::Statistics statistics() const;

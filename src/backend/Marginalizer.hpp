@@ -7,6 +7,7 @@
  */
 #pragma once
 #include "MarginalizationPrior.hpp"
+#include <ceres/context.h>
 
 namespace cgmli { namespace backend {
 namespace detail { struct VisualCudaWorkspace; class MarginalCudaWorkspace; }
@@ -18,7 +19,7 @@ struct LinearizedSystem {
     std::vector<int> offsets, sizes;
     Eigen::MatrixXd H;
     Eigen::VectorXd b;
-    double robustCost=0,residualSquaredNorm=0;
+    double robustCost=0,residualSquaredNorm=0,incomingPriorSquaredNorm=0;
     LinearizationTiming timing;
 };
 /// Proposed replacement prior and the exact active factor IDs it has consumed.
@@ -62,7 +63,10 @@ public:
     bool psdSolve(const Eigen::MatrixXd& H, const Eigen::MatrixXd& rhs,
         Eigen::MatrixXd& solution, std::string& error) const;
 private:
+    friend class BackendOptimizer;
     BackendOptions options_;
+    // Lives across per-frame optimization threads and transactional copies.
+    std::shared_ptr<::ceres::Context> context_;
     std::shared_ptr<detail::VisualCudaWorkspace> visualCuda_;
     std::shared_ptr<detail::MarginalCudaWorkspace> marginalCuda_;
 };

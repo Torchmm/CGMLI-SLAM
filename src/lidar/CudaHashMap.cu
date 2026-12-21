@@ -6,6 +6,7 @@
 // DeskewParameters carries the accepted full gravity vector, including its tilt.
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <vector>
 #include <stdexcept>
 #include <string>
 namespace cgmli::lidar {
@@ -20,91 +21,189 @@ template<class T> void growInput(T*& p,size_t& capacity,size_t count) {
     T* replacement=nullptr;const size_t next=std::max(count,capacity*2);reserve(replacement,next);
     cudaFree(p);p=replacement;capacity=next;
 }
-__global__ void prune(Storage s,Options o,Vec center,uint64_t stamp,int level) {const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<o.slots&&s.slots[i].status==2&&s.nodes[s.slots[i].index].key.level==level) pruneSlot(s,o,i,center,stamp);}
-__global__ void rehash(Storage s,Options o,Slot* destination) {const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<o.capacity) rehashNode(s,o,i,destination);}
+__global__ void prune(Storage s,Options o,Vec center,Key origin,int keepShells) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<o.slots)pruneSlot(s,o,i,center,origin,keepShells);
+}
+__global__ void countShells(Storage s,int slots,Key origin,int* counts) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<slots&&s.slots[i].status==2) atomicAdd(counts+shell(rootKey(s.slots[i].key),origin),1);
+}
+// Slots contain both the complete key and its stable node index. Avoid a
+// scattered read of every multi-kilobyte node to rebuild this compact table.
+__global__ void rehash(Storage s,Options o,const Slot* source,int count,Slot* destination) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count && source[i].status==2) rehashKey(s,o,source[i].index,source[i].key,destination);
+}
 // 每个线程独占一个根体素组；其后代只能由该根写者更新，哈希槽分配则借助原子操作处理碰撞。
 __global__ void update(Storage s,Options o,const Group* groups,int count,const Sample* points,uint64_t stamp) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count) updateRoot(s,o,groups[i],points,stamp);
 }
-__global__ void budget(Storage s,Options o,const Group* groups,int count,const Sample* points,unsigned long long* total) {
+__global__ void budget(Storage s,Options o,Group* groups,int count,const Sample* points,unsigned long long* total) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<count)atomicAdd(total,static_cast<unsigned long long>(insertionBudget(s,o,groups[i],points)));
+    if(i<count) {
+        groups[i].budget=uint32_t(insertionBudget(s,o,groups[i],points));
+        atomicAdd(total,static_cast<unsigned long long>(groups[i].budget));
+    }
 }
 __global__ void associate(Storage s,Options o,const Query* queries,int count,Association* output) {
-    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count) output[i]=hashvoxel::query(s,o,queries[i]);
-}
-__global__ void countNodes(Storage s,int capacity,int* counts) {
-    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=capacity || s.nodes[i].state==State::Empty) return;
-    atomicAdd(counts,1);const auto state=s.nodes[i].state;
-    if(state==State::Plane) atomicAdd(counts+1,1);if(state==State::Split) atomicAdd(counts+2,1);if(state==State::NonPlanar) atomicAdd(counts+3,1);
-    atomicAdd(counts+4,int(s.nodes[i].sampleCount));
+    // One warp per query. Reduce only the ranking tuple, then let the
+    // winning lane write its own plane (including rejected diagnostics).
+    const int i=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(i>=count) return;
+    constexpr unsigned mask=0xffffffffu;
+    const int lane=threadIdx.x&31;
+    int cell=0x7fffffff;
+    const auto best=hashvoxel::query(s,o,queries[i],lane,32,&cell);
+    int pass=best.found,winner=lane;
+    double score=best.score;
+    for(int offset=16;offset;offset/=2) {
+        const int p=__shfl_down_sync(mask,pass,offset);
+        const double value=__shfl_down_sync(mask,score,offset);
+        const int order=__shfl_down_sync(mask,cell,offset);
+        const int source=__shfl_down_sync(mask,winner,offset);
+        // Equal scores retain the first root in serial traversal order.
+        if(lane+offset<32 && (p>pass || (p==pass && (value<score || (value==score && order<cell))))) {
+            pass=p;score=value;cell=order;winner=source;
+        }
+    }
+    if(lane==__shfl_sync(mask,winner,0)) output[i]=best;
 }
 __global__ void exportPoints(Storage s,int capacity,bool centers,int total,int maximum,int* count,Vec* output) {
-    // Scan the full allocated map with a deterministic reservoir stride so a
-    // display budget cannot show only the first spatial region.
-    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=capacity) return;const Node& n=s.nodes[i];
-    const int N=centers?(n.state==State::Plane?1:0):int(n.sampleCount);
-    for(int j=0;j<N;++j) {
-        const auto ordinal=uint64_t(atomicAdd(count,1));
-        const int before=int(ordinal*maximum/total),after=int((ordinal+1)*maximum/total);
-        if(after>before) output[after-1]=centers?n.mean:n.samples[j].point;
+    // One atomic reservation per nonempty warp. Invert the reservoir stride
+    // so a capped snapshot reads only selected samples, not all 24 per voxel.
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    const bool live=i<capacity && i<*s.allocated;
+    const Node* n=live?&s.node(i):nullptr;
+    const int countHere=live?(centers?int(n->state==State::Plane):int(n->sampleCount)):0;
+    constexpr unsigned mask=0xffffffffu; // Launched with a multiple of 32 threads.
+    const int lane=threadIdx.x%32;
+    int inclusive=countHere;
+    for(int offset=1;offset<32;offset*=2) {
+        const int preceding=__shfl_up_sync(mask,inclusive,offset);
+        if(lane>=offset) inclusive+=preceding;
+    }
+    const int base=lane==31 && inclusive?atomicAdd(count,inclusive):0;
+    const int begin=__shfl_sync(mask,base,31)+inclusive-countHere;
+    if(!countHere) return;
+    if(maximum==total) {
+        for(int j=0;j<countHere;++j) output[begin+j]=centers?n->mean:n->samples[j].point;
+        return;
+    }
+    const int first=int(uint64_t(begin)*maximum/total);
+    const int end=int(uint64_t(begin+countHere)*maximum/total);
+    for(int k=first;k<end;++k) {
+        const int j=int((uint64_t(k+1)*total-1)/maximum)-begin;
+        output[k]=centers?n->mean:n->samples[j].point;
     }
 }
 }
 // 设备资源所有者：Storage 指向节点池/哈希槽/计数器，另备输入、关联及显示暂存。
-// 构造任何一步失败均 release；clear 复用内存，grow 迁移节点且重建槽而不改变几何键。
+// 构造任何一步失败均 release；clear 复用内存，grow 保留整页，仅搬移不足一页的尾部。
 struct CudaHashMap::Impl {
     Options options;Storage s{};Slot* spareSlots=nullptr;Sample* samples=nullptr;Group* groups=nullptr;int batches=0;
     Query* queries=nullptr;Association* associations=nullptr;Vec* display=nullptr;int* counts=nullptr;
     unsigned long long* budgetCount=nullptr;int displayAllocated=4096;
     size_t sampleCapacity=batchCapacity,groupCapacity=batchCapacity;
-    explicit Impl(Options o):options(o) {
+    HierarchicalHashMap::Statistics stats;
+    bool currentStats=false;
+    int totalSamples=0;
+    static uint64_t availablePoolBytes() {
+        size_t freeBytes=0,total=0;
+        check(cudaMemGetInfo(&freeBytes,&total));
+        constexpr size_t workspaceReserve=256ull*1024*1024;
+        return freeBytes>workspaceReserve?freeBytes-workspaceReserve:0;
+    }
+    // One allocation per growth for the complete pages. An unaligned tail
+    // owns a separate allocation so that the next growth can replace it.
+    std::vector<Node*> blocks;
+    std::vector<Node*> pages;
+    Node* tail=nullptr;
+
+    void extendPages(int capacity,int allocated) {
+        const int full=capacity/nodesPerPage, remainder=capacity%nodesPerPage;
+        const int retained=int(pages.size())-(tail?1:0);
+        std::vector<Node*> next(pages.begin(),pages.begin()+retained);
+        next.resize(pageCount(capacity));
+        Node* block=nullptr;
+        Node* last=nullptr;
+        Node** table=nullptr;
         try {
-            reserve(s.slots,o.slots);reserve(spareSlots,o.slots);reserve(s.nodes,o.capacity);reserve(s.allocated,1);reserve(s.freeCount,1);reserve(s.freeList,o.capacity);reserve(s.dropped,1);
+            if(full>retained) {
+                reserve(block,(full-retained)*nodesPerPage);
+                for(int i=retained;i<full;++i) next[i]=block+(i-retained)*nodesPerPage;
+            }
+            if(remainder) { reserve(last,remainder); next.back()=last; }
+            if(tail && allocated>retained*nodesPerPage)
+                check(cudaMemcpy(next[retained],tail,sizeof(Node)*(allocated-retained*nodesPerPage),cudaMemcpyDeviceToDevice));
+            reserve(table,next.size());
+            check(cudaMemcpy(table,next.data(),sizeof(Node*)*next.size(),cudaMemcpyHostToDevice));
+            if(block) blocks.push_back(block);
+        } catch(...) {
+            cudaFree(table);cudaFree(last);cudaFree(block);throw;
+        }
+        cudaFree(s.pages);cudaFree(tail);
+        pages.swap(next);s.pages=table;tail=last;
+    }
+    explicit Impl(Options o):options(o) {
+        const auto available=availablePoolBytes();
+        detail::grownHashOptions(o,o.capacity,available,true);
+        if(detail::poolBytes(o,true)>available)
+            throw std::runtime_error("LiDAR CUDA initial pool leaves less than 256 MiB of device headroom");
+        try {
+            reserve(s.slots,o.slots);reserve(spareSlots,o.slots);extendPages(o.capacity,0);reserve(s.allocated,1);reserve(s.freeCount,1);reserve(s.freeList,o.capacity);reserve(s.dropped,1);reserve(s.inventory,1);
             reserve(samples,batchCapacity);reserve(groups,batchCapacity);reserve(queries,batchCapacity);reserve(associations,batchCapacity);
-            reserve(display,displayAllocated);reserve(counts,5);reserve(budgetCount,1);
+            reserve(display,displayAllocated);reserve(counts,shellCount);reserve(budgetCount,1);
             clear();
         } catch(...) {release();throw;}
     }
-    void clear() {batches=0;check(cudaMemset(s.slots,0,sizeof(Slot)*options.slots));check(cudaMemset(s.nodes,0,sizeof(Node)*options.capacity));
+    void clear() {
+        stats={};detail::recordPool(stats,options,true);currentStats=false;
+        check(cudaMemset(s.inventory,0,sizeof(Inventory)));
+        batches=0;check(cudaMemset(s.slots,0,sizeof(Slot)*options.slots));// ensure() initializes a node on first use.
+        // Old contents are unreachable through empty slots and export stops at allocated.
         check(cudaMemset(s.allocated,0,sizeof(int)));check(cudaMemset(s.freeCount,0,sizeof(int)));check(cudaMemset(s.dropped,0,sizeof(int)));}
-// 先在候选设备池中复制已分配节点/空闲表并重哈希，同步成功才释放原池。
-// 计数器沿用原地址；空节点显式清零，避免重哈希把未初始化状态当作有效面。
     void grow(uint64_t required,int allocated,int freeCount) {
-        const auto next=detail::grownHashOptions(options,required);if(next.capacity==options.capacity)return;
-        Node* nodes=nullptr;int* freeList=nullptr;Slot* slots=nullptr;Slot* spare=nullptr;
+        if(required<=uint64_t(options.capacity)||detail::poolBytes(options,true)*2>=options.poolBudgetBytes)return;
+        const uint64_t reused=uint64_t(options.capacity/nodesPerPage)*nodesPerPage*sizeof(Node);
+        const auto next=detail::grownHashOptions(options,required,availablePoolBytes()+reused,true);
+        if(next.capacity==options.capacity)return;
+        int* freeList=nullptr;Slot* slots=nullptr;Slot* spare=nullptr;
         try {
-            reserve(nodes,next.capacity);reserve(freeList,next.capacity);reserve(slots,next.slots);reserve(spare,next.slots);
-            check(cudaMemset(nodes,0,sizeof(Node)*next.capacity));check(cudaMemset(slots,0,sizeof(Slot)*next.slots));
-            if(allocated)check(cudaMemcpy(nodes,s.nodes,sizeof(Node)*allocated,cudaMemcpyDeviceToDevice));
+            reserve(freeList,next.capacity);reserve(slots,next.slots);reserve(spare,next.slots);
+            check(cudaMemset(slots,0,sizeof(Slot)*next.slots));
             if(freeCount)check(cudaMemcpy(freeList,s.freeList,sizeof(int)*freeCount,cudaMemcpyDeviceToDevice));
-            Storage candidate=s;candidate.nodes=nodes;candidate.freeList=freeList;candidate.slots=slots;
-            if(allocated) {rehash<<<(allocated+255)/256,256>>>(candidate,next,slots);check(cudaGetLastError());}
+            Storage candidate=s;candidate.freeList=freeList;candidate.slots=slots;
+            if(allocated) {
+                rehash<<<(options.slots+255)/256,256>>>(candidate,next,s.slots,options.slots,slots);
+                check(cudaGetLastError());
+            }
             check(cudaDeviceSynchronize());
-        } catch(...) {cudaFree(nodes);cudaFree(freeList);cudaFree(slots);cudaFree(spare);throw;}
-        cudaFree(s.nodes);cudaFree(s.freeList);cudaFree(s.slots);cudaFree(spareSlots);
-        s.nodes=nodes;s.freeList=freeList;s.slots=slots;spareSlots=spare;options=next;
+            extendPages(next.capacity,allocated);
+        } catch(...) {cudaFree(freeList);cudaFree(slots);cudaFree(spare);throw;}
+        cudaFree(s.freeList);cudaFree(s.slots);cudaFree(spareSlots);
+        s.freeList=freeList;s.slots=slots;spareSlots=spare;options=next;
+        detail::recordPool(stats,next,true,reused);
     }
     void reserveDisplay(int required) {
         if(required<=displayAllocated)return;
         Vec* replacement=nullptr;reserve(replacement,required);cudaFree(display);display=replacement;displayAllocated=required;
     }
-    void release() {cudaFree(s.slots);cudaFree(spareSlots);cudaFree(s.nodes);cudaFree(s.allocated);cudaFree(s.freeCount);cudaFree(s.freeList);cudaFree(s.dropped);
+    void release() {cudaFree(s.slots);cudaFree(spareSlots);cudaFree(s.pages);cudaFree(tail);for(auto block:blocks)cudaFree(block);cudaFree(s.allocated);cudaFree(s.freeCount);cudaFree(s.freeList);cudaFree(s.dropped);cudaFree(s.inventory);
         cudaFree(samples);cudaFree(groups);cudaFree(queries);cudaFree(associations);cudaFree(display);cudaFree(counts);cudaFree(budgetCount);}
     ~Impl() {release();}
 };
 CudaHashMap::CudaHashMap(Options o):impl_(new Impl(o)) {}
 CudaHashMap::~CudaHashMap() {delete impl_;}
 void CudaHashMap::clear() {impl_->clear();}
-// 先按层从深到浅裁剪，上传输入并在设备端估算最坏新增预算，主机取回计数后扩容。
-// 每32批清墓碑重哈希，再以根组并行更新，最终 device synchronize 暴露核执行错误。
-void CudaHashMap::insert(const std::vector<Sample>& samples,const std::vector<Group>& groups,Vec center,uint64_t stamp) {
+// Radius pruning is one pass because every child shares its root's retention
+// decision. Download per-group budgets only when the map needs pressure relief.
+size_t CudaHashMap::insert(const std::vector<Sample>& samples,std::vector<Group>& groups,Vec center,uint64_t stamp) {
     auto& p=*impl_;
+    p.currentStats=false;
+    const auto origin=keyOf(center,p.options,0);
     growInput(p.samples,p.sampleCapacity,samples.size());growInput(p.groups,p.groupCapacity,groups.size());
-    const auto pruneLevels=[&](Options options) {for(int level=options.maxLevel;level>=0;--level) {
-        prune<<<(options.slots+255)/256,256>>>(p.s,options,center,stamp,level);check(cudaGetLastError());}};
-    pruneLevels(p.options);
+    prune<<<(p.options.slots+255)/256,256>>>(p.s,p.options,center,origin,shellCount);check(cudaGetLastError());
     check(cudaMemset(p.budgetCount,0,sizeof(unsigned long long)));
     if(!groups.empty()) {
         check(cudaMemcpy(p.samples,samples.data(),sizeof(Sample)*samples.size(),cudaMemcpyHostToDevice));
@@ -115,37 +214,56 @@ void CudaHashMap::insert(const std::vector<Sample>& samples,const std::vector<Gr
     check(cudaMemcpy(&additional,p.budgetCount,sizeof(additional),cudaMemcpyDeviceToHost));
     check(cudaMemcpy(&allocated,p.s.allocated,sizeof(int),cudaMemcpyDeviceToHost));
     check(cudaMemcpy(&freeCount,p.s.freeCount,sizeof(int),cudaMemcpyDeviceToHost));
-    p.grow(uint64_t(allocated-freeCount)+additional,allocated,freeCount);
+    const uint64_t required=uint64_t(allocated-freeCount)+additional;
+    p.grow(required,allocated,freeCount);
+    size_t admitted=samples.size();
+    if(required>uint64_t(p.options.capacity)) {
+        detail::ShellCounts counts{};
+        check(cudaMemset(p.counts,0,sizeof(int)*shellCount));
+        countShells<<<(p.options.slots+255)/256,256>>>(p.s,p.options.slots,origin,p.counts);check(cudaGetLastError());
+        check(cudaMemcpy(counts.data(),p.counts,sizeof(int)*shellCount,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(groups.data(),p.groups,sizeof(Group)*groups.size(),cudaMemcpyDeviceToHost));
+        const int keep=detail::admitNearby(groups,origin,counts,p.stats,admitted);
+        if(keep<shellCount) {
+            prune<<<(p.options.slots+255)/256,256>>>(p.s,p.options,center,origin,keep);check(cudaGetLastError());
+        }
+        if(!groups.empty())check(cudaMemcpy(p.groups,groups.data(),sizeof(Group)*groups.size(),cudaMemcpyHostToDevice));
+    }
     if(++p.batches%32==0) {
         check(cudaMemset(p.spareSlots,0,sizeof(Slot)*p.options.slots));
-        rehash<<<(p.options.capacity+255)/256,256>>>(p.s,p.options,p.spareSlots);check(cudaGetLastError());std::swap(p.s.slots,p.spareSlots);
+        rehash<<<(p.options.slots+255)/256,256>>>(p.s,p.options,p.s.slots,p.options.slots,p.spareSlots);check(cudaGetLastError());std::swap(p.s.slots,p.spareSlots);
     }
     if(!groups.empty()) {
         update<<<(int(groups.size())+31)/32,32>>>(p.s,p.options,p.groups,int(groups.size()),p.samples,stamp);check(cudaGetLastError());
     }
-    check(cudaDeviceSynchronize());
+    // The blocking read also reports asynchronous update errors. Never expose a partial tree.
+    check(cudaMemcpy(&p.stats.dropped,p.s.dropped,sizeof(int),cudaMemcpyDeviceToHost));
+    if(p.stats.dropped)throw std::runtime_error("LiDAR CUDA insertion exceeded reserved subtree storage");
+    return admitted;
 }
 // 每查询点独立关联；查询暂存上限65536，超限抛 length_error；回传拷贝保证返回数组已就绪。
 std::vector<Association> CudaHashMap::query(const std::vector<Query>& queries) const {
     auto& p=*impl_;if(queries.size()>batchCapacity) throw std::length_error("LiDAR CUDA query exceeds fixed pool");
     std::vector<Association> result(queries.size());if(queries.empty()) return result;
     check(cudaMemcpy(p.queries,queries.data(),sizeof(Query)*queries.size(),cudaMemcpyHostToDevice));
-    associate<<<(int(queries.size())+63)/64,64>>>(p.s,p.options,p.queries,int(queries.size()),p.associations);check(cudaGetLastError());
+    associate<<<(int(queries.size())+3)/4,128>>>(p.s,p.options,p.queries,int(queries.size()),p.associations);check(cudaGetLastError());
     check(cudaMemcpy(result.data(),p.associations,sizeof(Association)*result.size(),cudaMemcpyDeviceToHost));return result;
 }
 HierarchicalHashMap::Statistics CudaHashMap::statistics() const {
-    auto& p=*impl_;check(cudaMemset(p.counts,0,5*sizeof(int)));
-    countNodes<<<(p.options.capacity+255)/256,256>>>(p.s,p.options.capacity,p.counts);check(cudaGetLastError());
-    int host[5]{};check(cudaMemcpy(host,p.counts,4*sizeof(int),cudaMemcpyDeviceToHost));check(cudaMemcpy(host+4,p.s.dropped,sizeof(int),cudaMemcpyDeviceToHost));
-    return {size_t(host[0]),size_t(host[1]),size_t(host[2]),size_t(host[3]),host[4]};
+    auto& p=*impl_;if(p.currentStats)return p.stats;
+    Inventory host{};
+    check(cudaMemcpy(&host,p.s.inventory,sizeof(host),cudaMemcpyDeviceToHost));
+    p.stats.nodes=host.nodes;p.stats.planes=host.planes;p.stats.split=host.split;p.stats.nonPlanar=host.nonPlanar;
+    p.totalSamples=host.samples;p.currentStats=true;
+    return p.stats;
 }
-// 先统计全图有效样本数，再用全局原子序号控制显示配额；GPU 线程调度可能影响具体选点顺序。
+// 增量计数提供有效样本数，用全局原子序号控制显示配额，GPU 线程调度可能影响具体选点顺序。
 // 该限量导出不改变节点充分统计，也不作为残差或插图输入。
 std::vector<Vec> CudaHashMap::points(size_t maximum,bool centers) const {
     auto& p=*impl_;if(!maximum)return {};
     // Spatial distribution across hash indices is already decorrelated. The
     // output is display-only; selection never enters a factor or map update.
-    const auto stats=statistics();int total=0;check(cudaMemcpy(&total,p.counts+4,sizeof(int),cudaMemcpyDeviceToHost));
+    const auto stats=statistics();int total=p.totalSamples;
     if(centers) total=int(stats.planes);const int limit=int(std::min(maximum,size_t(total)));if(!limit) return {};
     p.reserveDisplay(limit);
     check(cudaMemset(p.counts,0,sizeof(int)));

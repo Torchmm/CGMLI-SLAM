@@ -149,6 +149,12 @@ namespace cgmli {
             std::optional<StateEstimate> estimate(StateId id) const;
         private:
             friend class FixedLagBackend;
+            bool appendMeasurements(const StateEstimate& prediction,const MultiFrame& frame,
+                const ImuMeasurementDeque* imu,std::string& error);
+            // Only FixedLagBackend::step can supply an independent rollback
+            // checkpoint. Public marginalize() always protects its own inputs.
+            MarginalizationReport marginalizeImpl(MarginalizationPolicy policy,
+                const LandmarkReanchorHook& reanchor,bool checkpointed);
             /// Adopt already-private topology while copying only the small frame/
             /// order/history shell. Avoid cloning the original graph a second time.
             SlidingWindowManager(const SlidingWindowManager& source,BackendGraph&& graph,LandmarkStore&& landmarks,FrameStore&& frames);

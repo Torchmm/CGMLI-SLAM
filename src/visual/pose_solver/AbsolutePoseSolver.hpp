@@ -17,7 +17,7 @@ namespace cgmli {
             /// initialT_WS is a scored hypothesis, NOT an IMU gate or optimization constraint.
             /// Invalid/non-finite observations reject the request; no hidden data reordering.
             PoseSolverResult solve(const AbsolutePoseCorrespondences& correspondences,
-                const kinematics::Transformation* initialT_WS = nullptr) const;
+                const kinematics::Transformation* initialT_WS = nullptr, bool verifyPrediction = false) const;
         private:
             PoseSolverOptions options_;
         };

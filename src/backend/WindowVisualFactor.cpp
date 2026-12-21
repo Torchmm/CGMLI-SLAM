@@ -14,6 +14,7 @@ namespace cgmli { namespace backend {
 struct VisualEvaluationCache::Batch {
     VisualBatchMode mode=VisualBatchMode::Reference;
     std::vector<detail::VisualBatchInput> inputs;
+    std::vector<std::size_t> adapterRows;
     std::map<const double*,int> offsets;
     std::vector<std::pair<const double*,int>> parameters;
     std::vector<double> values;
@@ -64,11 +65,42 @@ std::size_t VisualEvaluationCache::bindBatch(detail::VisualBatchInput input,cons
     const auto index=batch_->inputs.size();
     batch_->inputs.push_back(input);
     batch_->topologyChanged=true; batch_->ready=false;
-    return index;
+    if(batch_->adapterRows.empty()) return index;
+    batch_->adapterRows.push_back(index);
+    return batch_->adapterRows.size()-1;
+}
+bool VisualEvaluationCache::retainBatchRows(const std::vector<uint8_t>& keep) {
+    if(!batch_ || keep.size()!=batch_->inputs.size()) return false;
+    if(std::find(keep.begin(),keep.end(),0)==keep.end()) return true;
+    auto& batch=*batch_;
+    const auto removed=std::size_t(-1);
+    std::vector<std::size_t> rows(keep.size(),removed);
+    // The parameter vector stays bound to graph storage for this transaction.
+    // Only inputs and the output Jacobian buffer need new offsets.
+    std::size_t count=0;
+    batch.jacobianSize=0;
+    for(std::size_t i=0;i<keep.size();++i) if(keep[i]) {
+        rows[i]=count;
+        auto& input=batch.inputs[count++];
+        if(rows[i]!=i) input=batch.inputs[i];
+        input.jacobianOffset=int(batch.jacobianSize);
+        batch.jacobianSize+=input.jacobianSize;
+    }
+    batch.inputs.resize(count);
+    if(batch.adapterRows.empty()) batch.adapterRows=std::move(rows);
+    else for(auto& index:batch.adapterRows) if(index!=removed) index=rows[index];
+    batch.topologyChanged=true;
+    batch.ready=false;
+    return true;
 }
 const detail::VisualBatchResidual* VisualEvaluationCache::batchResult(std::size_t index,
     const double** jacobians) const {
-    if(!batch_ || !batch_->ready || index>=batch_->inputs.size()) return nullptr;
+    if(!batch_ || !batch_->ready) return nullptr;
+    if(!batch_->adapterRows.empty()) {
+        if(index>=batch_->adapterRows.size()) return nullptr;
+        index=batch_->adapterRows[index];
+    }
+    if(index>=batch_->inputs.size()) return nullptr;
     if(jacobians && !batch_->derivatives) return nullptr;
     const auto* rows=batch_->residuals.data();
     const auto* values=batch_->jacobians.data();
@@ -685,6 +717,13 @@ private:
     const VisualTimedBearing* anchorTime_=nullptr;
     std::optional<VisualTimedObserver> observerTime_;
 };
+}
+bool bindWindowVisualBatch(const ::ceres::CostFunction& cost,const std::vector<const double*>& parameters,
+    VisualEvaluationCache& cache,unsigned derivativeMask) {
+    const auto* sphere=dynamic_cast<const CacheableSphereCost*>(&cost);
+    detail::VisualBatchInput input;
+    return sphere && parameters.size()==cost.parameter_block_sizes().size() &&
+        sphere->packBatch(input,derivativeMask) && cache.bindBatch(input,parameters)!=std::size_t(-1);
 }
 std::unique_ptr<::ceres::CostFunction> cacheWindowVisualCost(const ::ceres::CostFunction& cost,
     const std::vector<const double*>& parameters,VisualEvaluationCache& cache,bool cachePairs,

@@ -181,13 +181,16 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
     datasetReader.setImuCallback([&](const cgmli::Time& t,const Eigen::Vector3d& acceleration,const Eigen::Vector3d& gyro) {
         return estimator.addImuMeasurement(t,acceleration,gyro);
     });
+
     datasetReader.setImagesCallback([&](const cgmli::Time& t,const std::map<size_t,cv::Mat>& images,const std::map<size_t,cgmli::Time>& originalTimes) {
         return estimator.addImagesWithTimestamps(t,images,originalTimes);
     });
+
     datasetReader.setLidarCallback([&](LidarScan&& scan) {
         ++lidarScans;
         return !readerOptions.decodeLidarPoints || estimator.addLidarScan(scan.timestampNs,std::move(scan.points));
     });
+
     LOG(INFO) << "[App] Hilti replay; slam_mode="<<cgmli::slamModeName(parameters.mode);
     bool cancelled=false;
 
@@ -221,10 +224,22 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
             } else idleAtEof=0;
             if(!processed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if(!cancelled && estimator.awaitingReinitialization())
+            throw std::runtime_error("End of input during stationary reinitialization");
     } catch(...) {
         // Release blocking input callbacks before joining the dataset worker.
-        datasetReader.requestStop(); estimator.stopThreading(); datasetReader.stopStreaming(); throw;
+        datasetReader.requestStop(); estimator.stopThreading(); datasetReader.stopStreaming();
+        if((estimator.hasFatalError() || estimator.awaitingReinitialization()) && publications.load()>0) {
+            try {
+                estimator.setFinalTrajectoryCsvFile((output/"trajectory_partial.csv").u8string());
+                estimator.writeFinalTrajectoryCsv();
+            } catch(const std::exception& e) {
+                LOG(ERROR)<<"[App] Partial trajectory export failed: "<<e.what();
+            }
+        }
+        throw;
     }
+
     datasetReader.requestStop(); estimator.stopThreading(); datasetReader.stopStreaming();
     datasetReader.rethrowIfFailed();
 
@@ -250,7 +265,7 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
 template <class Replay>
 // 统一处理 headless/桌面显示：有窗口时 UI 主循环与回放线程分工，
 // 异常先跨线程保存，退出时 join 后再在调用方重抛。
-int runReplay(const fs::path& config,bool headless,bool forceViewer,Replay replayInput) {
+int runReplay(const fs::path& config,bool headless,bool forceViewer,bool offscreen,Replay replayInput) {
     cgmli::ViParameters parameters{};
     cgmli::ViParametersReader reader(config.u8string());
     if(!reader.getParameters(parameters)) throw std::runtime_error("Cannot read estimator configuration");
@@ -268,22 +283,32 @@ int runReplay(const fs::path& config,bool headless,bool forceViewer,Replay repla
 #ifndef CGMLI_ENABLE_SLAMVIZ
     throw std::runtime_error("Desktop display needs a SlamViz-enabled build. Use --headless to replay without a window.");
 #else
-    auto viewer=std::make_shared<cgmli::SlamVizVisualizationOutput>(parameters);
+    auto viewer=std::make_shared<cgmli::SlamVizVisualizationOutput>(parameters,!offscreen);
+    std::atomic<bool> replayDone{false};
     std::atomic<bool> stop{false};
     std::exception_ptr replayError;
     int exitCode=0;
     std::thread replay([&] {
         try {
             exitCode=replayInput(parameters,viewer,&stop);
-            if(exitCode) viewer->close();
-            else if(!stop.load()) LOG(INFO)<<"[SlamViz] Replay complete. Close the viewer to exit.";
+            if(!offscreen && exitCode) viewer->close();
+            else if(!offscreen && !stop.load()) LOG(INFO)<<"[SlamViz] Replay complete. Close the viewer to exit.";
         } catch(...) {
             replayError=std::current_exception();
-            viewer->close();
+            if(!offscreen) viewer->close();
         }
+        replayDone=true;
     });
     slamviz::Result result;
     try {
+        // A headless SDK run drains one batch. Keep consuming on the main
+        // thread until replay and its visualization worker have both finished.
+        if(offscreen) {
+            while(!replayDone.load()) {
+                if(viewer->run()!=slamviz::Result::ok) throw std::runtime_error("SlamViz batch failed");
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
         result=viewer->run();
     } catch(...) {
         stop=true;
@@ -321,31 +346,33 @@ int application(int argc,char** argv) {
         }
         if(argc==3 && std::string(argv[1])=="--inspect") return inspect(fs::u8path(argv[2]));
         int first=1;
-        bool csv=false,headless=false,forceViewer=false;
+        bool csv=false,headless=false,forceViewer=false,offscreen=false;
         for(; first<argc; ++first) {
             const std::string arg(argv[first]);
             if(arg=="--headless") headless=true;
             else if(arg=="--slamviz") forceViewer=true;
+            else if(arg=="--slamviz-headless") offscreen=true;
             else if(arg=="--csv") csv=true;
             else break;
         }
-        if(headless && forceViewer) throw std::invalid_argument("Choose either --headless or --slamviz.");
+        if(int(headless)+int(forceViewer)+int(offscreen)>1)
+            throw std::invalid_argument("Choose only one display mode.");
         const int count=argc-first;
         if(count>=2 && fs::u8path(argv[first+1]).extension()==".csv") csv=true;
         if(first>=argc || std::string(argv[first]).rfind("--",0)==0
             || (csv ? count<3 || count>6 : count!=2 && count!=3)) {
-            std::cerr<<"Usage: CGMLI-SLAM [--headless|--slamviz] estimator.yaml dataset_directory [output_directory]\n"
-                <<"       CGMLI-SLAM [--headless|--slamviz] --csv config.yaml images.csv imu.csv|- [trajectory.csv] [map.csv] [orb_vocabulary.yml]\n"
+            std::cerr<<"Usage: CGMLI-SLAM [--headless|--slamviz|--slamviz-headless] estimator.yaml dataset_directory [output_directory]\n"
+                <<"       CGMLI-SLAM [--headless|--slamviz|--slamviz-headless] --csv config.yaml images.csv imu.csv|- [trajectory.csv] [map.csv] [orb_vocabulary.yml]\n"
                 <<"       CGMLI-SLAM --inspect dataset_directory\n";
             return 2;
         }
         const auto config=fs::u8path(argv[first]);
-        if(csv) return runReplay(config,headless,forceViewer,[&](auto& parameters,auto sink,const auto* stop) {
+        if(csv) return runReplay(config,headless,forceViewer || offscreen,offscreen,[&](auto& parameters,auto sink,const auto* stop) {
             return runCsvOffline(count,argv+first,parameters,std::move(sink),stop);
         });
         const auto dataset=fs::u8path(argv[first+1]);
         const auto output=count==3?fs::u8path(argv[first+2]):(fs::is_directory(dataset)?dataset:dataset.parent_path())/"results";
-        return runReplay(config,headless,forceViewer,[&](auto& parameters,auto sink,const auto* stop) {
+        return runReplay(config,headless,forceViewer || offscreen,offscreen,[&](auto& parameters,auto sink,const auto* stop) {
             return runHilti(config,dataset,output,parameters,std::move(sink),stop);
         });
     } catch(const std::exception& error) { LOG(ERROR) << "[App] Failed: " << error.what(); return 1; }

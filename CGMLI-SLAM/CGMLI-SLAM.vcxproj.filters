@@ -47,6 +47,7 @@
       <UniqueIdentifier>{a180033d-5ad3-480b-8c97-900eee9e6122}</UniqueIdentifier>
     </Filter>
     <ClInclude Include="..\src\lidar\HashMapCapacity.hpp" />
+    <ClInclude Include="..\src\lidar\PointPlaneNormals.hpp" />
     <ClInclude Include="..\src\pipeline\RuntimeStationarity.hpp" />
   </ItemGroup>
   <ItemGroup>
@@ -226,6 +227,9 @@
     <ClInclude Include="..\src\pipeline\ThreadedSlam.hpp">
       <Filter>源文件\pipeline</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\pipeline\VisualRecovery.hpp">
+      <Filter>源文件\pipeline</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\frontend\Frontend.hpp">
       <Filter>源文件\frontend</Filter>
     </ClInclude>
@@ -248,6 +252,12 @@
       <Filter>源文件\lidar</Filter>
     </ClInclude>
     <ClInclude Include="..\src\lidar\LidarFrontend.hpp">
+      <Filter>源文件\lidar</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\lidar\StationaryScan.hpp">
+      <Filter>源文件\lidar</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\lidar\PipeMotion.hpp">
       <Filter>源文件\lidar</Filter>
     </ClInclude>
     <ClInclude Include="..\src\lidar\LocalMap.hpp">
@@ -273,6 +283,9 @@
       <Filter>源文件\backend</Filter>
     </ClInclude>
     <ClInclude Include="..\src\backend\BackendProblem.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\IncrementalMotion.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
     <ClCompile Include="..\src\backend\BackendTypes.cpp">

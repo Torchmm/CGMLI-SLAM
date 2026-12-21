@@ -129,6 +129,7 @@ HiltiBinReader::HiltiBinReader(const std::filesystem::path& path,const HiltiTopi
     } else { files_.push_back(path_); fileTopics_.push_back(""); }
     for(const auto& file:files_) {
         inputs_.emplace_back(file,std::ios::binary);
+        cursors_.emplace_back();
         if(!inputs_.back()) fail("cannot open "+file.u8string());
         fileSizes_.push_back(std::filesystem::file_size(file));
     }
@@ -266,8 +267,13 @@ void HiltiBinReader::index() {
 }
 // 按索引 seek 后核对实际头和长度，受互斥保护的 seek/read 不能与另一线程共享文件游标竞争。
 HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
-    const std::lock_guard<std::mutex> lock(inputMutex_);
-    const auto& expected=records_.at(record); auto& input=inputs_.at(expected.fileId); seek(input,expected.offset);
+    const auto& expected=records_.at(record);
+    auto& input=inputs_.at(expected.fileId);
+    auto& cursor=cursors_.at(expected.fileId);
+    std::unique_lock<std::mutex> lock(cursor.mutex);
+    const auto previous=cursor.nextOffset;
+    cursor.nextOffset=0; // A failed read must force a seek on the next call.
+    if(previous!=expected.offset) seek(input,expected.offset);
     std::array<uint8_t,32> bytes; readExact(input,bytes.data(),bytes.size());
     RawRecord result; result.index=header(bytes,expected.offset);
     result.index.fileId=expected.fileId;
@@ -280,7 +286,11 @@ HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
         || item.metadataBytes>remaining || item.payloadBytes>remaining-item.metadataBytes
         || (expected.deferredHeader && expected.recordBytes!=32+uint64_t(item.metadataBytes)+item.payloadBytes)) fail("invalid/changed indexed record size");
     result.index.camera=expected.camera;
-    std::string json(item.metadataBytes,'\0'); readExact(input,json.data(),json.size()); result.metadata=YAML::Load(json);
+    std::string json(item.metadataBytes,'\0'); readExact(input,json.data(),json.size());
+    if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); readExact(input,result.payload.data(),result.payload.size()); }
+    cursor.nextOffset=expected.offset+32+item.metadataBytes+(readPayload?item.payloadBytes:0);
+    lock.unlock();
+    result.metadata=YAML::Load(json);
     if(!result.metadata.IsMap()) fail("record metadata must be a JSON object");
     const auto topic=string(result.metadata,"topic"); const auto type=string(result.metadata,"msgtype");
     string(result.metadata,"frame_id"); integer(result.metadata,"connection_id");
@@ -288,7 +298,6 @@ HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
     const char* expectedType=item.kind==RecordKind::Image?"sensor_msgs/msg/Image":item.kind==RecordKind::CompressedImage?
         "sensor_msgs/msg/CompressedImage":item.kind==RecordKind::Imu?"sensor_msgs/msg/Imu":"sensor_msgs/msg/PointCloud2";
     if(type!=expectedType || (item.kind==RecordKind::Imu && item.payloadBytes!=37*8)) fail("loaded sensor type/size mismatch");
-    if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); readExact(input,result.payload.data(),result.payload.size()); }
     return result;
 }
 // 按原始/压缩记录类型解码图像并统一支持的通道编码；不缩放、不去畸变、不改相机时间。

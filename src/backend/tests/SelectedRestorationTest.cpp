@@ -7,16 +7,23 @@ int main(int argc,char** argv) {
     std::vector<cgmli::debug::ModuleCase> cases;
     cgmli::debug::registerBackendCases(cases);
     cgmli::debug::registerAssociationCases(cases);
+    cgmli::debug::registerPoseCases(cases);
     cgmli::debug::registerPipelineCases(cases);
     const std::set<std::string> selected{
         "vinsKeyframeAnchorsAndSecondNew","vinsDepthMigrationKeepsMatureTrack",
         "vinsMigrationKeepsSurvivingAnchor","vinsMigrationRepeatedAndUnsupported",
         "vinsMigrationSphericalTimingGeometry","vinsMigrationDefersUnsupportedPromotion",
         "vinsMigrationRespectsExplicitDepthConstraints","vinsMigrationRejectsSingularAnchorCandidate",
-        "vinsFrontendKeyframePromotion","optimizedDepthKeepsFrontendDomain",
+        "appendRejectsPreviousImage","vinsFrontendKeyframePromotion","optimizedDepthKeepsFrontendDomain",
         "runtimeImuOnlyStationarity","runtimeStationarityAndMotionGuards",
         "runtimeZuptCorrectsDriftAndSurvivesEviction","runtimeZuptRetainsImuHistory",
-        "okvisAbsoluteRecoveryReplacesImuGate","okvisGoodPredictionSkipsRansac",
+        "absoluteAnalyticRecoveryAndBudgetGuard","pooledRelativeAndLoopFrames","centralScaleAndRotationFallback",
+        "cRecoveryEvidenceAndExpiredBudget","cachedVisualGateMatchesReference",
+        "cAbsoluteRecoveryRespectsImuGate","cHealthyPredictionUsesVisualConsensus",
+        "cRejectsInconsistentImuRecovery","cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost",
+        "failedCommitIsTerminal","unaidedTimeoutStopsPropagation","stationaryReinitializationAfterLoss","stationaryLidarReinitializationAfterLoss",
+        "stagedMapMatchingAndCoverageFallback","incrementalMotionShiftsAndInvalidates","incrementalPriorMatchesCeres","conditionedMotionAndRollback","gateStatisticsMatchSortedReference","guidedBucketsMatchDenseMask","vinsMigrationReportsRebuiltNis",
+        "automaticEvictionKeepsImuChain","disconnectedImuTailRequiresAnchor","windowImuMedianRejectsBeforeCommit",
         "okvisProjectionSearchIncludesImageBorder","okvisNewestStateRefinementIsPrivate",
         "nonImuBootstrapConsumesRelativePose","okvisBackendKeepsChosenSupportPolicy"
     };

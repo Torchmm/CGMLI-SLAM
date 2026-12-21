@@ -6,17 +6,23 @@
  * T_AB 表示 B 到 A；后端使用 Body B，外部 State 主要使用 IMU S，转换见 StateOutput。
  * 本文件的异常、重试、回滚与队列关闭是算法时序的一部分，阅读时不要只跟踪数值求解。
  */
+#include <future>
 #include <pipeline/ThreadedSlam.hpp>
+#include <pipeline/VisualRecovery.hpp>
+#include <lidar/StationaryScan.hpp>
+#include <lidar/PipeMotion.hpp>
 #include <backend/BackendFactors.hpp>
 #include <backend/FrameStore.hpp>
 #include <backend/GravityDirection.hpp>
 #include <backend/MarginalizationPrior.hpp>
 #include <ceres/loss_function.h>
 #include <fstream>
+#include <utility>
 #include <factor/BodyImuFactor.hpp>
 #include <factor/ImuError.hpp>
 #include <Eigen/Eigenvalues>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/features2d.hpp>
 #include <glog/logging.h>
 #include <algorithm>
 #include <cmath>
@@ -91,7 +97,7 @@ namespace cgmli {
     void ThreadedSlam::setFatalError(std::string text) {
         std::lock_guard<std::mutex> lock(errorMutex_);
         if (faulted_) return;
-        error_=std::move(text); faulted_=true; LOG(ERROR)<<"[VIO] Terminal input fault: "<<error_;
+        error_=std::move(text); faulted_=true; LOG(ERROR)<<"[VIO] Terminal segment fault: "<<error_;
     }
     std::string ThreadedSlam::lastError() const 
     { 
@@ -100,6 +106,33 @@ namespace cgmli {
     }
 
 
+    static bool positiveFinite(double value) { return std::isfinite(value) && value>0; }
+    // Rebuild only configuration-derived blocks. No estimated calibration,
+    // gravity, visual anchors or frozen prior crosses an unobservable gap.
+    void ThreadedSlam::configureRig() {
+        const auto& imu=parameters_.imu;
+        const auto& calibration=parameters_.camera.online_calibration;
+        std::string error;
+        // 把 IMU 相机标定转换为后端 Body 参数与固定 rig 基线；只有参考 rig 是共享优化块。
+        if (!estimator_.initializeRig(parameters_.nCameraSystem, parameters_.lidar ? parameters_.lidar->T_SL : kinematics::Transformation(),
+            error, calibration.td_camera_initial_s, parameters_.lidar ? parameters_.lidar->td_lidar_s : 0, imu.T_BS)) throw Exception(error);
+        // 重力是固定模长的方向变量，从 +Z 参考开始并带方向先验；不是额外三个任意加速度偏置。
+        if(imu.estimate_gravity_direction && !estimator_.initializeGravityDirection(
+            Eigen::Vector3d::UnitZ(),imu.sigma_gravity_direction_rad,error)) throw Exception(error);
+        if (calibration.estimate_td_camera && !estimator_.setCameraTimeOffsetBounds(
+            calibration.td_camera_initial_s - calibration.max_td_change_s,
+            calibration.td_camera_initial_s + calibration.max_td_change_s, error)) throw Exception(error);
+        if(usesLidar(parameters_.mode)) {
+            const auto& cfg=parameters_.lidar->online_calibration;
+            const auto initial=parameters_.lidar->td_lidar_s;
+            if(cfg.enabled() && (!positiveFinite(cfg.sigma_rotation_rad) || !positiveFinite(cfg.sigma_translation_m)
+                || !positiveFinite(cfg.sigma_td_lidar_s))) throw Exception("Invalid LiDAR online calibration prior");
+            if(cfg.estimate_td_lidar && (!positiveFinite(cfg.max_td_deviation_s) || cfg.max_td_deviation_s>overlap
+                || std::abs(initial)+cfg.max_td_deviation_s>1
+                || !estimator_.setLidarTimeOffsetBounds(initial-cfg.max_td_deviation_s,initial+cfg.max_td_deviation_s,error)))
+                throw Exception("Invalid LiDAR clock calibration bounds: "+error);
+        }
+    }
     // 把参数转成后端选项、相机/IMU/LiDAR 模型和线程资源。先校验单位/范围与模式组合，
     // 再初始化标定/重力、预热 ORB，最后启动发布和可视化消费者；此时尚无接受轨迹。
     void ThreadedSlam::initialize() {
@@ -129,6 +162,9 @@ namespace cgmli {
             <<" visual_motion_limit_px="<<imu.zupt.maximum_pixel_motion<<" velocity_sigma_mps="<<imu.zupt.velocity_sigma_mps;
         const auto& health = parameters_.estimator;
         if (health.backend_max_retries<0 || health.backend_max_retries>10
+            || !std::isfinite(health.reinitialization_timeout_s) || health.reinitialization_timeout_s<0
+            || !std::isfinite(health.max_unaided_seconds) || health.max_unaided_seconds<0
+            || !std::isfinite(health.max_window_imu_median_nis) || health.max_window_imu_median_nis<0
             || !std::isfinite(health.visual_nis_threshold) || health.visual_nis_threshold<=0
             || !std::isfinite(health.max_visual_imu_rotation_error) || health.max_visual_imu_rotation_error<=0 || health.max_visual_imu_rotation_error>=3.141592653589793
             || !std::isfinite(health.max_visual_imu_position_error) || health.max_visual_imu_position_error<=0
@@ -147,7 +183,6 @@ namespace cgmli {
             && (parameters_.estimator.full_graph_iterations < 1 || parameters_.estimator.full_graph_num_threads < 1))
             throw Exception("Invalid global optimization budget");
         const auto& calibration = parameters_.camera.online_calibration;
-        const auto positiveFinite = [](double value) { return std::isfinite(value) && value > 0; };
         if(imu.estimate_gravity_direction && (!imu.use || !positiveFinite(imu.sigma_gravity_direction_rad)))
             throw Exception("Gravity direction estimation requires IMU and a positive angular prior sigma");
         if ((calibration.do_extrinsics || calibration.estimate_td_camera) && !imu.use)
@@ -168,6 +203,11 @@ namespace cgmli {
                     metricBaseline = metricBaseline || (parameters_.nCameraSystem.T_SC(a)->r() - parameters_.nCameraSystem.T_SC(b)->r()).norm() > 1e-6;
             if (!metricBaseline) throw Exception("Metric visual SLAM requires a nonzero calibrated rig baseline or enabled IMU");
         }
+        if(health.reinitialization_timeout_s>0 && visual) {
+            auto confirmation=imu.zupt;
+            confirmation.require_visual_confirmation=true;
+            if(!pipeline::validRuntimeZupt(confirmation)) throw Exception("Invalid stationary recovery thresholds");
+        }
         // 将配置转换成实际提取器选项；CPU/CUDA 描述子 profile 仍须在各历史帧间保持兼容。
         features::OrbExtractorOptions orbOptions;
         orbOptions.maxFeatures = parameters_.frontend.max_num_keypoints; orbOptions.pyramidLevels = parameters_.frontend.orb_pyramid_levels;
@@ -187,8 +227,6 @@ namespace cgmli {
         if(visual) frontend_->setOrbOptions(orbOptions);
         frontend_pose::Options poseOptions;
         poseOptions.solver.analyticAbsoluteJacobians=parameters_.frontend.pose_analytic_absolute_jacobians;
-        // 当前主路径固定绝对位姿 RANSAC 预算，覆盖结构体中的自适应缺省值。
-        // 因此修改 pose_adaptive_ransac 字段不应被直接理解为这条路径已改变。
         poseOptions.adaptiveAbsoluteBudget=false;
         poseOptions.solver.ransac.max_iterations=50;poseOptions.solver.ransac.min_iterations=50;
         if(visual) frontend_->setPoseSolverOptions(poseOptions);
@@ -198,16 +236,7 @@ namespace cgmli {
             <<" policy=okvis absolute_ransac_max_iterations=50 normal_relative_ransac=0 wide_appearance_recovery=0"
             <<" matching_prediction="<<matchingPredictionName(parameters_.frontend.matching_prediction);
         if(visual) frontend_->setOrbMatchingThreshold(parameters_.frontend.orb_matching_threshold);
-        std::string error;
-        // 把 IMU 相机标定转换为后端 Body 参数与固定 rig 基线；只有参考 rig 是共享优化块。
-        if (!estimator_.initializeRig(parameters_.nCameraSystem, parameters_.lidar ? parameters_.lidar->T_SL : kinematics::Transformation(),
-            error, calibration.td_camera_initial_s, parameters_.lidar ? parameters_.lidar->td_lidar_s : 0, imu.T_BS)) throw Exception(error);
-        // 重力是固定模长的方向变量，从 +Z 参考开始并带方向先验；不是额外三个任意加速度偏置。
-        if(imu.estimate_gravity_direction && !estimator_.initializeGravityDirection(
-            Eigen::Vector3d::UnitZ(),imu.sigma_gravity_direction_rad,error)) throw Exception(error);
-        if (calibration.estimate_td_camera && !estimator_.setCameraTimeOffsetBounds(
-            calibration.td_camera_initial_s - calibration.max_td_change_s,
-            calibration.td_camera_initial_s + calibration.max_td_change_s, error)) throw Exception(error);
+        configureRig();
         if (calibration.do_extrinsics || calibration.estimate_td_camera)
             LOG(INFO) << "[Calibration] online_rig=" << calibration.do_extrinsics
                 << " online_translation=" << (calibration.do_extrinsics && calibration.estimate_camera_rig_translation)
@@ -219,21 +248,14 @@ namespace cgmli {
         if (parameters_.estimator.do_loop_closures || parameters_.estimator.do_final_ba) global_ = std::make_unique<backend::GlobalSlamGraph>(parameters_);
         if (usesLidar(parameters_.mode)) {
             const auto& cfg=parameters_.lidar->online_calibration;
-            const auto initial=parameters_.lidar->td_lidar_s;
-            if(cfg.enabled() && (!positiveFinite(cfg.sigma_rotation_rad) || !positiveFinite(cfg.sigma_translation_m)
-                || !positiveFinite(cfg.sigma_td_lidar_s))) throw Exception("Invalid LiDAR online calibration prior");
-            if(cfg.estimate_td_lidar && (!positiveFinite(cfg.max_td_deviation_s) || cfg.max_td_deviation_s>overlap
-                || std::abs(initial)+cfg.max_td_deviation_s>1
-                || !estimator_.setLidarTimeOffsetBounds(initial-cfg.max_td_deviation_s,initial+cfg.max_td_deviation_s,error)))
-                throw Exception("Invalid LiDAR clock calibration bounds: "+error);
             lidarFrontend_=std::make_unique<lidar::Frontend>(*parameters_.lidar);
             lidarMap_=std::make_unique<lidar::LocalMap>(*parameters_.lidar,imu,
                 visualizationOutput_ && visualizationOutput_->wantsLidarPointClouds());
-            LOG(INFO)<<"[LiDAR] CPU deskew and stable voxel matching; td_lidar_s="<<parameters_.lidar->td_lidar_s
+            LOG(INFO)<<"[LiDAR] Deskew and stable voxel matching; td_lidar_s="<<parameters_.lidar->td_lidar_s
                 <<" ring_capacity="<<parameters_.lidar->point_ring_capacity
                 <<" map_radius_m="<<parameters_.lidar->map_radius_m
                 <<" map_initial_capacity="<<parameters_.lidar->voxel_initial_capacity
-                <<" map_age_expiry=disabled map_node_limit=dynamic"
+                <<" map_age_expiry=disabled map_pool_budget_mib="<<parameters_.lidar->map_pool_budget_mib
                 <<" plane_search_radius_min_m="<<parameters_.lidar->plane_search_radius_min_m
                 <<" plane_search_range_ratio="<<parameters_.lidar->plane_search_range_ratio
                 <<" plane_search_radius_max_m="<<parameters_.lidar->plane_search_radius_max_m
@@ -258,6 +280,8 @@ namespace cgmli {
             << " backend_retries=" << health.backend_max_retries << " image_delay_s=" << parameters_.camera.image_delay
             << " loop_closures=" << parameters_.estimator.do_loop_closures << " final_ba=" << parameters_.estimator.do_final_ba;
         LOG(INFO)<<"[BackendPolicy] max_imu_interval_s="<<options_.maxImuIntervalSeconds
+            <<" reinitialization_timeout_s="<<health.reinitialization_timeout_s
+            <<" max_unaided_s="<<health.max_unaided_seconds<<" max_window_imu_median_nis="<<health.max_window_imu_median_nis
             <<" incremental_imu="<<options_.incrementalImu<<" preserve_oldest_visual_information="<<options_.preserveOldestVisualInformation
             <<" preserve_lidar_information="<<options_.preserveLidarInformation
             <<" dense_schur="<<parameters_.estimator.backend_dense_schur
@@ -459,7 +483,7 @@ namespace cgmli {
         const auto run = [&](size_t c) { try {
             const auto extrinsic = snapshot ? live.at(c) : *parameters_.nCameraSystem.T_SC(c);
             auto cameraPose=state.T_WS*extrinsic;
-            if(parameters_.imu.estimate_gravity_direction) {
+            if(parameters_.imu.estimate_gravity_direction){
                 // ORB's gravity convention is world +Z. Its feature-only pose
                 // must use the same accepted gravity direction as the dynamics.
                 const auto rotation=backend::gravityAlignedRotation(state.gravityDirection);
@@ -589,7 +613,23 @@ namespace cgmli {
         bool keyframe = false;
         // 前端在候选图中处理成熟地图、种子和双目，不直接发布；返回值首先表示关联事务能否完成。
         // 是否 trackingAccepted 还需读取 lastAssociationReport，不能仅凭 associated 判断几何强度。
-        const bool associated = visualMode && frontend_->dataAssociationAndInitialization(candidate, parameters_, frame, false, &keyframe);
+        // Virtual scans end at this image and are anchored strictly in the
+        // preceding accepted window. Visual ingestion can only reseed the new
+        // epoch, so the two read/write sets are disjoint until factor insertion.
+        const auto associate=[&]() {
+            return visualMode && frontend_->dataAssociationAndInitialization(candidate,parameters_,frame,false,&keyframe);
+        };
+        std::future<bool> associationTask;
+        if(lidarMap_ && visualMode && previous) {
+            try { associationTask=std::async(std::launch::async,associate); }
+            catch(const std::system_error&) {} // Serial fallback on thread exhaustion.
+        }
+        const bool prepared=!lidarMap_ || prepareLidar(previous,sensor);
+        const bool associated=associationTask.valid()?associationTask.get():associate();
+        if(!prepared) {
+            if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
+            return false;
+        }
         pendingAssociation_ = visualMode?frontend_->lastAssociationReport():FrontendAssociationReport{};
         if(currentImu && sampleImu) {
             const auto seeded=candidate.window().estimate(state.id);
@@ -617,7 +657,7 @@ namespace cgmli {
             frontend_->resetTrackingState(frontendWasInitialized);
             setError("Visual-only pose rejected; frame dropped without publishing prediction"); return false;
         }
-        if(lidarMap_ && !stageLidar(candidate,previous,sensor)) {
+        if(lidarMap_ && !stageLidar(candidate)) {
             if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
             return false;
         }
@@ -630,7 +670,7 @@ namespace cgmli {
             }
             const auto stationary=pipeline::detectRuntimeStationarity(imuBuffer_,parameters_.imu,state.timestamp,
                 visual?&*visual:nullptr,stationaryVisualHistory_);
-            backend::FactorId zupt=0;
+            backend::FactorId zupt=0,gyroObservation=0;
             if(stationary.stationary) {
                 const auto added=candidate.addFactor(backend::makeVelocityZupt(state.id,
                     Eigen::Matrix3d::Identity()/parameters_.imu.zupt.velocity_sigma_mps));
@@ -639,10 +679,33 @@ namespace cgmli {
                     setError("Cannot stage runtime ZUPT: "+added.message);return false;
                 }
                 zupt=added.id;
+                // Keep bias supervision separate from velocity. Neither a bad
+                // gyro innovation nor rejection of this factor removes ZUPT.
+                if(parameters_.mode==SlamMode::Lvio && previous &&
+                    sensor.v_W.norm()<=3*parameters_.imu.zupt.velocity_sigma_mps) {
+                    const auto observation=pipeline::stationaryGyroBias(imuBuffer_,parameters_.imu,stationary,
+                        previous->timestamp,state.timestamp,sensor.b_g);
+                    if(observation) {
+                        auto ref=candidate.window().graph().blocks.at(backend::BlockKey::speedBias(state.id));
+                        ref.value.segment<3>(3)=observation->mean;
+                        Eigen::Matrix<double,3,9> S=Eigen::Matrix<double,3,9>::Zero();
+                        S.middleCols<3>(3).diagonal().setConstant(1./observation->sigma);
+                        auto factor=backend::makeParameterPrior(ref,S);
+                        factor.epochs={state.id};
+                        factor.nisThreshold=11.344866730144373;
+                        factor.loss=std::make_shared<::ceres::HuberLoss>(1.5);
+                        const auto bias=candidate.addFactor(std::move(factor));
+                        if(!bias.accepted()) {
+                            if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
+                            setError("Cannot stage stationary gyro factor: "+bias.message);return false;
+                        }
+                        gyroObservation=bias.id;
+                    }
+                }
             }
             if(stationary.stationary||state.id.value()%10==0||VLOG_IS_ON(1))
                 LOG(INFO)<<"[ZUPT] frame="<<state.id.value()<<" t_ns="<<state.timestamp.toNSec()
-                    <<" stationary="<<stationary.stationary<<" factor="<<zupt<<" reason="<<stationary.reason
+                    <<" stationary="<<stationary.stationary<<" factor="<<zupt<<" gyro_factor="<<gyroObservation<<" reason="<<stationary.reason
                     <<" imu_duration_s="<<stationary.imu.duration<<" accel_std_mps2="<<stationary.imu.accelStd
                     <<" gyro_std_radps="<<stationary.imu.gyroStd<<" mean_omega_radps="<<stationary.imu.meanAngularSpeed
                     <<" visual_baseline_s="<<stationary.visualBaseline<<" common_tracks="<<stationary.commonTracks
@@ -656,6 +719,7 @@ namespace cgmli {
         stagedCheckpoint_.emplace(std::move(estimator_));
         estimator_ = std::move(candidate); pendingFrame_ = frame; pendingImu_ = imuBuffer_; staged_ = true;
         optimizationAttempts_=0; pendingPrediction_=state;
+        pendingBudget_.conditionOnHistory=false;
         pendingCalibrationRetry_.reset();
         pendingPredictionSeconds_=previous?(state.timestamp-previous->timestamp).toSec():0;
         std::set<LandmarkId> visual;
@@ -671,9 +735,10 @@ namespace cgmli {
 
     // 在当前候选窗口上构建虚拟扫描与点面因子。
     // 观测使用所绑定锚状态和真实点时间；地图是关联参考，只有后验验收后才允许更新地图。
-    bool ThreadedSlam::stageLidar(ViSlamBackend& candidate,const std::optional<backend::StateEstimate>& previous,
-        const State& next) {
-        using backend::SensorHealth;
+    bool ThreadedSlam::prepareLidar(const std::optional<backend::StateEstimate>& previous,const State& next) {
+        // The next visual association is already running. Never query a stale
+        // map, even if this packet contains no LiDAR observations.
+        if(!finishLidarCommit()) return false;
         stagedLidar_.clear();
         const auto calibration=parameters_.lidar->online_calibration.enabled()?std::optional<lidar::Calibration>(lidarCalibration()):std::nullopt;
         if(previous && scheduledLidarAnchor_!=previous->id) {
@@ -681,7 +746,7 @@ namespace cgmli {
             scheduledLidarAnchor_=previous->id;
         }
         for(auto it=lidarIntervals_.begin();it!=lidarIntervals_.end();) {
-            const auto estimate=candidate.window().estimate(it->id);
+            const auto estimate=estimator_.window().estimate(it->id);
             if(!estimate) {
                 ++lidarExpired_;
                 LOG(INFO)<<"[LiDAR][Admission] anchor="<<it->id.value()<<" status=anchor_retired";
@@ -699,8 +764,13 @@ namespace cgmli {
                     const auto sensor=pipeline::sensorState(*estimate,parameters_.imu.T_BS,it->imu,Eigen::Vector3d::Zero());
                     const lidar::Anchor anchor{it->id.value(),it->begin,sensor.T_WS,sensor.v_W,sensor.b_g,sensor.b_a,sensor.gravityDirection};
                     const auto offset=std::llround(parameters_.lidar->td_lidar_s*1e9);
-                    it->prepared=lidarMap_->prepare({anchor,it->end,offset,std::move(*points)},it->imu,*estimate,
-                        calibration?&*calibration:nullptr,captureLidarDebug_);
+                    try {
+                        it->prepared=lidarMap_->prepare({anchor,it->end,offset,std::move(*points)},it->imu,*estimate,
+                            calibration?&*calibration:nullptr,captureLidarDebug_,parameters_.mode==SlamMode::Lvio);
+                    } catch(const std::exception& e) {
+                        setFatalError(std::string("LiDAR map preparation failed: ")+e.what());
+                        return false;
+                    }
                     if(!it->prepared) status=lidar::FrameStatus::MissingImu;
                 }
                 LOG(INFO)<<"[LiDAR][Admission] frame="<<next.id.value()<<" anchor="<<it->id.value()
@@ -711,16 +781,63 @@ namespace cgmli {
                     <<" prepare_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
                 if(!it->prepared) { ++lidarExpired_; it=lidarIntervals_.erase(it); continue; }
             }
+            ++it;
+        }
+        return true;
+    }
+
+    bool ThreadedSlam::stageLidar(ViSlamBackend& candidate) {
+        using backend::SensorHealth;
+        // pendingFrame_ is installed only after this transaction succeeds.
+        const auto current=candidate.window().estimate(candidate.currentStateId());
+        for(auto it=lidarIntervals_.begin();it!=lidarIntervals_.end() && it->prepared;++it) {
+            const auto estimate=candidate.window().estimate(it->id);
+            if(!estimate) return false;
             const auto& prepared=*it->prepared;
             it->factorIds.clear();
             it->factorIds.reserve(prepared.matches.size());
             if(!prepared.matches.empty()) {
-                const auto health=prepared.rank==6?SensorHealth::Valid:SensorHealth::Degraded;
+                const bool weak=parameters_.mode==SlamMode::Lvio && prepared.translation.weak();
+                const auto health=prepared.rank==6 && !weak?SensorHealth::Valid:SensorHealth::Degraded;
+                const auto& vision=pendingAssociation_;
+                const bool sameInterval=current && it->end==current->timestamp;
+                const double confidence=weak && sameInterval ?
+                    vision.translationConfidence(prepared.translation.axis):0.;
+                if(weak && (it->id.value()%30==0 || VLOG_IS_ON(1)))
+                    LOG(INFO)<<"[LiDAR][Directional] anchor="<<it->id.value()<<" lambda_ratio="<<prepared.translation.ratio
+                        <<" weak_axis_W="<<prepared.translation.axis.transpose()<<" vision_confidence="<<confidence;
                 if(!candidate.setHealth(it->id,estimate->visual,health)) return false;
                 // LiDAR can retain a mapping anchor when vision is absent or invalid.
                 if(estimate->visual==SensorHealth::Invalid && lidarMap_->hasMappingSupport(prepared)
                     && !candidate.setKeyframe(it->id,true)) return false;
                 auto loss=std::make_shared<::ceres::HuberLoss>(1.5);
+                if(weak && parameters_.imu.use) {
+                    it->wall=lidar::fitPipeWall(prepared);
+                    auto last=pendingLidarMap_.lower_bound(it->id);
+                    if(it->wall.radius>0 && last!=pendingLidarMap_.begin() && --last!=pendingLidarMap_.begin()) {
+                        const auto older=std::prev(last);
+                        const auto b=candidate.window().estimate(last->first);
+                        const auto a=candidate.window().estimate(older->first);
+                        if(a && b) {
+                            const auto rows=lidar::pipeVelocityRows(prepared,it->wall,*estimate,
+                                last->second,*b,older->second,*a,parameters_.imu.zupt.velocity_sigma_mps);
+                            if(rows) {
+                                auto target=candidate.window().graph().blocks.at(backend::BlockKey::speedBias(it->id));
+                                target.value.head<3>().setZero();
+                                Eigen::Matrix<double,2,9> S=Eigen::Matrix<double,2,9>::Zero();
+                                S.leftCols<3>()=*rows;
+                                auto motion=backend::makeParameterPrior(target,S);
+                                motion.epochs={it->id};
+                                motion.loss=loss;
+                                motion.nisThreshold=9.210340371976184; // chi-square(2), 99%
+                                // Do not count motion assumptions towards map rank or sensor health.
+                                const auto added=candidate.addFactor(std::move(motion));
+                                if(!added.accepted()) { setError(added.message); return false; }
+                                VLOG(1)<<"[LiDAR][Pipe] anchor="<<it->id.value()<<" radius="<<it->wall.radius;
+                            }
+                        }
+                    }
+                }
                 for(const auto& match:prepared.matches) {
                     backend::FactorRecord factor;
                     factor.kind=backend::FactorKind::Lidar; factor.sensorEpoch=it->id;
@@ -731,6 +848,8 @@ namespace cgmli {
                     }
                     if(match.estimateGravity) factor.keys.push_back(backend::BlockKey::gravityDirection());
                     factor.cost=lidar::pointPlaneCost(match); factor.loss=loss;
+                    const double scale=prepared.translation.huberScale(match.normal,confidence);
+                    if(scale<1.5) factor.loss=std::make_shared<::ceres::HuberLoss>(scale);
                     factor.nisThreshold=parameters_.lidar->nis_threshold;
                     const auto added=candidate.addFactor(std::move(factor));
                     if(!added.accepted()) { setError(added.message); return false; }
@@ -738,7 +857,6 @@ namespace cgmli {
                 }
             }
             stagedLidar_.push_back(it->id);
-            ++it;
         }
         return true;
     }
@@ -750,49 +868,44 @@ namespace cgmli {
         const auto calibration=parameters_.lidar->online_calibration.enabled()?std::optional<lidar::Calibration>(lidarCalibration()):std::nullopt;
         const auto* live=calibration?&*calibration:nullptr;
         if(!step.accepted) return;
+        const std::set<backend::FactorId> preRejected(step.solve.lidarPreRejected.begin(),step.solve.lidarPreRejected.end());
+        const std::set<backend::FactorId> postRejected(step.solve.lidarPostRejected.begin(),step.solve.lidarPostRejected.end());
         const auto removeRejected=[&](lidar::PendingMapCommit& p) {
-            for(size_t i=p.factorIds.size();i-->0;) {
+            if(preRejected.empty() && postRejected.empty()) return;
+            size_t kept=0;
+            for(size_t i=0;i<p.factorIds.size();++i) {
                 const auto id=p.factorIds[i];
-                if(std::find(step.solve.lidarPreRejected.begin(),step.solve.lidarPreRejected.end(),id)==step.solve.lidarPreRejected.end()
-                    &&std::find(step.solve.lidarPostRejected.begin(),step.solve.lidarPostRejected.end(),id)==step.solve.lidarPostRejected.end()) continue;
-                p.factorIds.erase(p.factorIds.begin()+i);p.informationRows.erase(p.informationRows.begin()+i);
+                if(preRejected.count(id) || postRejected.count(id)) continue;
+                if(kept!=i) {
+                    p.factorIds[kept]=id;
+                    p.informationRows[kept]=p.informationRows[i];
+                }
+                ++kept;
             }
+            if(kept==p.factorIds.size()) return;
+            p.factorIds.resize(kept);
+            p.informationRows.resize(kept);
             p.survivors=size_t(std::count_if(p.informationRows.begin(),p.informationRows.end(),[](const auto& row) {return row.squaredNorm()>0;}));
             Eigen::Matrix<double,6,6> information=Eigen::Matrix<double,6,6>::Zero();
             for(const auto& row:p.informationRows) information.noalias()+=row*row.transpose();
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eigen(information,Eigen::EigenvaluesOnly);
+            p.translation=lidar::translationSupport(information.topLeftCorner<3,3>());
             p.rank=eigen.info()==Eigen::Success?size_t((eigen.eigenvalues().array()>std::max(1.0,eigen.eigenvalues().maxCoeff()*1e-5)).count()):0;
             if(!p.bootstrap&&p.rank!=6) p.qualityPassed=false;
             if(!p.bootstrap && (p.survivors<16||p.survivors*4<p.admitted*3)) p.qualityPassed=false;
         };
         for(auto& pending:pendingLidarMap_) removeRejected(pending.second);
-        lidarMatchesThisStep_=0; lidarRankThisStep_=0;
+        lidarMatchesThisStep_=0; lidarRankThisStep_=0; lidarSupportedThisStep_=false;
         if(captureLidarDebug_) lidarViewThisStep_=std::make_shared<ViVisualizer::LidarDebugData>();
         for(auto it=lidarIntervals_.begin();it!=lidarIntervals_.end();) {
             if(std::find(stagedLidar_.begin(),stagedLidar_.end(),it->id)==stagedLidar_.end()) { ++it; continue; }
             auto& update=*it->prepared;
             const auto active=estimator_.window().estimate(it->id);
             const auto* final=active?&*active:step.retiredState && step.retiredState->id==it->id?&*step.retiredState:nullptr;
-            if(!update.matches.empty()) {
-                if(final) {
-                    const auto survivors=std::count_if(update.matches.begin(),update.matches.end(),[&](const auto& m) {
-                        const auto r=m.residual(final->T_WB,final->speedBias,live,&final->gravityDirection);
-                        return r*r<=parameters_.lidar->nis_threshold;
-                    });
-                    if(survivors>=16) {
-                        ++lidarFactorUpdates_;
-                        lidarMatchesThisStep_+=size_t(survivors);
-                        lidarRankThisStep_=std::max(lidarRankThisStep_,update.rank);
-                    }
-                }
-            }
             if(lidarViewThisStep_ && update.debug) {
                 auto& view=*lidarViewThisStep_;
                 using Status=ViVisualizer::LidarDebugData::MatchStatus;
                 using SolveUse=ViVisualizer::LidarDebugData::SolveUse;
-                const auto rejected=[](const auto& ids, backend::FactorId id) {
-                    return std::find(ids.begin(),ids.end(),id)!=ids.end();
-                };
                 view.anchor=it->id.value();
                 view.anchorTime=it->begin;
                 std::optional<lidar::Anchor> optimized;
@@ -817,8 +930,8 @@ namespace cgmli {
                     if(!source.matchIndex) match.status=Status::AdmissionRejected;
                     if(source.matchIndex && *source.matchIndex<it->factorIds.size()) {
                         const auto id=it->factorIds[*source.matchIndex];
-                        if(rejected(step.solve.lidarPreRejected,id)) match.solveUse=SolveUse::RejectedBeforeSolve;
-                        else if(rejected(step.solve.lidarPostRejected,id)) match.solveUse=SolveUse::RejectedDuringSolve;
+                        if(preRejected.count(id)) match.solveUse=SolveUse::RejectedBeforeSolve;
+                        else if(postRejected.count(id)) match.solveUse=SolveUse::RejectedDuringSolve;
                         else match.solveUse=SolveUse::Retained;
                     }
                     if(final && source.matchIndex && *source.matchIndex<update.matches.size()) {
@@ -832,10 +945,35 @@ namespace cgmli {
                 }
                 update.debug.reset();
             }
-            if(final && (update.bootstrap || lidarMap_->hasMappingSupport(update))) {
+            if(final && (update.bootstrap || !update.matches.empty())) {
+                // Share post-fit information rows with map admission. A rejected
+                // factor cannot contribute to the rank or reset the watchdog.
+                const bool mapping=update.bootstrap || lidarMap_->hasMappingSupport(update);
                 auto pending=lidarMap_->pending(std::move(update),*final,live);
-                pending.factorIds=std::move(it->factorIds);removeRejected(pending);
-                pendingLidarMap_.emplace(it->id,std::move(pending));
+                pending.wall=it->wall;
+                pending.factorIds=std::move(it->factorIds);
+                removeRejected(pending);
+                if(lidarViewThisStep_ && lidarViewThisStep_->anchor==it->id.value())
+                    lidarViewThisStep_->rank=pending.rank;
+                if(pending.survivors>=16) {
+                    ++lidarFactorUpdates_;
+                    lidarMatchesThisStep_+=pending.survivors;
+                    lidarRankThisStep_=std::max(lidarRankThisStep_,pending.rank);
+                    const bool directionalSupport=parameters_.mode!=SlamMode::Lvio || !pending.translation.weak();
+                    if(pending.rank==6 && directionalSupport) {
+                        lidarSupportedThisStep_=true;
+                        if(!lastLidarSupport_ || it->end>*lastLidarSupport_) lastLidarSupport_=it->end;
+                    }
+                    // Weak full-rank scans can still extend the map with independent
+                    // metric support. Keep the original post-NIS rank and mapping gates.
+                    if(parameters_.mode==SlamMode::Lvio && pending.qualityPassed && step.snapshot &&
+                       it->end==pendingFrame_->timestamp() && pendingAssociation_.metricPose &&
+                       pendingAssociation_.trackingAccepted && pendingVisualLandmarks_>=10 &&
+                       (!directionalSupport || final->lidar==backend::SensorHealth::Degraded))
+                        pending.visualSupport=pendingAssociation_.translationConfidence(pending.translation.axis)>.05 &&
+                            pipeline::trackingCoverage(*pendingFrame_,*step.snapshot)>=.01;
+                }
+                if(mapping) pendingLidarMap_.emplace(it->id,std::move(pending));
             }
             it=lidarIntervals_.erase(it);
         }
@@ -845,25 +983,165 @@ namespace cgmli {
         if(found==pendingLidarMap_.end()) return;
         const auto& update=found->second;
         const bool oldest=step.marginalization->policy==backend::MarginalizationPolicy::MARGIN_OLD;
-        const bool supported=retired.keyframe && retired.lidar==backend::SensorHealth::Valid && update.qualityPassed;
+        const bool independent=retired.lidar==backend::SensorHealth::Valid &&
+            (parameters_.mode!=SlamMode::Lvio || !update.translation.weak());
+        const bool supported=retired.keyframe && retired.lidar!=backend::SensorHealth::Invalid &&
+            (independent || update.visualSupport) && update.qualityPassed;
         if(oldest && (supported || (update.bootstrap && !lidarMap_->ready()))) {
-            const auto changed=lidarMap_->commit(update,retired,live);
-            if(update.bootstrap) {
-                const auto& startup=lidarMap_->bootstrapStatistics();
-                LOG(INFO)<<"[LiDAR][Bootstrap] anchor="<<retired.id.value()<<" duration_s="<<startup.duration
-                    <<" required_s="<<parameters_.lidar->bootstrap_static_duration_s<<" frames="<<startup.frames
-                    <<" full_points="<<startup.points<<" ready="<<lidarMap_->ready()<<" resets="<<startup.resets<<" reason="<<startup.reason;
-            }
-            lidarMapView_.reset();
-            if(changed) ++lidarMapCommits_;
-            LOG(INFO)<<"[LiDAR][MapCommit] anchor="<<retired.id.value()<<" bootstrap="<<update.bootstrap<<" rank="<<update.rank
-                <<" inserted_points="<<changed<<" map_voxels="<<lidarMap_->size()
-                <<" planes="<<lidarMap_->statistics().planes<<" split="<<lidarMap_->statistics().split
-                <<" dropped="<<lidarMap_->statistics().dropped<<" backend="<<(lidarMap_->usesCuda()?"cuda_hash":"cpu_reference");
+            if(parameters_.mode==SlamMode::Lvio && !update.bootstrap) {
+                // Publish the last completed map with this scan. Only the worker
+                // touches the live pool and its display cache until the next join.
+                const bool display=bool(lidarViewThisStep_);
+                const bool points=display && visualizationOutput_->wantsLidarPointClouds();
+                const auto stamp=pendingFrame_->timestamp();
+                if(display) {
+                    lidarViewThisStep_->map=lidarMapView_;
+                    lidarViewThisStep_->mapVoxelCount=lidarMap_->size();
+                }
+                // Only the accepted retired scan escapes this transaction. The
+                // worker never borrows the estimator, the packet or its graph.
+                auto owned=std::make_shared<lidar::PendingMapCommit>(std::move(found->second));
+                const auto insert=[this,owned,retired,calibration,display,points,stamp] {
+                    insertLidar(*owned,retired,calibration?&*calibration:nullptr);
+                    if(display) {
+                        try { refreshLidarMapView(stamp,points); }
+                        catch(const std::exception& e) { LOG(WARNING)<<"[Debug] Map snapshot skipped: "<<e.what(); }
+                    }
+                };
+                try { lidarCommit_=std::async(std::launch::async,insert); }
+                catch(const std::system_error&) { insert(); }
+            } else insertLidar(update,retired,live);
         }
         pendingLidarMap_.erase(found);
     }
 
+    bool ThreadedSlam::finishLidarCommit() {
+        if(!lidarCommit_.valid()) return true;
+        const auto started=std::chrono::steady_clock::now();
+        try {
+            lidarCommit_.get();
+            const double waitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            if(waitMs>20 || VLOG_IS_ON(1)) LOG(INFO)<<"[Timing][MapJoin] wait_ms="<<waitMs;
+            return true;
+        }
+        catch(const std::exception& e) { setFatalError(std::string("LiDAR map insertion failed: ")+e.what()); }
+        catch(...) { setFatalError("Unknown LiDAR map insertion failure"); }
+        return false;
+    }
+
+    void ThreadedSlam::insertLidar(const lidar::PendingMapCommit& update,const backend::StateEstimate& retired,
+                                   const lidar::Calibration* live) {
+        const auto started=std::chrono::steady_clock::now();
+        const auto changed=lidarMap_->commit(update,retired,live);
+        if(update.bootstrap) {
+            const auto& startup=lidarMap_->bootstrapStatistics();
+            LOG(INFO)<<"[LiDAR][Bootstrap] anchor="<<retired.id.value()<<" duration_s="<<startup.duration
+                <<" required_s="<<parameters_.lidar->bootstrap_static_duration_s<<" frames="<<startup.frames
+                <<" full_points="<<startup.points<<" ready="<<lidarMap_->ready()<<" resets="<<startup.resets<<" reason="<<startup.reason;
+        }
+        lidarMapViewDirty_=true;
+        if(changed) ++lidarMapCommits_;
+        LOG(INFO)<<"[LiDAR][MapCommit] anchor="<<retired.id.value()<<" bootstrap="<<update.bootstrap<<" rank="<<update.rank
+            <<" insert_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count()
+            <<" inserted_points="<<changed<<" map_voxels="<<lidarMap_->size()
+            <<" pool_bytes="<<lidarMap_->statistics().poolBytes<<" peak_pool_bytes="<<lidarMap_->statistics().peakPoolBytes
+            <<" pool_capacity="<<lidarMap_->statistics().capacity<<" pressure_events="<<lidarMap_->statistics().pressureEvents
+            <<" skipped_groups="<<lidarMap_->statistics().skippedGroups<<" evicted_nodes="<<lidarMap_->statistics().evictedNodes
+            <<" planes="<<lidarMap_->statistics().planes<<" split="<<lidarMap_->statistics().split
+            <<" dropped="<<lidarMap_->statistics().dropped<<" backend="<<(lidarMap_->usesCuda()?"cuda_hash":"cpu_reference");
+    }
+
+
+    // initializeImu has already checked a fresh stationary interval. A low
+    // IMU variance alone cannot distinguish rest from constant translation.
+    bool ThreadedSlam::recoveryEvidence(const MultiFramePtr& frame) {
+        if(!usesVision(parameters_.mode)) {
+            // An accelerometer cannot distinguish rest from constant velocity.
+            // Compare two raw scans before discarding the previous segment.
+            auto previous=std::exchange(recoveryReference_,frame);
+            if(!previous) return false;
+            lidar::FrameStatus status{};
+            auto scan=lidarFrontend_->take(previous->timestamp(),frame->timestamp(),true,status);
+            if(!scan || status!=lidar::FrameStatus::Deskewed || scan->empty()) {
+                recoveryScanTime_.reset(); recoveryScan_.clear();
+                return false;
+            }
+            if(recoveryScanTime_ && (frame->timestamp()-*recoveryScanTime_).toSec()<parameters_.imu.zupt.duration_s)
+                return false;
+            const bool stationary=recoveryScanTime_ && lidar::stationaryScans(recoveryScan_,*scan);
+            recoveryScanTime_=frame->timestamp();
+            recoveryScan_=std::move(*scan);
+            return stationary;
+        }
+        const auto& cfg=parameters_.imu.zupt;
+        if(frame->numKeypoints()<size_t(cfg.minimum_visual_tracks)) {
+            recoveryReference_.reset();
+            return false;
+        }
+        if(!recoveryReference_) { recoveryReference_=frame; return false; }
+        if((frame->timestamp()-recoveryReference_->timestamp()).toSec()<cfg.duration_s) return false;
+        const auto reference=std::exchange(recoveryReference_,frame);
+        size_t supported=0,active=0,common=0;
+        cv::BFMatcher matcher(cv::NORM_HAMMING,true);
+        for(size_t c=0;c<frame->numFrames();++c) {
+            if(!parameters_.nCameraSystem.cameraType(c).isUsed) continue;
+            ++active;
+            if(frame->descriptors(c).empty() || reference->descriptors(c).empty()) continue;
+            std::vector<cv::DMatch> pairs;
+            matcher.match(reference->descriptors(c),frame->descriptors(c),pairs);
+            size_t good=0,still=0;
+            for(const auto& pair:pairs) {
+                if(pair.distance>parameters_.frontend.orb_matching_threshold) continue;
+                ++good;
+                const auto shift=reference->keypoints(c).at(pair.queryIdx).pt-frame->keypoints(c).at(pair.trainIdx).pt;
+                if(cv::norm(shift)<=cfg.maximum_pixel_motion) ++still;
+            }
+            if(good<size_t(cfg.minimum_tracks_per_camera)) continue;
+            if(double(still)<cfg.minimum_static_fraction*good) return false;
+            common+=good; ++supported;
+        }
+        return supported>=std::min<size_t>(2,active) && common>=size_t(cfg.minimum_visual_tracks);
+    }
+
+    void ThreadedSlam::resetSegment() {
+        if(!finishLidarCommit()) throw Exception("LiDAR commit failed before segment reset");
+        if(staged_ || optimizationThread_.joinable()) throw Exception("Cannot restart an active solve");
+        estimator_=ViSlamBackend(options_);
+        configureRig();
+        if(frontend_) {
+            frontend_->clear();
+            // The first recovered packet has already been extracted. Recreate
+            // the rig's descriptor profile before validating that packet.
+            frontend_->prepareOrb(parameters_.nCameraSystem,parameters_.frontend.parallelise_detection);
+        }
+        if(global_) global_=std::make_unique<backend::GlobalSlamGraph>(parameters_);
+        vocabularyLoaded_=false;
+        if(lidarMap_) {
+            // Free the old CUDA pool before allocating its replacement. The
+            // concurrent scan ring remains in place and is consumed by timestamp.
+            lidarMap_.reset();
+            lidarMap_=std::make_unique<lidar::LocalMap>(*parameters_.lidar,parameters_.imu,
+                visualizationOutput_ && visualizationOutput_->wantsLidarPointClouds());
+        }
+        lastWindowTime_.reset();
+        lidarMapView_.reset(); lidarMapViewTime_.reset(); lidarMapViewDirty_=false; lidarViewThisStep_.reset();
+        lidarIntervals_.clear(); stagedLidar_.clear(); pendingLidarMap_.clear(); scheduledLidarAnchor_=StateId();
+        lidarMatchesThisStep_=lidarRankThisStep_=0; lidarSupportedThisStep_=false;
+        stationaryVisualHistory_.clear(); gyroByFrame_.clear(); imuByFrame_.clear();
+        featureDebugFrames_.clear(); pendingFeatureDebug_.reset();
+        rotationCalibrationUpdates_=timeCalibrationUpdates_=trackingCalibrationUpdates_=0;
+        lidarRotationUpdates_=lidarTranslationUpdates_=lidarTimeUpdates_=0;
+        pendingCalibrationRetry_.reset(); cameraCalibrationPhase_.clear(); lidarCalibrationPhase_.clear();
+        latestTracking_=TrackingState{}; consecutiveLightweightFrames_=0;
+        pendingAssociation_=FrontendAssociationReport();
+        completedSegments_.emplace_back();
+        completedSegments_.back().swap(outputHistory_);
+        localHistory_.clear(); pointHistory_.clear();
+        recoveryBootstrap_=true; recoveryReference_.reset(); lastMotionSupport_.reset();
+        recoveryScanTime_.reset(); recoveryScan_.clear(); lastLidarSupport_.reset();
+        ++segment_; setError({});
+        LOG(INFO)<<"[Recovery] stationary restart segment="<<segment_<<" next_frame="<<preparedFrame_->id();
+    }
 
     // 控制线程的推进状态机，不等同于一次完整同步优化。
     // 顺序为准备输入/IMU预测→提取可重叠→等待上一写事务→重预测→关联插入→启动异步求解。
@@ -892,7 +1170,7 @@ namespace cgmli {
             // transition must finish the first solve before another prediction.
             if (!latestLocal_.id.isInitialised() && !waitForOptimization()) return false;
 
-            if (!preparedFrame_) 
+            if (!preparedFrame_)
             {
                 EpochInput epoch;
                 if (!epochQueue_.getCopyOfFront(&epoch))
@@ -940,10 +1218,15 @@ namespace cgmli {
                     if (packet[c].measurement.originalImageTimestamp)
                         frame->setImageTiming(c,*packet[c].measurement.originalImageTimestamp,packet[c].measurement.imageTimeOffsetNs);
                 }
+                if(recoveryStarted_ && !recoveryBootstrap_ && (time-*recoveryStarted_).toSec()>parameters_.estimator.reinitialization_timeout_s) {
+                    setFatalError("Stationary reinitialization timed out without fresh motion support");
+                    return false;
+                }
                 State prediction{};
                 if (!predict(*frame, prediction))
                 {
                     if (faulted_) return false;
+                    recoveryReference_.reset(); recoveryScanTime_.reset(); recoveryScan_.clear();
                     // Startup can discard old stationary-test samples. Once a
                     // state exists, keep the IMU interval needed from that state.
                     if (!latestLocal_.id.isInitialised())
@@ -981,16 +1264,63 @@ namespace cgmli {
                 if (!predict(*frame, preparedPrediction_)) return false;
                 preparedFromState_ = latestLocal_.id;
             }
+            if(recoveryBootstrap_ && (frame->timestamp()-*recoveryStarted_).toSec()>parameters_.estimator.reinitialization_timeout_s) {
+                preparedFrame_.reset();
+                setFatalError("Stationary reinitialization timed out during geometric bootstrap");
+                return false;
+            }
+            if(recoveryStarted_ && !recoveryBootstrap_) {
+                try {
+                    if(!recoveryEvidence(frame)) {
+                        preparedFrame_.reset();
+                        while(imuBuffer_.size()>2 && imuBuffer_[1].timeStamp<
+                            before(frame->timestamp(),factor::startupImuHistorySeconds(parameters_.imu))) imuBuffer_.pop_front();
+                        return true;
+                    }
+                    resetSegment();
+                } catch(const std::exception& e) {
+                    preparedFrame_.reset();
+                    setFatalError(std::string("Stationary reinitialization failed: ")+e.what());
+                    return false;
+                }
+            }
             if (!vocabularyLoaded_ && !vocabularyPath_.empty())
             {
                 std::string error;
                 if (global_ && !global_->loadVocabulary(vocabularyPath_, frame->descriptorProfile(0), error)) throw Exception(error);
                 vocabularyLoaded_ = true;
             }
+            // Bound both inertial coasting and consecutive rollbacks in sensor time.
+            // Never bridge an unobserved gap by accepting an arbitrarily distant frame.
+            const double limit=parameters_.estimator.max_unaided_seconds;
+            if(parameters_.imu.use && limit>0) {
+                if(!lastMotionSupport_) lastMotionSupport_=frame->timestamp();
+                const auto unaided=(frame->timestamp()-*lastMotionSupport_).toSec();
+                if(unaided>limit) {
+                    preparedFrame_.reset();
+                    if(recoveryBootstrap_) {
+                        setFatalError("Stationary reinitialization could not establish geometric tracking");
+                        return false;
+                    }
+                    if(parameters_.estimator.reinitialization_timeout_s>0) {
+                        // The previous writer is joined. Discard the coasted seed
+                        // and require a new stationary interval entirely after loss.
+                        recoveryStarted_=frame->timestamp();
+                        latestLocal_=State{}; previousLocal_=State{}; extractionSnapshot_.reset();
+                        while(!imuBuffer_.empty() && imuBuffer_.front().timeStamp<*recoveryStarted_) imuBuffer_.pop_front();
+                        LOG(WARNING)<<"[Recovery] waiting for stationary reinitialization segment="<<segment_
+                            <<" frame="<<frame->id()<<" unaided_s="<<unaided;
+                        return true;
+                    }
+                    setFatalError("Motion support timeout at frame "+std::to_string(frame->id())+
+                        " after "+std::to_string(unaided)+" s without a supported pose or zero velocity update");
+                    return false;
+                }
+            }
             const auto stageStarted=std::chrono::steady_clock::now();
             if (!stage(frame, preparedPrediction_)) {
                 preparedFrame_.reset();
-                return true;
+                return !faulted_;
             }
             preparedFrame_.reset();
             const double stageMs=milliseconds(stageStarted);
@@ -1003,6 +1333,7 @@ namespace cgmli {
             // Frontend staging and backend bookkeeping have separate wall timers.
             // timeSeconds 是联合后端的 Ceres 累积额度，不是 processFrame 或整个 stage 的截止时间。
             pendingBudget_.timeSeconds = options_.maxSolverTimeSeconds;
+            pendingBudget_.maxWindowImuMedianNis=parameters_.estimator.max_window_imu_median_nis;
             launchOptimization(); 
             const double totalMs=milliseconds(processStarted);
             if(VLOG_IS_ON(1) || frame->id()%30==0 || totalMs>200)
@@ -1043,14 +1374,24 @@ namespace cgmli {
     // 只有成功才推进 latestLocal_；重试保留本次已 stage 输入，最终失败则恢复插入前窗口。
     bool ThreadedSlam::finishOptimization() {
         if (optimizationError_) {
+            std::string reason;
             try { std::rethrow_exception(optimizationError_); }
-            catch (const std::exception& e) { setError(e.what()); }
-            catch (...) { setError("Unknown optimization exception"); }
+            catch (const std::exception& e) { reason=e.what(); }
+            catch (...) { reason="Unknown optimization exception"; }
             optimizationError_ = nullptr;
+            if(accepted_) {
+                // The solver already advanced. Map updates may be partial and
+                // publishStep may not have installed this state in localHistory_.
+                setFatalError("Post-solve failure at frame "+std::to_string(pendingFrame_->id())+": "+reason);
+                stagedCheckpoint_.reset(); staged_=false; accepted_=false;
+                pendingFrame_.reset(); pendingImu_.clear(); preparedFrame_.reset();
+                return false;
+            }
+            setError(reason);
         }
         if (!accepted_) {
             if (optimizationRetryable_ && optimizationAttempts_<=parameters_.estimator.backend_max_retries) {
-                LOG(WARNING) << "[Backend] Retrying staged frame=" << pendingFrame_->id()
+                LOG_IF(WARNING,!pendingBudget_.conditionOnHistory) << "[Backend] Retrying staged frame=" << pendingFrame_->id()
                     << " completed_attempt=" << optimizationAttempts_ << " retry_limit=" << parameters_.estimator.backend_max_retries;
                 return false;
             }
@@ -1069,9 +1410,18 @@ namespace cgmli {
         const auto it = localHistory_.lower_bound(id); if (it != localHistory_.begin()) previousLocal_ = std::prev(it)->second;
         // 从接受回执推进运动历史，即使当前帧无视觉/后续次新帧被删除也不能遗漏它。
         if(frontend_ && snapshot && !snapshot->states.empty()) {
-            const auto& accepted=snapshot->states.back();frontend_->observeAcceptedPose(accepted.timestamp,accepted.T_WB);
+            const auto& accepted=snapshot->states.back();
+            if(pendingBudget_.conditionOnHistory && snapshot->imuOnly)
+                frontend_->resetTrackingState(frontendWasInitialized_);
+            frontend_->observeAcceptedPose(accepted.timestamp,accepted.T_WB,lastLidarSupport_);
         }
         extractionSnapshot_ = snapshot;
+        if(recoveryBootstrap_ && (lidarSupportedThisStep_ ||
+            (pendingAssociation_.metricPose && pendingAssociation_.trackingAccepted &&
+             latestTracking_.trackingQuality!=TrackingQuality::Lost))) {
+            recoveryBootstrap_=false; recoveryStarted_.reset();
+            LOG(INFO)<<"[Recovery] tracking confirmed segment="<<segment_<<" frame="<<id.value();
+        }
         if(pipeline::runtimeZuptActive(parameters_)) {
             if(parameters_.imu.zupt.require_visual_confirmation&&usesVision(parameters_.mode)) {
                 const auto raw=estimator_.associationFrame(id);
@@ -1082,8 +1432,16 @@ namespace cgmli {
             for(const auto& item:estimator_.window().graph().factors)
                 if(item.second.kind==backend::FactorKind::Zupt&&item.second.participates()
                     &&std::find(item.second.epochs.begin(),item.second.epochs.end(),id)!=item.second.epochs.end())
+                {
+                    // IMU-only ZUPT can coexist with an indefinitely blank image.
+                    // Once lost, it cannot substitute for geometric support in recovery mode.
+                    if((parameters_.estimator.reinitialization_timeout_s==0 ||
+                        (usesVision(parameters_.mode) && parameters_.imu.zupt.require_visual_confirmation)) &&
+                        latestLocal_.v_W.norm()<=3*parameters_.imu.zupt.velocity_sigma_mps)
+                        lastMotionSupport_=latestLocal_.timestamp;
                     LOG(INFO)<<"[ZUPTUpdate] frame="<<id.value()<<" factor="<<item.first
                         <<" speed_after_mps="<<latestLocal_.v_W.norm()<<" velocity_W="<<latestLocal_.v_W.transpose();
+                }
         }
         std::set<StateId> retained; for (const auto& s : snapshot->states) retained.insert(s.id);
         for (auto it = imuByFrame_.begin(); it != imuByFrame_.end();) if (!retained.count(it->first)) it = imuByFrame_.erase(it); else ++it;
@@ -1126,7 +1484,8 @@ namespace cgmli {
     }
     // 应用层后验验收回调。注意两个视觉/惯性检查分支显式要求 !okvisTracking；
     // 读当前路径时必须结合这一条件，不能假定函数里所有检查都对每种前端生效。
-    bool ThreadedSlam::validateSolution(const backend::BackendGraph& graph,std::string& reason) const {
+    bool ThreadedSlam::validateSolution(const backend::BackendGraph& graph,std::string& reason,bool& lostVisualSupport) const {
+        lostVisualSupport=false;
         const StateId id(pendingFrame_->id());
         const auto& speed=graph.blocks.at(backend::BlockKey::speedBias(id)).value;
         if (!pendingAssociation_.okvisTracking && parameters_.imu.use && pendingPredictionSeconds_>0) {
@@ -1144,13 +1503,11 @@ namespace cgmli {
         // Do not apply map-support requirements to legitimate IMU-only or
         // low-parallax bootstrap frames that had no finite visual map at ingestion.
         if (!pendingAssociation_.okvisTracking && pendingAssociation_.trackingAccepted && pendingVisualLandmarks_>=10) {
-            std::set<LandmarkId> surviving;
-            for (const auto& item:graph.factors) {
-                const auto& factor=item.second;
-                if (factor.kind==backend::FactorKind::Visual && factor.sensorEpoch==id && factor.lifecycle==backend::FactorLifecycle::Active)
-                    for (auto key:factor.keys) if(key.kind==backend::BlockKind::Landmark) surviving.insert(LandmarkId(key.id));
+            if(!pipeline::visualSupport(graph,id,false)) {
+                lostVisualSupport=true;
+                reason="Too few independent visual landmarks survived post-solve NIS gating";
+                return false;
             }
-            if(surviving.size()<10) { reason="Too few independent visual landmarks survived post-solve NIS gating"; return false; }
         }
         return true;
     }
@@ -1413,21 +1770,69 @@ namespace cgmli {
             <<" q_BL_xyzw="<<estimate.T_BL.q().coeffs().transpose();
     }
 
+    // When pre-NIS alone leaves too few landmarks, the joint solve cannot
+    // pass validation. An unexpected loss after optimization uses the same
+    // path once, after the transaction has rolled back to the staged graph.
+    bool ThreadedSlam::prepareVisualRetry(bool preflight) {
+        const auto& window=estimator_.window();
+        const auto id=pendingPrediction_.id;
+        if(optimizationAttempts_!=1 || !optimizationRetryable_ || !stagedCheckpoint_ ||
+           parameters_.estimator.backend_max_retries<=0 || parameters_.mode!=SlamMode::Lvio ||
+           !parameters_.imu.use || pendingPredictionSeconds_<=0 || pendingCalibrationRetry_ ||
+           id.value()!=pendingFrame_->id() || lidarIntervals_.size()!=1 || window.size()<2) return false;
+        const auto& scan=lidarIntervals_.front();
+        if(!scan.prepared || scan.prepared->bootstrap || scan.prepared->rank!=6 ||
+           !(scan.end==pendingFrame_->timestamp()) || scan.id!=window.order()[window.size()-2]) return false;
+        const bool fast=parameters_.estimator.enforce_realtime && window.size()>=3 &&
+            lidarSupportedThisStep_ && !scan.prepared->translation.weak() && scan.factorIds.size()>=16;
+        if(preflight && (!fast || pendingAssociation_.okvisTracking || !pendingAssociation_.trackingAccepted ||
+            pendingVisualLandmarks_<10 || pipeline::visualSupport(window.graph(),id,true))) return false;
+        if(fast && !pipeline::completeImuEdge(window.graph(),scan.id,id,scan.begin,scan.end)) return false;
+
+        std::string error;
+        const bool reseeded=estimator_.applyFrontendUpdate(id,pendingPrediction_.T_WB,{},error);
+        if(!fast || !reseeded) return false;
+        const bool useVision=pipeline::visualSupport(window.graph(),id,true);
+        if(!useVision) {
+            // Reconstruct from BEFORE visual ingestion. Dropping only the current
+            // residuals would leak depth promotions, pruning, anchors and ZUPT.
+            optimizationRetryable_=false;
+            auto clean=*stagedCheckpoint_;
+            const auto previous=clean.window().estimate(scan.id);
+            if(!previous || !clean.addStates(*pendingFrame_,pendingPrediction_,pendingImu_,error) ||
+                !clean.addFactor(factor::makeBodyImuRecord(pendingImu_,parameters_.imu,*previous,pendingPrediction_)).accepted() ||
+                !clean.setHealth(id,backend::SensorHealth::Invalid,backend::SensorHealth::Invalid) ||
+                !clean.setKeyframe(id,false)) throw Exception("Cannot restage inertial frame: "+error);
+            pendingAssociation_=FrontendAssociationReport{};
+            pendingVisualLandmarks_=0;
+            pendingFeatureDebug_.reset();
+            stagedLidar_.clear();
+            if(!stageLidar(clean)) throw Exception("Cannot restage LiDAR for visual recovery");
+            estimator_=std::move(clean);
+            optimizationRetryable_=true;
+        }
+        pendingBudget_.conditionOnHistory=true;
+        LOG(INFO)<<"[VisualRetry] frame="<<id.value()<<" preflight="<<preflight<<" without_vision="<<!useVision;
+        return true;
+    }
+
     // 优化工作线程主体：选轻量/完整预算，门控标定，运行联合优化与边缘化。
     // 只有成功 StepReport 才提交 LiDAR 并生成 Publication；失败返回控制线程重试/回滚。
     // Ceres 时间预算不包含本函数的门控、建图、边缘化和输出准备等开销。
     void ThreadedSlam::optimizeAndPublish() {
         try {
             const auto started=std::chrono::steady_clock::now();
-            const bool healthy = optimizationAttempts_ == 1 && latestTracking_.id.isInitialised()
+            const bool visualRetry=pendingBudget_.conditionOnHistory || prepareVisualRetry(true);
+            const bool healthy = !visualRetry && optimizationAttempts_ == 1 && latestTracking_.id.isInitialised()
                 && latestTracking_.trackingQuality == TrackingQuality::Good
                 && pendingAssociation_.trackingAccepted && pendingAssociation_.metricPose
                 && pendingAssociation_.inliers >= 20 && pendingVisualLandmarks_ >= 20;
             auto fullBudget=pendingBudget_;
             fullBudget.skipPreNis=!lidarMap_ && parameters_.estimator.skip_pre_nis_when_tracking_healthy && healthy;
-            fullBudget.allowOnlineSchur=optimizationAttempts_==1;
-            const backend::SolutionValidator quality = [this](const backend::BackendGraph& graph,std::string& reason) {
-                return validateSolution(graph,reason);
+            fullBudget.allowOnlineSchur=!visualRetry && optimizationAttempts_==1;
+            bool lostVisualSupport=false;
+            const backend::SolutionValidator quality = [this,&lostVisualSupport](const backend::BackendGraph& graph,std::string& reason) {
+                return validateSolution(graph,reason,lostVisualSupport);
             };
             CameraCalibrationDecision decision;
             LidarCalibrationDecision lidarDecision;
@@ -1438,6 +1843,42 @@ namespace cgmli {
             const bool canRefineLocally=optimizationAttempts_==1 && latestTracking_.id.isInitialised()
                 && latestTracking_.trackingQuality!=TrackingQuality::Lost
                 && pendingAssociation_.trackingAccepted && pendingAssociation_.metricPose;
+            // A new full-rank scan constrains the previous pose. Between
+            // joint updates solve only for it and the newly propagated state.
+            // Force a joint relinearization well before a new state can retire.
+            bool conditional=false;
+            if(parameters_.mode==SlamMode::Lvio && parameters_.imu.use && parameters_.estimator.enforce_realtime &&
+                healthy && lidarSupportedThisStep_ && window.size()>=6 && window.needsMarginalization() &&
+                consecutiveLightweightFrames_<int(window.size()/3) && lidarIntervals_.size()==1) {
+                const auto& scan=lidarIntervals_.front();
+                if(scan.prepared && scan.prepared->rank==6 && !scan.prepared->translation.weak() && scan.id==window.order()[window.size()-2] &&
+                   !scan.prepared->bootstrap && scan.end==pendingFrame_->timestamp()) {
+                    const auto start=std::chrono::steady_clock::now();
+                    auto local=fullBudget;
+                    local.conditionOnHistory=true;
+                    const auto validate=[&](const backend::BackendGraph& graph,std::string& reason) {
+                        if(!quality(graph,reason)) return false;
+                        if(!pipeline::visualSupport(graph,StateId(pendingFrame_->id()),false)) {
+                            reason="conditional update lost visual support"; return false;
+                        }
+                        // Refitting a changed plane set requires joint optimization.
+                        for(auto id:scan.factorIds) if(!graph.factors.at(id).participates()) {
+                            reason="conditional update lost plane support";return false;
+                        }
+                        return true;
+                    };
+                    const auto policy=parameters_.estimator.lvio_force_margin_old?
+                        std::optional<backend::MarginalizationPolicy>(backend::MarginalizationPolicy::MARGIN_OLD):std::nullopt;
+                    step=estimator_.optimize(policy,{},validate,{},local);
+                    lightweightMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                    conditional=step.accepted;
+                    lightweight=conditional;
+                    accepted_=conditional;
+                    lightweightFallback=!conditional;
+                    LOG(INFO)<<"[MotionUpdate] frame="<<pendingFrame_->id()<<" accepted="<<conditional
+                        <<" elapsed_ms="<<lightweightMs<<" solve_ms="<<step.solve.ceresMs<<" reason="<<step.message;
+                }
+            }
             if(!lidarMap_ && parameters_.estimator.lightweight_non_keyframes && parameters_.imu.use && canRefineLocally
                 && consecutiveLightweightFrames_<parameters_.estimator.max_consecutive_lightweight_frames
                 && window.canOptimizeLatestTwo()) {
@@ -1447,6 +1888,7 @@ namespace cgmli {
                 lightBudget.gateLightweightNewImuNis=parameters_.estimator.lightweight_new_imu_nis_gate;
                 const auto penultimate=window.order()[window.size()-2];
                 step=estimator_.optimize(std::nullopt, {}, {}, {}, lightBudget);
+                accepted_=step.accepted;
                 lightweightMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-lightStarted).count();
                 lightweight=step.accepted;
                 lightweightFallback=!lightweight;
@@ -1459,8 +1901,30 @@ namespace cgmli {
                     <<" new_imu_factor="<<newImu.factor<<" new_imu_nis_pre="<<newImu.before<<" new_imu_nis_post="<<newImu.after
                     <<" imu_nis="<<step.solve.postSolveResiduals[1].maxNis<<" reason="<<step.message;
             }
-            if(lightweight) {
-                ++consecutiveLightweightFrames_;
+            if(visualRetry) {
+                // Freeze structure, calibration and all older states. Use ordinary Ceres for
+                // this one retry, with both endpoint poses and biases free.
+                const auto& scan=lidarIntervals_.front();
+                const auto validateRetry=[&](const backend::BackendGraph& graph,std::string& reason) {
+                    if(!quality(graph,reason)) return false;
+                    if(!pipeline::completeImuEdge(graph,scan.id,pendingPrediction_.id,scan.begin,scan.end)) {
+                        reason="visual retry lost IMU support"; return false;
+                    }
+                    for(auto id:scan.factorIds) if(!graph.factors.at(id).participates()) {
+                        reason="visual retry lost plane support"; return false;
+                    }
+                    return true;
+                };
+                const auto policy=parameters_.estimator.lvio_force_margin_old?
+                    std::optional<backend::MarginalizationPolicy>(backend::MarginalizationPolicy::MARGIN_OLD):std::nullopt;
+                step=estimator_.optimize(policy,{},validateRetry,{},fullBudget);
+                accepted_=lightweight=conditional=step.accepted;
+                lightweightMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                LOG(INFO)<<"[VisualRetry] frame="<<pendingFrame_->id()<<" conditional=1 accepted="<<step.accepted
+                    <<" elapsed_ms="<<lightweightMs<<" solve_ms="<<step.solve.ceresMs<<" reason="<<step.message;
+            }
+            if(visualRetry || lightweight) {
+                if(lightweight) ++consecutiveLightweightFrames_;
                 decision.reason="lightweight_frozen";
             } else {
                 const auto calibrationStarted=std::chrono::steady_clock::now();
@@ -1485,7 +1949,10 @@ namespace cgmli {
                 const bool forceOldest=parameters_.mode==SlamMode::Lvio && parameters_.estimator.lvio_force_margin_old;
                 const auto policy=lidarMap_ && (parameters_.mode==SlamMode::Lio || forceOldest || !lidarMap_->ready() || pendingPenultimate)
                     ? std::optional<backend::MarginalizationPolicy>(backend::MarginalizationPolicy::MARGIN_OLD) : std::nullopt;
+                lostVisualSupport=false; // A rejected conditional step is not the joint verdict.
+                lostVisualSupport=false;
                 step=estimator_.optimize(policy,calibration,quality,{},fullBudget);
+                accepted_=step.accepted;
                 if(step.accepted) consecutiveLightweightFrames_=0;
             }
             pendingCalibrationRetry_.reset();
@@ -1493,7 +1960,7 @@ namespace cgmli {
                 pendingCalibrationRetry_ = calibrationRetryDecision(decision, step.solve.rejectedCalibration);
             if(!lightweight || pendingFrame_->id()%30==0) recordCameraCalibration(decision,step);
             recordLidarCalibration(lidarDecision,step);
-            optimizationRetryable_=step.solve.retryable;
+            optimizationRetryable_=step.solve.retryable && !visualRetry;
             if(step.solve.residualStatisticsValid && (VLOG_IS_ON(1) || !step.accepted || pendingFrame_->id()%30==0)) {
                 const char* kinds[]{"visual","imu","lidar","prior","other"};
                 const char* phases[]{"pre_gate","pre_solve","post_solve"};
@@ -1501,7 +1968,7 @@ namespace cgmli {
                 for(size_t phase=0;phase<3;++phase) for(size_t kind=0;kind<5;++kind) {
                     const auto& s=(*values[phase])[kind]; if(!s.factors) continue;
                     LOG(INFO)<<"[Residual] frame="<<pendingFrame_->id()<<" accepted="<<step.accepted<<" phase="<<phases[phase]
-                         <<" solve_mode="<<(lightweight?"lightweight":"full")
+                         <<" solve_mode="<<(conditional?"motion":lightweight?"lightweight":"full")
                         <<" kind="<<kinds[kind]<<" factors="<<s.factors<<" components="<<s.components
                         <<" white_component_rms="<<s.componentRms()<<" nis_p50="<<s.medianNis<<" nis_p95="<<s.p95Nis
                         <<" nis_max="<<s.maxNis<<" over_gate="<<s.overGate<<" robust_cost="<<s.robustCost<<" worst_factor="<<s.worstFactor;
@@ -1522,7 +1989,7 @@ namespace cgmli {
                 << " extrinsics_unlocked=" << decision.rotation << " elapsed_ms=" << elapsed << " reason=" << step.message;
             if(VLOG_IS_ON(1) || !step.accepted || elapsed>200 || pendingFrame_->id()%30==0)
                 LOG(INFO)<<"[Timing][Solve] frame="<<pendingFrame_->id()<<" accepted="<<step.accepted
-                    <<" solve_mode="<<(lightweight?"lightweight":"full")<<" lightweight_fallback="<<lightweightFallback
+                    <<" solve_mode="<<(conditional?"motion":lightweight?"lightweight":"full")<<" lightweight_fallback="<<lightweightFallback
                     <<" lightweight_ms="<<lightweightMs
                     <<" visual_jacobian="<<(step.solve.analyticVisualJacobians?"analytic":"numerical")
                     <<" refreshed_imu="<<step.solve.refreshedImuFactors
@@ -1555,7 +2022,11 @@ namespace cgmli {
                     <<" termination="<<backend::solveTerminationName(step.solve.termination)
                     <<" unrefitted_outliers="<<step.solve.unrefittedOutliers
                     <<" post_rejected="<<step.solve.postRejected<<" elapsed_ms="<<elapsed;
-            if (!step.accepted) { setError("Backend rejected solve; same staged packet retained: " + step.message); return; }
+            if (!step.accepted) {
+                if(lostVisualSupport && prepareVisualRetry(false)) return;
+                setError("Backend rejected solve; same staged packet retained: " + step.message);
+                return;
+            }
             if(step.solve.termination!=backend::SolveTermination::SolverFinished && (step.solve.unrefittedOutliers || VLOG_IS_ON(1)))
                 LOG(INFO)<<"[Backend][Limited] frame="<<pendingFrame_->id()<<" accepted=1 termination="
                     <<backend::solveTerminationName(step.solve.termination)<<" unrefitted_outliers="<<step.solve.unrefittedOutliers
@@ -1567,9 +2038,15 @@ namespace cgmli {
                     << " NIS_rejected=" << step.solve.preRejected+step.solve.postRejected << " elapsed_ms=" << elapsed;
             if (step.marginalization) {
                 const auto& marginal=*step.marginalization;
+                const auto now=std::chrono::steady_clock::now();
+                const double intervalMs=lastWindowTime_?
+                    std::chrono::duration<double,std::milli>(now-*lastWindowTime_).count():0;
+                lastWindowTime_=now;
                 LOG(INFO) << "[Window] frame=" << pendingFrame_->id() << " policy="
                     << (marginal.policy==backend::MarginalizationPolicy::MARGIN_OLD?"MARGIN_OLD":"MARGIN_SECOND_NEW")
-                    << " removed=" << marginal.removed.value() << " consumed_factors=" << marginal.consumedFactors
+                    << " interval_ms=" << intervalMs << " step_ms=" << elapsed
+                    << " solve_mode=" << (conditional?"motion":lightweight?"lightweight":"full")
+                    << " solve_ms=" << step.solve.ceresMs << " removed=" << marginal.removed.value() << " consumed_factors=" << marginal.consumedFactors
                     << " discarded_lidar_factors=" << marginal.discardedLidarFactors
                     << " eliminated_dim=" << marginal.eliminatedDimension << " retained_dim=" << marginal.retainedDimension
                     << " prior_rank=" << marginal.priorRank << " reanchored=" << marginal.reanchoredLandmarks.size()
@@ -1642,11 +2119,13 @@ namespace cgmli {
                         <<" at_most_two_epochs="<<shortSeeds<<" mean_observed_epochs="<<double(seedEpochSum)/retiredSeedCount;
             }
             const auto publicationStarted=std::chrono::steady_clock::now();
-            accepted_ = true; commitLidar(step); publishStep(step);
+            commitLidar(step);
+            const auto commitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-publicationStarted).count();
+            publishStep(step);
             const double publicationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-publicationStarted).count();
             if(VLOG_IS_ON(1) || elapsed>200 || publicationMs>200 || step.snapshot->revision==1 || step.snapshot->revision%30==0)
                 LOG(INFO)<<"[Timing][Backend] frame="<<pendingFrame_->id()<<" gate_ms="<<step.solve.gatingMs
-                    <<" solve_mode="<<(lightweight?"lightweight":"full")<<" lightweight_fallback="<<lightweightFallback
+                    <<" solve_mode="<<(conditional?"motion":lightweight?"lightweight":"full")<<" lightweight_fallback="<<lightweightFallback
                     <<" pre_nis_skipped="<<step.solve.preNisSkipped<<" pre_nis_ms="<<step.solve.preNisMs
                     <<" post_nis_ms="<<step.solve.postNisMs
                     <<" residual_stats_ms="<<step.solve.residualStatisticsMs
@@ -1664,12 +2143,15 @@ namespace cgmli {
                     <<" marginalize_gpu_schur="<<(step.marginalization && step.marginalization->linearization.gpuSchur)
                     <<" marginalize_gpu_eigen="<<(step.marginalization && step.marginalization->linearization.gpuEigen)
                     <<" marginalize_normal_threads="<<(step.marginalization?step.marginalization->linearization.normalThreads:0)
+                    <<" marginalize_reused_cols="<<(step.marginalization?step.marginalization->linearization.reusedPriorColumns:0)
+                    <<" marginalize_sqrt_schur="<<(step.marginalization && step.marginalization->linearization.squareRootSchur)
                     <<" marginalize_schur_ms="<<(step.marginalization?step.marginalization->schurMs:0)
                     <<" marginalize_prior_ms="<<(step.marginalization?step.marginalization->priorMs:0)
                     <<" marginalize_copy_ms="<<(step.marginalization?step.marginalization->topologyCopyMs:0)
                     <<" marginalize_validate_ms="<<(step.marginalization?step.marginalization->topologyValidationMs:0)
                     <<" marginalize_ms="<<step.marginalizationMs<<" snapshot_ms="<<step.snapshotMs
-                    <<" step_ms="<<elapsed<<" publish_ms="<<publicationMs;
+                    <<" step_ms="<<elapsed<<" publish_ms="<<publicationMs
+                    <<" map_commit_ms="<<commitMs<<" publish_output_ms="<<(publicationMs-commitMs);
         }
         catch (...) { optimizationError_ = std::current_exception(); }
     }
@@ -1677,9 +2159,10 @@ namespace cgmli {
     // 联合估计的重力方向仍是物理状态，输出使用固定估计世界；不逐帧旋转旧轨迹掩盖高度变化。
     void ThreadedSlam::publishStep(const backend::StepReport& step) {
         const auto& snapshot = *step.snapshot; const StateId current(pendingFrame_->id());
+        const ImuMeasurementDeque noSamples;
         const auto convert = [&](const backend::StateEstimate& value) {
             const auto samples = imuByFrame_.find(value.id); const auto gyro = gyroByFrame_.find(value.id);
-            return pipeline::sensorState(value, parameters_.imu.T_BS, samples == imuByFrame_.end() ? ImuMeasurementDeque{} : samples->second,
+            return pipeline::sensorState(value, parameters_.imu.T_BS, samples == imuByFrame_.end() ? noSamples : samples->second,
                 gyro == gyroByFrame_.end() ? Eigen::Vector3d::Zero() : Eigen::Vector3d(gyro->second - value.speedBias.segment<3>(3)));
             };
         const auto remember = [&](const backend::StateEstimate& value) {
@@ -1754,14 +2237,14 @@ namespace cgmli {
             const auto landmark = std::find_if(snapshot.landmarks.begin(), snapshot.landmarks.end(), [&](const auto& p) {return p.metadata.id.value() == point.id; });
             if (landmark != snapshot.landmarks.end()) point.point.head<3>() = global_->correctPoint(StateId(landmark->metadata.anchor.frameId), point.point.head<3>());
         }
-        auto& tracking = publication.tracking; tracking.id = current; tracking.isKeyframe = publication.state.isKeyframe;
-        tracking.isLidarKeyframe = lidarRankThisStep_==6; tracking.recognisedPlace = global_ && global_->lastLoopClosed(); tracking.isFullGraphOptimising = false;
+        auto& tracking = publication.tracking; tracking.segment=segment_; tracking.id = current; tracking.isKeyframe = publication.state.isKeyframe;
+        tracking.isLidarKeyframe = lidarSupportedThisStep_; tracking.recognisedPlace = global_ && global_->lastLoopClosed(); tracking.isFullGraphOptimising = false;
         // 发布质量使用后验成熟 live 观测的网格覆盖；与前端把种子也计入的 quality 是两种口径。
         const double coverage = pipeline::trackingCoverage(*pendingFrame_, snapshot);
         tracking.trackingQuality = !pendingAssociation_.trackingAccepted || coverage < 0.01 ? TrackingQuality::Lost :
             (coverage < 0.3 ? TrackingQuality::Marginal : TrackingQuality::Good);
         if(lidarMatchesThisStep_ && tracking.trackingQuality!=TrackingQuality::Good)
-            tracking.trackingQuality=lidarRankThisStep_==6?TrackingQuality::Good:TrackingQuality::Marginal;
+            tracking.trackingQuality=lidarSupportedThisStep_?TrackingQuality::Good:TrackingQuality::Marginal;
         for (auto it = snapshot.states.rbegin(); it != snapshot.states.rend(); ++it) if (it->keyframe) { tracking.currentKeyframeId = it->id; break; }
         if (snapshot.revision==1 || tracking.trackingQuality!=latestTracking_.trackingQuality) {
             if (tracking.trackingQuality==TrackingQuality::Lost && snapshot.revision>1)
@@ -1779,6 +2262,11 @@ namespace cgmli {
                 << " map_points=" << activeMap->size() << " position_W=" << publication.state.T_WS.r().transpose()
                 << " speed_mps=" << publication.state.v_W.norm();
         if (tracking.recognisedPlace) LOG(INFO) << "[Loop] Verified loop closure applied; frame=" << current.value();
+        const bool visualSupport=pendingAssociation_.metricPose && pendingAssociation_.trackingAccepted && coverage>=0.01;
+        if(visualSupport) lastMotionSupport_=publication.state.timestamp;
+        // Delayed scans support only their actual interval, not the later processing time.
+        else if(lastLidarSupport_ && (!lastMotionSupport_ || *lastMotionSupport_<*lastLidarSupport_))
+            lastMotionSupport_=lastLidarSupport_;
         latestTracking_ = tracking;
         queuePublication(publication);
         try { prepareVisualization(publication, snapshot, step.solve); }
@@ -1791,23 +2279,36 @@ namespace cgmli {
     }
     // 从接受快照与已有特征副本打包绘图数据，避免绘图线程持有优化器内部指针。
     // 调试轨迹/匹配是显示材料，不能反过来成为本轮几何验收依据。
+    void ThreadedSlam::refreshLidarMapView(const Time& stamp,bool points) {
+        if(lidarMapView_ && (!lidarMapViewDirty_ ||
+           (!lidarMapView_->empty() && (stamp-*lidarMapViewTime_).toSec()<0.5))) return;
+        const auto started=std::chrono::steady_clock::now();
+        lidarMapView_=std::make_shared<const std::vector<Eigen::Vector3f>>(
+            points?lidarMap_->mapPoints(150000):lidarMap_->voxelCenters(30000));
+        lidarMapViewTime_=stamp;
+        lidarMapViewDirty_=false;
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        if(ms>20 || VLOG_IS_ON(1)) LOG(INFO)<<"[Timing][MapView] snapshot_ms="<<ms<<" points="<<lidarMapView_->size();
+    }
+
     void ThreadedSlam::prepareVisualization(const Publication& publication, const backend::BackendSnapshot& snapshot,
         const backend::SolveReport& solve) {
         if (!visualizationOutput_) return;
         auto data = std::make_shared<ViVisualizer::VisualizationData>();
         data->acceptedFrame=publication.state.id.value(); data->T_WS=publication.state.T_WS;
         data->timestamp = publication.state.timestamp;
+        data->segment=publication.tracking.segment;
         data->velocityWorld = publication.state.v_W;
         data->gyroBias = publication.state.b_g;
         data->accelBias = publication.state.b_a;
         data->angularVelocitySensor = publication.state.omega_S;
         data->activeMap = publication.points;
         if(lidarViewThisStep_) {
-            if(!lidarMapView_)
-                lidarMapView_=std::make_shared<const std::vector<Eigen::Vector3f>>(
-                    visualizationOutput_->wantsLidarPointClouds()?lidarMap_->mapPoints(150000):lidarMap_->voxelCenters(30000));
-            lidarViewThisStep_->map=lidarMapView_;
-            lidarViewThisStep_->mapVoxelCount=lidarMap_->size();
+            if(!lidarCommit_.valid()) {
+                refreshLidarMapView(publication.state.timestamp,visualizationOutput_->wantsLidarPointClouds());
+                lidarViewThisStep_->map=lidarMapView_;
+                lidarViewThisStep_->mapVoxelCount=lidarMap_->size();
+            }
             if(!lidarViewThisStep_->anchorTime && !snapshot.states.empty())
                 lidarViewThisStep_->origin=snapshot.states.back().T_WB.r();
             data->lidarDebug=std::move(lidarViewThisStep_);
@@ -1888,18 +2389,22 @@ namespace cgmli {
         catch (const std::exception& e) { setError(e.what()); }
         catch (...) { setError("Unknown exception while stopping the pipeline"); }
         if (optimizationThread_.joinable()) optimizationThread_.join();
+        finishLidarCommit();
         shutdown_ = true; epochQueue_.Shutdown(); imuQueue_.Shutdown();
         publicationQueue_.Shutdown(); visualizationQueue_.Shutdown();
         if (publishingThread_.joinable()) publishingThread_.join();
         if (visualizationThread_.joinable()) visualizationThread_.join();
-        if(lidarFrontend_) {
+        if(lidarFrontend_ && lidarMap_) {
             const auto stats=lidarFrontend_->statistics();
             LOG(INFO)<<"[LiDAR][Summary] scans="<<stats.scans<<" factor_updates="<<lidarFactorUpdates_
                 <<" map_commits="<<lidarMapCommits_<<" map_voxels="<<lidarMap_->size()
+                <<" pool_bytes="<<lidarMap_->statistics().poolBytes<<" peak_pool_bytes="<<lidarMap_->statistics().peakPoolBytes
+                <<" pool_capacity="<<lidarMap_->statistics().capacity<<" pressure_events="<<lidarMap_->statistics().pressureEvents
+                <<" skipped_groups="<<lidarMap_->statistics().skippedGroups<<" evicted_nodes="<<lidarMap_->statistics().evictedNodes
                 <<" expired_intervals="<<lidarExpired_<<" pending_intervals="<<lidarIntervals_.size()
                 <<" out_of_order_scans="<<stats.outOfOrderScans<<" late_points="<<stats.latePoints
                 <<" overflow_points="<<stats.overflowPoints;
-            if(parameters_.lidar->online_calibration.enabled()) {
+            if(!faulted_ && parameters_.lidar->online_calibration.enabled()) {
                 const auto estimate=lidarCalibration();
                 LOG(INFO)<<"[LiDAR][CalibrationSummary] rotation_updates="<<lidarRotationUpdates_
                     <<" translation_updates="<<lidarTranslationUpdates_<<" td_updates="<<lidarTimeUpdates_
@@ -1914,8 +2419,17 @@ namespace cgmli {
     }
     // 在停线程后的稳定历史上导出轨迹；这是接受结果的文件表示，不是逐帧预测日志。
     void ThreadedSlam::writeFinalTrajectoryCsv() {
-        stopThreading(); if (!trajectoryFile_.empty() && !pipeline::writeTrajectory(trajectoryFile_,
-            outputHistory_,rpg_)) throw Exception("Trajectory CSV write failed");
+        stopThreading();
+        if(trajectoryFile_.empty()) return;
+        const auto path=std::filesystem::u8path(trajectoryFile_);
+        for(size_t i=0;i<completedSegments_.size();++i) {
+            const auto part=path.parent_path()/std::filesystem::u8path(path.stem().u8string()+".segment-"
+                +std::to_string(i)+path.extension().u8string());
+            if(!pipeline::writeTrajectory(part.u8string(),completedSegments_[i],rpg_))
+                throw Exception("Trajectory segment export failed");
+            LOG(INFO)<<"[Output] Previous segment="<<i<<" path="<<part.u8string();
+        }
+        if(!pipeline::writeTrajectory(trajectoryFile_,outputHistory_,rpg_)) throw Exception("Trajectory CSV write failed");
         if (!trajectoryFile_.empty()) LOG(INFO) << "[Output] Trajectory saved; states=" << outputHistory_.size() << " path=" << trajectoryFile_;
     }
     // 导出接受的视觉地图，包含当前窗口及保留历史；文件写出失败通过返回值交给应用处理。

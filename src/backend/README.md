@@ -76,7 +76,11 @@ Landmark ID 必须严格递增且不复用；一批新地标可从 `nextLandmark
 - `MARGIN_OLD` 删除最老帧；
 - `MARGIN_SECOND_NEW` 删除倒数第二帧，保留最新帧和较早关键帧。
 
-自动策略检查倒数第二帧的关键帧标记：关键帧选 OLD，否则选 SECOND_NEW；也可显式指定。关键帧判断由前端通过视差、运动与健康状态决定。
+自动策略在倒数第二帧为关键帧时选 OLD。非关键帧一般选 SECOND_NEW。如果合并两条可重放的原生 IMU 边会超过 `max_imu_interval_seconds`，则改选 OLD，保留中间状态和短边。显式指定的策略仍然生效。发生先验桥接或保留超长边时，自动策略还检查失去视觉和雷达观测的惯性末段是否连接到已有位姿基准。
+
+`FixedLagBackend::step` 在求解前持有可回滚的完整窗口。在未传入外部换锚钩子时，退出事务复用当前因子表的节点，避免再次复制全部因子。若边缘化或后续校验失败，外层恢复整个检查点。独立调用 `marginalize()` 以及需要对比换锚前后测量的钩子仍使用私有副本。
+
+在线 CUDA Schur 求解按锚帧在 CPU 侧直接累加符合条件的点面因子的正规方程及试探步代价。要求位姿与速度偏置完整自由，重力与雷达标定固定，损失为空或 Huber。其他情形沿用原求解路径。日志 `[OnlineSchur] direct_planes` 表示实际走直接累加的因子数，已包含在 `cpu_factors` 中。
 
 `MARGIN_OLD` 默认启用 `preserveOldestVisualInformation=true`：不主动丢弃最老帧的视觉证据，将出窗状态、出窗锚点的 rho，以及通过实际参与求解的 live 视觉因子关联到它的成熟点 rho 一起 Schur 消去。已消费的 Absorbed 观测只有身份意义，不能触发新 rho 消元；没有参与因子的 TrackingOnly/Pending/Rejected 记录也不触发附加消元。消去 live 相关 rho 可避免仍在优化的地标通过新先验相互耦合。`preserveSchurTrackIds=true` 时，有存活观测的地标保留原 ID，成为仅供外观关联的种子；旧观测连同没有独立 residual 的隐式锚点都标记为 Absorbed。再次成熟必须使用新的未消费观测，不能复用已入 prior 的几何信息。这是消元后保留跟踪身份，不是 rho 的精确换锚运输。
 
@@ -305,6 +309,10 @@ YAML `estimator_parameters.cache_visual_pairs: false` 可关闭 pair cache，同
 
 
 ### 2026-11-05 v12 CPU 求值路径
+
+VINS 深度迁移将三维点投到候选关键帧射线上。此时的逆深度尚未重新优化，旧图内点的初始残差可能较大。迁移记录的 maxRetainedNis 保存新锚下最大的白化残差平方。遇到不可计算的几何或非有限残差时继续尝试其他锚点。有限的新初值进入原有求解与门控流程，避免因单次投影偏差直接淘汰整条轨迹。
+
+单次滑窗求解在多轮 NIS 门控间复用参数指针与统计缓冲。各因子只计算一次鲁棒代价，同时汇总全部行及保留行，按原下标选择中位数和第 95 百分位数。`gateStatisticsMatchSortedReference` 将这些结果与完整排序比较。统计缓冲的生命周期止于本次求解，图发生变化后重新收集活动因子。
 
 NIS 门控使用与 Ceres 相同的 CachedSphereAdapter，在每次门控前按当前图参数显式刷新独立缓存；不使用鲁棒核修正后的残差、不假定最后一个试探点已经接受。保留原门限、求解后检查、refit 和回滚。缓存按状态/相机共享世界旋转、逆旋转和位置偏移，再生成跨帧 pair；geometry 与 quaternion lift 分级准备，支持同一点 residual→Jacobian 的补齐。
 

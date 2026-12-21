@@ -415,6 +415,12 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
   const auto windowNode=file["estimator_parameters"];
   if(!windowNode["max_imu_interval_seconds"].empty())
     parseEntry(windowNode,"max_imu_interval_seconds",viParameters_.estimator.max_imu_interval_seconds);
+  if(!windowNode["max_unaided_seconds"].empty())
+    parseEntry(windowNode,"max_unaided_seconds",viParameters_.estimator.max_unaided_seconds);
+  if(!windowNode["reinitialization_timeout_s"].empty())
+    parseEntry(windowNode,"reinitialization_timeout_s",viParameters_.estimator.reinitialization_timeout_s);
+  if(!windowNode["max_window_imu_median_nis"].empty())
+    parseEntry(windowNode,"max_window_imu_median_nis",viParameters_.estimator.max_window_imu_median_nis);
   if(!windowNode["incremental_imu"].empty()) parseEntry(windowNode,"incremental_imu",viParameters_.estimator.incremental_imu);
   if(!windowNode["preserve_oldest_visual_information"].empty())
     parseEntry(windowNode,"preserve_oldest_visual_information",viParameters_.estimator.preserve_oldest_visual_information);
@@ -432,6 +438,12 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                     "estimator_parameters.backend_visual_batch must be cpu, cuda, hybrid, schur, or audit")
   CGMLI_ASSERT_TRUE(Exception,std::isfinite(viParameters_.estimator.max_imu_interval_seconds)
       && viParameters_.estimator.max_imu_interval_seconds>0,"invalid maximum IMU interval duration")
+  CGMLI_ASSERT_TRUE(Exception,std::isfinite(viParameters_.estimator.max_unaided_seconds)
+      && viParameters_.estimator.max_unaided_seconds>=0,"invalid max_unaided_seconds")
+  CGMLI_ASSERT_TRUE(Exception,std::isfinite(viParameters_.estimator.reinitialization_timeout_s)
+      && viParameters_.estimator.reinitialization_timeout_s>=0,"invalid reinitialization_timeout_s")
+  CGMLI_ASSERT_TRUE(Exception,std::isfinite(viParameters_.estimator.max_window_imu_median_nis)
+      && viParameters_.estimator.max_window_imu_median_nis>=0,"invalid max_window_imu_median_nis")
   CGMLI_ASSERT_TRUE(Exception, windowNode["num_keyframes"].empty() && windowNode["num_imu_frames"].empty(),
                     "Replace obsolete num_keyframes/num_imu_frames with estimator_parameters: window_size (default 10)")
   if(!windowNode["window_size"].empty())
@@ -821,6 +833,11 @@ bool ViParametersReader::getLiDARCalibration(const cv::FileNode& calibrationNode
   if(!voxelCapacity.empty()) {
     if(!voxelCapacity.isInt()||int(voxelCapacity)<16) return false;
     lidarParameters.voxel_initial_capacity=int(voxelCapacity);
+  }
+  const auto poolBudget=calibrationNode["map_pool_budget_mib"];
+  if(!poolBudget.empty()) {
+    if(!poolBudget.isInt()||int(poolBudget)<1) return false;
+    lidarParameters.map_pool_budget_mib=int(poolBudget);
   }
   const auto rangeRatio=calibrationNode["plane_search_range_ratio"];
   if(!rangeRatio.empty()) {

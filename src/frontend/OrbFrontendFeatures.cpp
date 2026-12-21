@@ -172,6 +172,7 @@ bool OrbFrontendFeatures::detectAndDescribe(size_t camera, MultiFrame& frame,
             if(level) cellSizes<<',';
             cellSizes<<options.cellSizeAt(size_t(level));
         }
+
         LOG(INFO)<<"[Timing][Extract] frame="<<frame.id()<<" camera="<<camera<<" cold_ms="<<initializationMs
             <<" backend="<<(timing.usedCuda?"cuda":"cpu")
             <<" device_descriptor_rows="<<(frame.cudaDescriptorRows(camera)?descriptors.rows:0)

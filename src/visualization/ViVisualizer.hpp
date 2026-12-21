@@ -102,6 +102,7 @@ class ViVisualizer {
     bool isKeyframe = false; ///< Is it a keyframe?
     bool recognisedPlace = false; ///< is it a place recognition frame?
     TrackingQuality trackingQuality = TrackingQuality::Good; ///< The tracking quality.
+    uint64_t segment=0; ///< World frame generation of this visualization.
     std::shared_ptr<const FeatureDebugData> featureDebug;
     std::shared_ptr<const LidarDebugData> lidarDebug; ///< Local world frame, before any global correction.
     struct TrajectoryPoint {

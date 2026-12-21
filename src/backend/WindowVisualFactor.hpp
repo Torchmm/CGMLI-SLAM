@@ -60,6 +60,8 @@ public:
     void setBatchMode(VisualBatchMode);
     bool hasBatch() const { return bool(batch_); }
     std::size_t bindBatch(detail::VisualBatchInput,const std::vector<const double*>&);
+    // NIS refits only remove rows. Existing Ceres adapters keep their original indices.
+    bool retainBatchRows(const std::vector<uint8_t>& keep);
     const detail::VisualBatchResidual* batchResult(std::size_t,const double** jacobians) const;
     std::size_t batchFactors() const;
     bool auditDirectNormal(const std::vector<detail::DirectVisualLayout>&,const std::vector<double>& plus,
@@ -106,6 +108,8 @@ private:
     bool ready_=false,derivativesReady_=false;
     std::size_t refreshCount_=0;
 };
+bool bindWindowVisualBatch(const ::ceres::CostFunction&,const std::vector<const double*>&,
+    VisualEvaluationCache&,unsigned derivativeMask);
 std::unique_ptr<::ceres::CostFunction> cacheWindowVisualCost(const ::ceres::CostFunction&,
     const std::vector<const double*>& parameters,VisualEvaluationCache&,bool cachePairs=true,
     bool fixedTime=false,unsigned derivativeMask=~0u);

@@ -7,26 +7,42 @@
  */
 #include "BackendOptimizer.hpp"
 #include "BackendProblem.hpp"
+#include "IncrementalMotion.hpp"
 #include "VisualBatchAudit.hpp"
 #include "GpuRetainedPacking.hpp"
+#ifdef CGMLI_ENABLE_CUDA_ORB
+#include <lidar/PointPlaneNormals.hpp>
+#endif
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/SparseCore>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
+#include <future>
 #include <glog/logging.h>
 #include <thread>
 
 namespace cgmli {
     namespace backend {
 #ifdef CGMLI_ENABLE_CUDA_ORB
+        bool detail::solveSmallSchur(double* upper,double* rhs,int dimension) {
+            // Interpret row-major upper as column-major lower, just like cuSOLVER.
+            Eigen::Map<Eigen::MatrixXd> system(upper,dimension,dimension);
+            Eigen::Map<Eigen::VectorXd> step(rhs,dimension);
+            Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(system);
+            if(llt.info()!=Eigen::Success) return false;
+            llt.solveInPlace(step);
+            return step.allFinite();
+        }
         namespace {
             struct OnlineSchurTiming {
                 double cpuNormalMs=0,gpuLaunchMs=0,gpuStepWaitMs=0,gpuTrialMs=0,cpuTrialMs=0;
-                size_t gpuImu=0,gpuPriors=0,cpuFactors=0;
-                bool resident=false;
+                size_t gpuImu=0,gpuPriors=0,cpuFactors=0,directPlanes=0,reusedPlanes=0,rebuiltPlanes=0,historyHits=0;
+                bool resident=false,hostCholesky=false;
+                int linearizations=0;
             };
             // Only scalar landmarks that appear exclusively in supported visual
             // factors can be eliminated independently. Supported retained
@@ -35,6 +51,7 @@ namespace cgmli {
             // 候选步有独立原值备份，退出前未标记接受则恢复；几何、损失与正规方程一致性检查失败交由上层回退。
             bool solveVisualSchur(BackendGraph& graph,detail::SolveWorkspace& workspace,double huberScale,
                 int maxIterations,int minIterations,int threads,double seconds,bool scoped,
+                lidar::detail::PointPlaneNormals::Snapshot& planeHistory,
                 ::ceres::Solver::Summary& result,OnlineSchurTiming& timing,std::string& reason) {
                 auto& problem=*workspace.problem;
                 auto& cache=workspace.visualCache;
@@ -108,13 +125,25 @@ namespace cgmli {
                 }
                 std::vector<detail::DirectVisualLayout> layout;
                 layout.reserve(cache.batchFactors());
+                int deferredRows=0;
+                lidar::detail::PointPlaneNormals planes;
+                if(!scoped) planes.startIncremental(planeHistory);
+                const auto planeBlock=[&](BlockKey key) -> lidar::detail::PointPlaneNormals::Block {
+                    auto it=variables.find(key);
+                    if(it==variables.end()) return {}; // Constant blocks stay on Ceres.
+                    const auto& v=it->second;
+                    return {v.block->value.data(),v.column,v.width,v.manifold};
+                };
                 for(const auto& entry:workspace.residuals) {
                     const auto& f=graph.factors.at(entry.first);
                     if(f.kind!=FactorKind::Visual) {
                         if(!retainsOnly(f.keys)) { reason="nonvisual factor contains a free landmark"; return false; }
+                        if(f.kind==FactorKind::Lidar && f.keys.size()==2 &&
+                            planes.add(f,planeBlock(f.keys[0]),planeBlock(f.keys[1]))) continue;
                         if(!detail::packGpuRetainedFactor(f,true,packBlock,retainedFactors)) cpuOptions.residual_blocks.push_back(entry.second);
                         continue;
                     }
+                    if(!entry.second) ++deferredRows;
                     if(f.keys.size()>5) { reason="unsupported visual parameter layout"; return false; }
                     detail::DirectVisualLayout row;
                     if(!detail::packGpuVisualLoss(f,true,huberScale,row)) {
@@ -130,7 +159,10 @@ namespace cgmli {
                 }
                 if(layout.size()!=cache.batchFactors()) { reason="visual factor outside CUDA batch"; return false; }
                 timing.gpuImu=retainedFactors.imu.size(); timing.gpuPriors=retainedFactors.priors.size();
-                timing.cpuFactors=cpuOptions.residual_blocks.size();
+                // Direct rows read the accepted/trial host state too. Never enable
+                // a device-resident step merely because the Ceres subset is empty.
+                timing.directPlanes=planes.size();
+                timing.cpuFactors=cpuOptions.residual_blocks.size()+timing.directPlanes;
                 std::vector<detail::GpuVariable> gpuVariables;
                 if(!timing.cpuFactors) for(const auto& entry:variables) {
                     detail::GpuVariable v;
@@ -227,9 +259,17 @@ namespace cgmli {
                                 cpuH=Eigen::MatrixXd(J.transpose()*J);
                                 cpuG=J.transpose()*Eigen::Map<const Eigen::VectorXd>(cpuResiduals.data(),cpuResiduals.size());
                             }
+                        } else if(planes.size()) {
+                            cpuH.setZero(); cpuG.setZero(); cpuCost=0;
+                        }
+                        if(cpuValid && planes.size()) {
+                            const bool first=!planes.reused() && !planes.rebuilt();
+                            cpuValid=planes.accumulate(cpuCost,&cpuH,&cpuG);
+                            if(first) timing.historyHits=planes.reused();
                         }
                         timing.cpuNormalMs+=1000*elapsed(cpuStarted);
                         ++summary.num_jacobian_evaluations;
+                        ++timing.linearizations;
                     }
                     detail::VisualSchurStep step;
                     const auto reduceStarted=std::chrono::steady_clock::now();
@@ -237,6 +277,7 @@ namespace cgmli {
                         timing.cpuFactors?cpuG.data():nullptr,lower,upper,newPoint,step);
                     const double stepSeconds=elapsed(reduceStarted);
                     timing.gpuStepWaitMs+=1000*stepSeconds;
+                    timing.hostCholesky=step.hostCholesky;
                     if(!cpuValid || !reduced) { reason=cpuValid?"CUDA Schur step failed":"retained factor evaluation failed"; return false; }
                     if(newPoint) {
                         const double linearizedCost=step.cost+cpuCost;
@@ -287,7 +328,8 @@ namespace cgmli {
                             const auto cpuStarted=std::chrono::steady_clock::now();
                             timing.gpuTrialMs+=1000*elapsed(costStarted);
                             if(visualValid && (cpuOptions.residual_blocks.empty() ||
-                                problem.Evaluate(cpuOptions,&nonvisual,nullptr,nullptr,nullptr))) {
+                                problem.Evaluate(cpuOptions,&nonvisual,nullptr,nullptr,nullptr)) &&
+                                (!planes.size() || planes.accumulate(nonvisual))) {
                                 nextCost=visual+nonvisual;
                                 if(std::isfinite(nextCost)) gain=(cost-nextCost)/predicted;
                             }
@@ -300,7 +342,7 @@ namespace cgmli {
                     ::ceres::IterationSummary iteration;
                     iteration.iteration=i+1;
                     summary.iterations.push_back(iteration);
-                    if(gain>1e-3) {
+                    if(std::isfinite(gain) && gain>1e-3) {
                         if(timing.resident) gpu->acceptResident();
                         else accepted.swap(candidate);
                         ++acceptedSteps;
@@ -326,14 +368,16 @@ namespace cgmli {
                 }
                 summary.final_cost=cost;
                 summary.num_parameter_blocks=problem.NumParameterBlocks();
-                summary.num_residual_blocks=problem.NumResidualBlocks();
-                summary.num_residuals=problem.NumResiduals();
+                summary.num_residual_blocks=problem.NumResidualBlocks()+deferredRows;
+                summary.num_residuals=problem.NumResiduals()+2*deferredRows;
                 summary.num_effective_parameters=dimension;
                 summary.num_effective_parameters_reduced=dimension;
                 summary.num_successful_steps=acceptedSteps;
                 summary.num_unsuccessful_steps=int(summary.iterations.size())-acceptedSteps;
                 summary.termination_type=converged ? ::ceres::CONVERGENCE : ::ceres::NO_CONVERGENCE;
                 summary.message=timing.resident?"Device-resident CUDA solve":"CUDA solve with host factors";
+                timing.reusedPlanes=planes.reused(); timing.rebuiltPlanes=planes.rebuilt();
+                if(!scoped) planeHistory=planes.history();
                 trial.keep=true;
                 result=std::move(summary);
                 return true;
@@ -402,85 +446,149 @@ namespace cgmli {
         }
         // 统计门控直接评估白化残差，不先经过 Huber/Cauchy；否则异常观测可能被鲁棒衰减掩盖。
         // 并行线程仅记录判定，汇合后按稳定条目顺序改生命周期；无效/非有限评估导致失败而非伪造有限误差。
-        bool BackendOptimizer::statisticalGate(const std::vector<GateEntry>& entries,size_t& rejected,std::string& error,int threads,
-            ResidualStatisticsArray* evaluated,ResidualStatisticsArray* admitted,double* statisticsMs,
-            std::vector<FactorId>* rejectedLidar) const {
-            // Evaluate the sensor's whitened residual directly, before applying Huber/Cauchy.
-            // Otherwise robust attenuation could hide a statistically implausible measurement.
-            // Evaluation failure/nonfinite residual aborts the solve rather than inventing a cost.
-            rejected = 0;
-            int residualSize=0;
-            for(const auto& entry:entries) residualSize=std::max(residualSize,entry.factor->cost->num_residuals());
-            std::vector<uint8_t> decisions(entries.size(),0);
-            std::vector<double> energies(entries.size(),0);
-            std::atomic<size_t> next{0};
+        // Only native, immutable sphere costs are eligible. The sorted snapshot
+        // owns its costs so a newly allocated factor cannot alias a retired one.
+        // Store values in argument order, including inverse range, rig and td.
+        struct BackendOptimizer::GateHistory {
+            std::shared_ptr<const detail::MotionHistory> motion;
+            struct Sample {
+                FactorId id;
+                std::shared_ptr<const ::ceres::CostFunction> cost;
+                size_t begin;
+                double energy;
+            };
+            std::vector<Sample> samples;
+            std::vector<double> values;
+            bool lookup(size_t& index,const FactorRecord& f,const double* const* args,double& energy) const {
+                while(index<samples.size() && samples[index].id<f.id) ++index;
+                if(index==samples.size() || samples[index].id!=f.id || samples[index].cost!=f.cost) return false;
+                const auto& sample=samples[index];
+                const auto* p=values.data()+sample.begin;
+                for(int size:f.cost->parameter_block_sizes()) {
+                    if(std::memcmp(*args++,p,size*sizeof(double))) return false;
+                    p+=size;
+                }
+                energy=sample.energy;
+                return true;
+            }
+            void save(const FactorRecord& f,const double* const* args,double energy) {
+                samples.push_back({f.id,f.cost,values.size(),energy});
+                for(int size:f.cost->parameter_block_sizes()) {
+                    values.insert(values.end(),*args,*args+size);
+                    ++args;
+                }
+            }
+        };
+        struct BackendOptimizer::GateWorkspace {
+            struct Entry {
+                FactorRecord* factor=nullptr;
+                const ::ceres::CostFunction* cost=nullptr;
+                size_t offset=0;
+                double energy=0;
+                uint8_t decision=0;
+                bool invariant=false,evaluated=false,cacheable=false;
+            };
+            std::vector<Entry> entries;
+            // Offsets survive growth during setup. The table and the borrowed
+            // graph buffers are stable until the final post-refit gate returns.
+            std::vector<const double*> parameters;
+            std::vector<Eigen::VectorXd> buffers;
+            int maxResidualSize=0;
+            std::array<std::vector<double>,5> retained,excluded;
+        };
+        bool BackendOptimizer::statisticalGate(GateWorkspace& scratch,size_t& rejected,std::string& error,int threads,
+            ResidualStatisticsArray& evaluated,ResidualStatisticsArray& admitted,double& statisticsMs,
+            std::vector<FactorId>& rejectedLidar) const {
+            auto& entries=scratch.entries;
+            rejected=0;
             const size_t count=entries.size()<128?1:std::min<size_t>(size_t(threads),(entries.size()+31)/32);
-            std::vector<Eigen::VectorXd> buffers; buffers.reserve(count);
-            for(size_t i=0;i<count;++i) buffers.emplace_back(residualSize);
+            if(scratch.buffers.empty()) {
+                scratch.buffers.reserve(count);
+                for(size_t i=0;i<count;++i) scratch.buffers.emplace_back(scratch.maxResidualSize);
+            }
+            std::atomic<size_t> next{0};
             const auto work=[&](size_t workerIndex) {
-                // One buffer per worker, reused across all factors and residual sizes.
-                auto& buffer=buffers[workerIndex];
+                auto& buffer=scratch.buffers[workerIndex];
                 for(;;) {
                     const auto begin=next.fetch_add(32,std::memory_order_relaxed);
                     if(begin>=entries.size()) break;
                     for(size_t i=begin;i<std::min(begin+32,entries.size());++i) {
-                        const auto& entry=entries[i]; const auto& f=*entry.factor;
-                        if(!f.participates()) continue;
-                        const int n=f.cost->num_residuals();
+                        auto& entry=entries[i];
+                        const auto& f=*entry.factor;
+                        // A fixed input can reuse a verified sample or the
+                        // result of a previous gate during this solve.
+                        if(!f.participates() || (entry.invariant && entry.evaluated)) continue;
+                        entry.evaluated=true;
+                        const int n=entry.cost->num_residuals();
                         try {
-                            if(!(entry.evaluationCost?entry.evaluationCost:f.cost.get())->Evaluate(entry.parameters.data(),buffer.data(),nullptr) || !buffer.head(n).allFinite()) decisions[i]=2;
-                            else { energies[i]=buffer.head(n).squaredNorm();
-                                if(!std::isfinite(energies[i])) decisions[i]=2;
-                                else if(energies[i]>f.nisThreshold) decisions[i]=1;
+                            if(!entry.cost->Evaluate(scratch.parameters.data()+entry.offset,buffer.data(),nullptr)
+                                || !buffer.head(n).allFinite()) entry.decision=2;
+                            else {
+                                entry.energy=buffer.head(n).squaredNorm();
+                                entry.decision=!std::isfinite(entry.energy)?2:entry.energy>f.nisThreshold?1:0;
                             }
-                        } catch(...) { decisions[i]=3; }
+                        } catch(...) { entry.decision=3; }
                     }
                 }
             };
-            // Cost objects already have the Ceres concurrent-Evaluate contract.
-            // Workers only read graph values; apply lifecycle changes after joining,
-            // in factor-ID order, so scheduling cannot affect rejection decisions.
-            std::vector<std::thread> workers;
-            try { for(size_t i=1;i<count;++i) workers.emplace_back(work,i); work(0); }
-            catch(...) { for(auto& worker:workers) worker.join(); throw; }
-            for(auto& worker:workers) worker.join();
+            // The MSVC async runtime can reuse its workers. Keep futures local
+            // so outstanding tasks finish before the captured buffers expire.
+            std::vector<std::future<void>> workers;
+            workers.reserve(count-1);
+            for(size_t i=1;i<count;++i) workers.push_back(std::async(std::launch::async,work,i));
+            work(0);
+            for(auto& worker:workers) worker.get();
+
             const auto statisticsStarted=std::chrono::steady_clock::now();
-            if(evaluated) *evaluated={}; if(admitted) *admitted={};
-            std::array<std::vector<double>,5> allEnergies,admittedEnergies;
-            const auto accumulate=[&](ResidualStatisticsArray* target,std::array<std::vector<double>,5>& samples,
-                const FactorRecord& factor,double energy,bool over) {
-                if(!target) return;
-                const size_t category=factor.kind==FactorKind::Visual?0:factor.kind==FactorKind::Imu?1:factor.kind==FactorKind::Lidar?2:4;
-                auto& s=(*target)[category]; ++s.factors; s.components+=factor.cost->num_residuals(); s.squaredNorm+=energy;
-                if(over) ++s.overGate;
-                if(energy>s.maxNis) { s.maxNis=energy; s.worstFactor=factor.id; }
-                double rho[3]{energy,1,0}; if(factor.loss) factor.loss->Evaluate(energy,rho);
-                s.robustCost+=0.5*rho[0]; samples[category].push_back(energy);
-            };
-            for(size_t i=0;i<entries.size();++i) {
-                if(decisions[i]>=2) {
-                    error=decisions[i]==3?"measurement evaluation threw before robust loss":"measurement evaluation failed/nonfinite before robust loss";
+            evaluated={}; admitted={};
+            for(auto& values:scratch.retained) values.clear();
+            for(auto& values:scratch.excluded) values.clear();
+            // Keep factor-ID summation order, including the first maximum on ties.
+            for(const auto& entry:entries) {
+                if(entry.decision>=2) {
+                    error=entry.decision==3?"measurement evaluation threw before robust loss":"measurement evaluation failed/nonfinite before robust loss";
                     return false;
                 }
-                if(!entries[i].factor->participates()) continue;
-                accumulate(evaluated,allEnergies,*entries[i].factor,energies[i],decisions[i]==1);
-                if(!decisions[i]) accumulate(admitted,admittedEnergies,*entries[i].factor,energies[i],false);
-                if(decisions[i]==1) {
-                    auto& f=*entries[i].factor;
+                auto& f=*entry.factor;
+                if(!f.participates()) continue;
+                const size_t category=f.kind==FactorKind::Visual?0:f.kind==FactorKind::Imu?1:f.kind==FactorKind::Lidar?2:4;
+                double rho[3]{entry.energy,1,0};
+                if(f.loss) f.loss->Evaluate(entry.energy,rho);
+                const auto accumulate=[&](ResidualStatistics& s) {
+                    ++s.factors; s.components+=f.cost->num_residuals();
+                    s.squaredNorm+=entry.energy; s.robustCost+=0.5*rho[0];
+                    if(entry.energy>s.maxNis) { s.maxNis=entry.energy; s.worstFactor=f.id; }
+                };
+                accumulate(evaluated[category]);
+                if(entry.decision==1) {
+                    ++evaluated[category].overGate;
+                    scratch.excluded[category].push_back(entry.energy);
                     f.lifecycle=FactorLifecycle::Rejected; f.reason="whitened pre-loss NIS gate"; ++rejected;
-                    if(rejectedLidar && f.kind==FactorKind::Lidar) rejectedLidar->push_back(f.id);
+                    if(f.kind==FactorKind::Lidar) rejectedLidar.push_back(f.id);
+                } else {
+                    accumulate(admitted[category]);
+                    scratch.retained[category].push_back(entry.energy);
                 }
             }
-            const auto quantiles=[](ResidualStatisticsArray* target,std::array<std::vector<double>,5>& samples) {
-                if(!target) return;
-                for(size_t i=0;i<samples.size();++i) if(!samples[i].empty()) {
-                    auto& values=samples[i]; std::sort(values.begin(),values.end());
-                    (*target)[i].medianNis=values[values.size()/2];
-                    (*target)[i].p95Nis=values[size_t(std::ceil(0.95*values.size()))-1];
-                }
+            const auto quantiles=[](ResidualStatistics& stats,std::vector<double>& values) {
+                if(values.empty()) return;
+                auto median=values.begin()+values.size()/2;
+                auto p95=values.begin()+(size_t(std::ceil(0.95*values.size()))-1);
+                std::nth_element(values.begin(),median,values.end());
+                if(p95>median) std::nth_element(median+1,p95,values.end());
+                stats.medianNis=*median; stats.p95Nis=*p95;
             };
-            quantiles(evaluated,allEnergies); quantiles(admitted,admittedEnergies);
-            if(statisticsMs) *statisticsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-statisticsStarted).count();
+            for(size_t i=0;i<evaluated.size();++i) {
+                auto& kept=scratch.retained[i];
+                const auto& removed=scratch.excluded[i];
+                quantiles(admitted[i],kept);
+                if(removed.empty()) evaluated[i]=admitted[i];
+                else {
+                    kept.insert(kept.end(),removed.begin(),removed.end());
+                    quantiles(evaluated[i],kept);
+                }
+            }
+            statisticsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-statisticsStarted).count();
             return true;
         }
         SolveReport BackendOptimizer::optimize(BackendGraph& graph, const SolutionValidator& validator, const SolveBudget& requested) const {
@@ -664,16 +772,53 @@ namespace cgmli {
             const auto timeBlock=graph.blocks.find({BlockKind::CameraTimeOffset,0});
             const bool fixedCameraTime=timeBlock==graph.blocks.end() || timeBlock->second.constant;
             std::vector<std::unique_ptr<::ceres::CostFunction>> gateAdapters;
-            std::vector<GateEntry> gateEntries; gateEntries.reserve(graph.factors.size());
+            GateWorkspace gateScratch;
+            gateScratch.entries.reserve(graph.factors.size());
+            gateScratch.parameters.reserve(4*graph.factors.size());
+            std::vector<const double*> visualParameters;
+            auto nextPlanes=std::atomic_load(&planeHistory_);
+            bool publishPlanes=false;
+            const auto history=requested.conditionOnHistory?std::atomic_load(&gateHistory_):nullptr;
+            std::shared_ptr<const detail::MotionHistory> nextMotion;
+            size_t cursor=0,hitCount=0,visualCount=0,fixedImu=0,fixedLidar=0;
+            bool hasLidar=false;
+            std::vector<const FactorRecord*> active;
+            active.reserve(graph.factors.size());
             for(auto& item:graph.factors) if(item.second.participates()) {
-                GateEntry entry; entry.factor=&item.second; entry.parameters.reserve(item.second.keys.size());
-                for(auto key:item.second.keys) entry.parameters.push_back(graph.blocks.at(key).value.data());
-                if(item.second.kind==FactorKind::Visual) {
-                    auto cost=cacheWindowVisualCost(*item.second.cost,entry.parameters,gateVisualCache,options_.cacheVisualPairs,
-                        fixedCameraTime);
-                    if(cost) { entry.evaluationCost=cost.get(); gateAdapters.push_back(std::move(cost)); }
+                auto& f=item.second;
+                auto& entry=gateScratch.entries.emplace_back();
+                entry.factor=&f; entry.cost=f.cost.get();
+                entry.offset=gateScratch.parameters.size();
+                gateScratch.maxResidualSize=std::max(gateScratch.maxResidualSize,f.cost->num_residuals());
+                entry.invariant=requested.conditionOnHistory;
+                for(auto key:f.keys) {
+                    auto& block=graph.blocks.at(key);
+                    gateScratch.parameters.push_back(block.value.data());
+                    entry.invariant=entry.invariant && block.constant;
                 }
-                gateEntries.push_back(std::move(entry));
+                if(!entry.invariant) active.push_back(&f);
+                hasLidar|=f.kind==FactorKind::Lidar;
+                // A scan is anchored one epoch behind the image. Its rows
+                // usually leave the free system together. Reuse their exact
+                // post-fit NIS only while all inputs are bit-identical.
+                const bool visual=f.kind==FactorKind::Visual;
+                visualCount+=visual;
+                entry.cacheable=f.kind==FactorKind::Lidar || f.kind==FactorKind::Imu;
+                if((visual || entry.cacheable) && entry.invariant && history &&
+                   history->lookup(cursor,f,gateScratch.parameters.data()+entry.offset,entry.energy)) {
+                    entry.evaluated=entry.cacheable=true;
+                    entry.decision=entry.energy>f.nisThreshold?1:0;
+                    hitCount+=visual;
+                    fixedLidar+=f.kind==FactorKind::Lidar;
+                    fixedImu+=f.kind==FactorKind::Imu;
+                    continue;
+                }
+                if(visual) {
+                    visualParameters.assign(gateScratch.parameters.begin()+entry.offset,gateScratch.parameters.end());
+                    auto cost=cacheWindowVisualCost(*f.cost,visualParameters,gateVisualCache,options_.cacheVisualPairs,
+                        fixedCameraTime);
+                    if(cost) { entry.cacheable=true; entry.cost=cost.get(); gateAdapters.push_back(std::move(cost)); }
+                }
             }
             // No block buffers or factor nodes are resized/erased by the optimizer.
             // These borrowed pointers expire before any rollback or caller mutation.
@@ -687,12 +832,12 @@ namespace cgmli {
                 s.maxNis=s.medianNis=s.p95Nis=s.squaredNorm; s.robustCost=0.5*s.squaredNorm; return std::isfinite(s.squaredNorm);
             };
             const auto gate=[&](size_t& rejected,ResidualStatisticsArray& evaluated,double& phaseMs,
-                 std::vector<FactorId>& rejectedLidar,ResidualStatisticsArray* admitted=nullptr) {
+                 std::vector<FactorId>& rejectedLidar,ResidualStatisticsArray& admitted) {
                 const auto beginning=std::chrono::steady_clock::now();
                 // Explicit refresh at graph values: the last Ceres trial need not
                 // be the accepted state. Never reuse loss-corrected residuals.
                 gateVisualCache.PrepareForEvaluation(false,true);
-                const bool valid=statisticalGate(gateEntries,rejected,out.message,numThreads,&evaluated,admitted,&out.residualStatisticsMs,&rejectedLidar);
+                const bool valid=statisticalGate(gateScratch,rejected,out.message,numThreads,evaluated,admitted,out.residualStatisticsMs,rejectedLidar);
                 const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-beginning).count();
                 phaseMs+=elapsed; out.gatingMs+=elapsed;
                 out.gateVisualPrepareMs=gateVisualCache.posePrepareMs+gateVisualCache.cameraPrepareMs
@@ -701,12 +846,14 @@ namespace cgmli {
             };
             out.preNisSkipped=requested.skipPreNis;
             if (!requested.skipPreNis) {
-                if (!gate(out.preRejected,out.preGateResiduals,out.preNisMs,out.lidarPreRejected,&out.preSolveResiduals)) return rollback(out.message);
+                if (!gate(out.preRejected,out.preGateResiduals,out.preNisMs,out.lidarPreRejected,out.preSolveResiduals)) return rollback(out.message);
                 const auto statisticsStarted=std::chrono::steady_clock::now();
                 if(!priorStatistics(out.preGateResiduals)) return rollback("invalid historical prior residual statistics");
                 out.preSolveResiduals[3]=out.preGateResiduals[3]; out.residualStatisticsValid=true;
                 out.residualStatisticsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-statisticsStarted).count();
             }
+            // Only the variable-dependent set enters the solve. Filtering once
+            // avoids rediscovering the frozen subgraph on each build and refit.
             int remaining = maxIterations;
             uint64_t newest=0;
             for(const auto& item:graph.blocks) if(item.first.kind==BlockKind::Pose) newest=std::max(newest,item.first.id);
@@ -737,11 +884,27 @@ namespace cgmli {
                     if(validator && !validator(graph,out.message))
                         return rollback(out.message.empty()?"application quality gate rejected candidate":out.message);
                 } catch(const std::exception& e) { return rollback(std::string("solution validator failed: ")+e.what()); }
+                if(hasLidar && visualCount && !scoped) {
+                    auto next=std::make_shared<GateHistory>();
+                    next->motion=std::move(nextMotion);
+                    next->samples.reserve(gateScratch.entries.size());
+                    next->values.reserve(gateScratch.entries.size()*24);
+                    for(const auto& e:gateScratch.entries) if(e.cacheable && e.evaluated && e.factor->participates())
+                        next->save(*e.factor,gateScratch.parameters.data()+e.offset,e.energy);
+                    if(out.factorProfiled) LOG(INFO)<<"[VisualGate] frame="<<currentFrame.value()
+                        <<" reused="<<hitCount<<" cached_total="<<next->samples.size()<<" variable_factors="<<active.size()
+                        <<" fixed_lidar="<<fixedLidar<<" fixed_imu="<<fixedImu;
+                    std::atomic_store(&gateHistory_,std::shared_ptr<const GateHistory>(std::move(next)));
+                }
+                if(publishPlanes) std::atomic_store(&planeHistory_,std::move(nextPlanes));
                 checkpoint.committed=true; out.accepted=true; out.termination=termination; out.message=message;
                 return out;
             };
             // 每轮使用共享剩余预算，提前留一部分迭代给可能的外点清理后重拟合。
             // timeRemaining 仅扣求解时间；门控、构图、轮间验证耗时另计，不能据此推断整帧实时墙钟。
+#ifdef CGMLI_ENABLE_CUDA_ORB
+            bool nativeRefit=false,deferVisual=false;
+#endif
             for (int pass = 0; pass <= options_.maxOutlierRefits; ++pass) {
                 // Reserve some of the remaining iteration allowance for possible outlier refits.
                 // The initial pass can therefore stop below maxIterations even without outliers.
@@ -760,7 +923,7 @@ namespace cgmli {
                 bool hasResidual = false;
                 {
                     const auto buildStarted=std::chrono::steady_clock::now();
-                    if(!workspace) workspace=std::make_unique<detail::SolveWorkspace>();
+                    if(!workspace) workspace=std::make_unique<detail::SolveWorkspace>(marginalizer_.context_.get());
                     auto& counters=workspace->counters; auto& adapters=workspace->adapters;
                     auto& problem=*workspace->problem;
                     const auto profiled=[&](::ceres::CostFunction* cost,size_t category)->::ceres::CostFunction* {
@@ -771,15 +934,15 @@ namespace cgmli {
                     // Add only used parameters. Do not feed disconnected states to Ceres as unconstrained variables.
                     auto& used=workspace->used;
                     if(!workspace->built) {
-                        const auto batchMode=scoped && options_.visualBatchMode!=VisualBatchMode::Schur?
+                        const auto batchMode=requested.conditionOnHistory || (scoped && options_.visualBatchMode!=VisualBatchMode::Schur)?
                             VisualBatchMode::Reference:options_.visualBatchMode;
                         const bool audit=batchMode==VisualBatchMode::Audit &&
                             (!currentFrame.isInitialised() || currentFrame.value()%30==0);
                          if(batchMode==VisualBatchMode::Cuda || batchMode==VisualBatchMode::Hybrid ||
                              batchMode==VisualBatchMode::Schur || audit)
                             workspace->visualCache.configureBatch(batchMode,visualCudaWorkspace_);
-                        for (const auto& item : graph.factors) if (item.second.participates())
-                            used.insert(item.second.keys.begin(), item.second.keys.end());
+                        for(const auto* f:active) if(f->participates())
+                            used.insert(f->keys.begin(),f->keys.end());
                         if (graph.prior) used.insert(graph.prior->keys().begin(), graph.prior->keys().end());
                         // Schur group zero must be an independent set in EVERY residual,
                         // including the historical prior. Never split/approximate a prior
@@ -794,8 +957,8 @@ namespace cgmli {
                         bool retainedVariable=false;
                         for(auto key:used) retainedVariable=retainedVariable || (!graph.blocks.at(key).constant && !eliminate.count(key));
                         schur=schur && retainedVariable;
-                        for(const auto& item:graph.factors) if(item.second.participates())
-                            schur=schur && independent(item.second.keys);
+                        if(schur) for(const auto* f:active)
+                            if(f->participates() && !independent(f->keys)) { schur=false; break; }
                         out.schurIndependent=schur; out.activeLandmarks=eliminate.size();
                         workspace->schur=schur;
                         if(graph.prior) {
@@ -823,26 +986,38 @@ namespace cgmli {
                             }
                         }
                         std::vector<::ceres::ResidualBlockId> auditedVisual;
-                        for (const auto& item : graph.factors) if (item.second.participates()) {
+#ifdef CGMLI_ENABLE_CUDA_ORB
+                        deferVisual=hasLidar && !scoped && schur && requested.allowOnlineSchur &&
+                            batchMode==VisualBatchMode::Schur;
+#endif
+                        for(const auto* factor:active) if(factor->participates()) {
                             const auto previousBatchSize=audit?workspace->visualCache.batchFactors():0;
-                            const auto kind=item.second.kind;
+                            const auto kind=factor->kind;
                             const size_t category=kind==FactorKind::Visual?0:kind==FactorKind::Imu?1:kind==FactorKind::Lidar?2:4;
-                            ::ceres::CostFunction* evaluated=item.second.cost.get();
+                            ::ceres::CostFunction* evaluated=factor->cost.get();
                             if(kind==FactorKind::Visual) {
                                 std::vector<const double*> parameters;
                                 unsigned derivatives=0;
-                                for(auto key:item.second.keys) {
+                                for(auto key:factor->keys) {
                                     const auto& block=graph.blocks.at(key);
                                     if(!block.constant && parameters.size()<5) derivatives|=1u<<parameters.size();
                                     parameters.push_back(block.value.data());
                                 }
+#ifdef CGMLI_ENABLE_CUDA_ORB
+                                // The native Schur solver consumes the packed rows directly.
+                                // A null handle denotes a visual cost still owned by the graph.
+                                if(deferVisual && bindWindowVisualBatch(*evaluated,parameters,workspace->visualCache,derivatives)) {
+                                    workspace->residuals.emplace_hint(workspace->residuals.end(),factor->id,nullptr);
+                                    continue;
+                                }
+#endif
                                 auto cached=cacheWindowVisualCost(*evaluated,parameters,workspace->visualCache,options_.cacheVisualPairs,
                                     fixedCameraTime,derivatives);
                                 if(cached) { evaluated=cached.get(); adapters.push_back(std::move(cached)); }
                             }
                             auto* measured=profiled(evaluated,category);
-                            const auto residual=detail::addFactor(problem, graph, item.second,measured?measured:evaluated);
-                            workspace->residuals[item.first]=residual;
+                            const auto residual=detail::addFactor(problem, graph, *factor,measured?measured:evaluated);
+                            workspace->residuals[factor->id]=residual;
                             if(audit && workspace->visualCache.batchFactors()>previousBatchSize)
                                 auditedVisual.push_back(residual);
                         }
@@ -879,14 +1054,28 @@ namespace cgmli {
                     } else {
                         // Post-fit NIS only removes measurements; it cannot introduce
                         // a new dependency or break a previously valid Schur ordering.
+#ifdef CGMLI_ENABLE_CUDA_ORB
+                        if(nativeRefit) {
+                            // Both the initial bindings and the direct layout iterate in factor-ID
+                            // order. Keep Ceres handles valid in case the new partition falls back.
+                            std::vector<uint8_t> keep;
+                            keep.reserve(workspace->visualCache.batchFactors());
+                            for(const auto& item:workspace->residuals) {
+                                const auto& f=graph.factors.at(item.first);
+                                if(f.kind==FactorKind::Visual) keep.push_back(f.participates());
+                            }
+                            nativeRefit=workspace->visualCache.retainBatchRows(keep);
+                        }
+#endif
                         for(auto it=workspace->residuals.begin();it!=workspace->residuals.end();) {
                             if(!graph.factors.at(it->first).participates()) {
-                                problem.RemoveResidualBlock(it->second); it=workspace->residuals.erase(it);
+                                if(it->second) problem.RemoveResidualBlock(it->second);
+                                it=workspace->residuals.erase(it);
                             } else ++it;
                         }
                         std::set<BlockKey> stillUsed;
-                        for(const auto& item:graph.factors) if(item.second.participates())
-                            stillUsed.insert(item.second.keys.begin(),item.second.keys.end());
+                        for(const auto* f:active) if(f->participates())
+                            stillUsed.insert(f->keys.begin(),f->keys.end());
                         if(graph.prior) stillUsed.insert(graph.prior->keys().begin(),graph.prior->keys().end());
                         // Removing the last residual of a landmark must not leave an
                         // unused elimination group or an unconstrained Ceres buffer.
@@ -936,7 +1125,16 @@ namespace cgmli {
                         // Prefer an available sparse normal-equation backend. Do not blindly use
                         // a Schur landmark ordering: a historical dense prior can couple several
                         // landmark blocks in one residual, violating Schur's independent-set rule.
-                        if(!scoped && options_.linearSolver==BackendLinearSolver::DenseSchur && options_.preferLandmarkSchur && schur) {
+                        // At startup or after loss of visual support a dense Schur
+                        // request may have no depth variables left to eliminate.
+                        // Bound both dimensions so a tall LiDAR problem stays sparse.
+                        // The residuals, manifold, LM damping and gates are unchanged.
+                        const bool smallJoint=!scoped && options_.linearSolver==BackendLinearSolver::DenseSchur
+                            && out.activeLandmarks==0 && problem.NumParameters()<=192 && problem.NumResiduals()<=512;
+                        if(requested.conditionOnHistory || smallJoint) {
+                            solver.linear_solver_type=::ceres::DENSE_NORMAL_CHOLESKY;
+                            solver.dense_linear_algebra_library_type=::ceres::EIGEN;
+                        } else if(!scoped && options_.linearSolver==BackendLinearSolver::DenseSchur && options_.preferLandmarkSchur && schur) {
                             solver.linear_solver_type=::ceres::DENSE_SCHUR;
                             solver.linear_solver_ordering=std::make_shared<::ceres::ParameterBlockOrdering>();
                             for(auto key:used) if(!graph.blocks.at(key).constant)
@@ -984,33 +1182,71 @@ namespace cgmli {
                         solver.num_threads = numThreads;
                         solver.minimizer_progress_to_stdout = false;
                          solveStarted=std::chrono::steady_clock::now();
-                         bool nativeSchur=false;
+                         bool nativeSchur=false,hostCholesky=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
-                         // Refit the cleaned topology with the regular solver.
-                         // Its callback keeps CPU trial costs in Schur mode.
-                         if(pass==0 && requested.allowOnlineSchur && options_.visualBatchMode==VisualBatchMode::Schur) {
+                         // Rebuild the reduced layout and linearize at the accepted state on refit.
+                         if(!requested.conditionOnHistory && !smallJoint && (pass==0 || nativeRefit) &&
+                            requested.allowOnlineSchur && options_.visualBatchMode==VisualBatchMode::Schur) {
                              std::string reason;
                              OnlineSchurTiming timing;
                              nativeSchur=solveVisualSchur(graph,*workspace,options_.visualHuberScale,budget,
-                                 minimumRemaining,numThreads,timeRemaining,scoped,summary,timing,reason);
+                                 minimumRemaining,numThreads,timeRemaining,scoped,nextPlanes,summary,timing,reason);
+                             publishPlanes=nativeSchur && !scoped;
+                             nativeRefit=publishPlanes && timing.directPlanes>0;
+                             hostCholesky=timing.hostCholesky;
                              if(!nativeSchur && reason.rfind("CUDA",0)==0)
                                  if(const auto* runtimeError=detail::takeVisualCudaRuntimeError()) reason+=": "+std::string(runtimeError);
                              const double attempt=std::chrono::duration<double,std::milli>(
                                  std::chrono::steady_clock::now()-solveStarted).count();
                              if(out.factorProfiled || !nativeSchur)
                                  LOG(INFO)<<"[OnlineSchur] frame="<<currentFrame.value()<<" accepted="<<nativeSchur
-                                     <<" attempt_ms="<<attempt<<" factors="<<workspace->visualCache.batchFactors()
+                                     <<" pass="<<pass<<" attempt_ms="<<attempt<<" factors="<<workspace->visualCache.batchFactors()
+                                     <<" linearizations="<<timing.linearizations
                                      <<" cpu_normal_ms="<<timing.cpuNormalMs<<" gpu_launch_ms="<<timing.gpuLaunchMs
                                      <<" gpu_step_wait_ms="<<timing.gpuStepWaitMs<<" gpu_trial_ms="<<timing.gpuTrialMs
                                      <<" cpu_trial_ms="<<timing.cpuTrialMs<<" scoped="<<scoped
                                      <<" gpu_imu="<<timing.gpuImu<<" gpu_priors="<<timing.gpuPriors<<" cpu_factors="<<timing.cpuFactors
-                                     <<" resident="<<timing.resident
+                                    <<" direct_planes="<<timing.directPlanes
+                                    <<" history_plane_rows="<<timing.historyHits<<" reused_plane_rows="<<timing.reusedPlanes
+                                    <<" rebuilt_plane_rows="<<timing.rebuiltPlanes
+                                     <<" resident="<<timing.resident<<" host_cholesky="<<timing.hostCholesky
                                      <<" reason="<<(nativeSchur?"accepted":reason);
                              if(!nativeSchur && !minimumRemaining)
                                  solver.max_solver_time_in_seconds=std::max(1e-9,timeRemaining-attempt*1e-3);
                          }
 #endif
-                         if(!nativeSchur) {
+                         bool motionSolved=false;
+                         if(requested.conditionOnHistory && requested.allowOnlineSchur && !pass && hasLidar &&
+                            visualCount && options_.linearSolver==BackendLinearSolver::DenseSchur) {
+                             auto candidate=history?history->motion:nullptr;
+                             detail::MotionStats stats;
+                             motionSolved=detail::solveMotion(graph,*workspace,currentFrame,candidate,budget,
+                                 minimumRemaining,numThreads,timeRemaining,summary,stats);
+                             if(motionSolved) nextMotion=std::move(candidate);
+                             else if(!minimumRemaining) solver.max_solver_time_in_seconds=std::max(1e-9,
+                                 timeRemaining-std::chrono::duration<double>(std::chrono::steady_clock::now()-solveStarted).count());
+                             if(out.factorProfiled || !motionSolved)
+                                 LOG(INFO)<<"[IncrementalMotion] frame="<<currentFrame.value()<<" accepted="<<motionSolved
+                                     <<" cached_visual="<<stats.carried[0]<<" cached_imu="<<stats.carried[1]
+                                     <<" cached_lidar="<<stats.carried[2]<<" factorizations="<<stats.factorizations
+                                     <<" backsolves="<<stats.backsolves;
+                         }
+                         // A refit may remove one modality. The next use checks
+                         // membership and the final chart for every saved group.
+                         if(!nativeSchur && !motionSolved) {
+#ifdef CGMLI_ENABLE_CUDA_ORB
+                             if(deferVisual) {
+                                 // A missing handle never reaches Ceres. Reattach only the
+                                 // surviving original costs, including on late CUDA failure.
+                                 workspace->visualCache.setBatchMode(VisualBatchMode::Reference);
+                                 for(auto& entry:workspace->residuals) if(!entry.second) {
+                                     const auto& f=graph.factors.at(entry.first);
+                                     auto* measured=profiled(f.cost.get(),0);
+                                     entry.second=detail::addFactor(problem,graph,f,measured?measured:f.cost.get());
+                                 }
+                                 deferVisual=false;
+                             }
+#endif
                              if(scoped) workspace->visualCache.setBatchMode(VisualBatchMode::Reference);
                              ::ceres::Solve(solver, &problem, &summary);
                          }
@@ -1039,12 +1275,15 @@ namespace cgmli {
                         out.lineSearchMs+=std::max(0.0,summary.line_search_total_time_in_seconds)*1000;
                         out.parameterBlocks=summary.num_parameter_blocks; out.residualBlocks=summary.num_residual_blocks;
                          out.residualDimension=summary.num_residuals;
-                         out.effectiveParameters=scoped?summary.num_effective_parameters_reduced:summary.num_effective_parameters;
-                         out.linearSolverUsed=nativeSchur?(scoped?"GPU_DENSE_CHOLESKY":"GPU_SCHUR_CHOLESKY"):
+                         out.effectiveParameters=(scoped || requested.conditionOnHistory)?summary.num_effective_parameters_reduced:summary.num_effective_parameters;
+                         out.linearSolverUsed=nativeSchur?(hostCholesky?"HYBRID_SCHUR_CHOLESKY":scoped?"GPU_DENSE_CHOLESKY":"GPU_SCHUR_CHOLESKY"):
                              ::ceres::LinearSolverTypeToString(summary.linear_solver_type_used);
-                         if(nativeSchur) out.lineSearchInterpolation="none";
-                         out.sparseBackend=(nativeSchur || solver.linear_solver_type==::ceres::DENSE_QR || solver.linear_solver_type==::ceres::DENSE_SCHUR)?"none":
-                            ::ceres::SparseLinearAlgebraLibraryTypeToString(solver.sparse_linear_algebra_library_type);
+                         if(motionSolved) out.linearSolverUsed="INCREMENTAL_MOTION_SPECTRAL";
+                         if(nativeSchur || motionSolved) out.lineSearchInterpolation="none";
+                         const bool sparse=solver.linear_solver_type==::ceres::SPARSE_NORMAL_CHOLESKY ||
+                             solver.linear_solver_type==::ceres::SPARSE_SCHUR;
+                         out.sparseBackend=(!nativeSchur && sparse)?
+                            ::ceres::SparseLinearAlgebraLibraryTypeToString(solver.sparse_linear_algebra_library_type):"none";
                         out.visualPosePrepareMs=workspace->visualCache.posePrepareMs;
                         out.visualCameraPrepareMs=workspace->visualCache.cameraPrepareMs;
                         out.visualPairPrepareMs=workspace->visualCache.pairPrepareMs;
@@ -1084,7 +1323,7 @@ namespace cgmli {
                 ResidualStatisticsArray survivingResiduals;
                 // 在图的接受数值处重新求未鲁棒化的白化残差并删除超限 live 因子。
                 // 即使余量不足以 refit 也要清理这些因子；随后对清理后的图做连通性/质量验收。
-                if (!gate(rejected,out.postSolveResiduals,out.postNisMs,out.lidarPostRejected,&survivingResiduals)) return rollback(out.message);
+                if (!gate(rejected,out.postSolveResiduals,out.postNisMs,out.lidarPostRejected,survivingResiduals)) return rollback(out.message);
                 const auto postStatisticsStarted=std::chrono::steady_clock::now();
                 if(!priorStatistics(out.postSolveResiduals)) return rollback("invalid optimized historical prior residual statistics");
                 out.residualStatisticsValid=true;

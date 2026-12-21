@@ -12,7 +12,7 @@
 # Input: H:/数据集/武汉大学/parking01/converted_mid360_adis16465_flu
 # Source: https://github.com/i2Nav-WHU/i2Nav-Robot
 # Adapted to the current selectively restored estimator. No second IMU-axis conversion.
-slam_mode: "lvio" # lio: MID360+IMU; vio: stereo+IMU; lvio: stereo+MID360+IMU.
+slam_mode: "vio" # lio: MID360+IMU; vio: stereo+IMU; lvio: stereo+MID360+IMU.
 
 # Original optical-camera coordinates -> ADIS16465 FLU.
 cameras:
@@ -157,9 +157,12 @@ estimator_parameters:
   max_consecutive_lightweight_frames: 10 # Run a full solve after this many consecutive lightweight solves. 0 disables them.
   parallel_marginalization_accumulation: true # Use bounded thread-local normal equations on larger systems.
   max_imu_interval_seconds: 10.0
+  max_unaided_seconds: 5.0
+  reinitialization_timeout_s: 30.0 # Wait for fresh stationary data, then start a separate segment. Zero stops on loss.
+  max_window_imu_median_nis: 300.0
   incremental_imu: true
   preserve_oldest_visual_information: true
-  preserve_lidar_information: false # Discard outgoing fixed-map LiDAR factors after window solve.
+  preserve_lidar_information: true # Keep outgoing LiDAR constraints in the marginal prior for LIO/LVIO.
   # Small state separator: compare with false (SPARSE_SCHUR) on the same input.
   backend_dense_schur: true
   cache_visual_pairs: true
@@ -188,7 +191,8 @@ lidar:
   voxel_size_m: 0.6
   voxel_max_level: 2
   voxel_initial_capacity: 4096
-  map_radius_m: 100.0
+  map_radius_m: 60.0
+  map_pool_budget_mib: 2048
   voxel_allowed_error_m: 0.025
   plane_min_points: 6
   plane_max_eigenvalue_m2: 0.0025

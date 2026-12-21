@@ -13,6 +13,27 @@
 #include <unordered_map>
 
 namespace cgmli::lidar {
+TranslationSupport translationSupport(const Eigen::Matrix3d& information) {
+    TranslationSupport result;
+    if(!information.allFinite()) return result;
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(information);
+    if(eigen.info()!=Eigen::Success || eigen.eigenvalues()[2]<=0) return result;
+    const auto& values=eigen.eigenvalues();
+    result.ratio=std::max(0.,values[0]/values[2]);
+    // A single wall has a 2-D nullspace. Do not invent a unique pipe axis.
+    if(values[1]>.05*values[2]) result.axis=eigen.eigenvectors().col(0);
+    return result;
+}
+
+double TranslationSupport::huberScale(const Eigen::Vector3d& normal,double visualConfidence) const {
+    if(!weak() || !(visualConfidence>0)) return 1.5;
+    // Only attenuate the tails of high-leverage axial returns. Preserve
+    // sub-sigma evidence, lateral wall geometry and the unscaled NIS gate.
+    const double axial=normal.dot(axis);
+    const double leverage=std::min(1.,axial*axial/std::max(.01,ratio));
+    return 1.5-.5*leverage*(1.-ratio/.05)*std::min(1.,visualConfidence);
+}
+
 namespace {
 constexpr size_t minimumMatches=16;
 constexpr size_t maximumCloudPoints=5500;
@@ -50,6 +71,8 @@ hashvoxel::Options mapOptions(const LidarParameters& p) {
     hashvoxel::Options o;
     o.rootSize=p.voxel_size_m;o.maxLevel=p.voxel_max_level;o.capacity=p.voxel_initial_capacity;
     o.slots=detail::hashSlotsFor(o.capacity);
+    if(p.map_pool_budget_mib<1) throw std::invalid_argument("LiDAR map_pool_budget_mib must be positive");
+    o.poolBudgetBytes=uint64_t(p.map_pool_budget_mib)*1024*1024;
     o.allowedError=p.voxel_allowed_error_m;o.radius=p.map_radius_m;
     o.rangeSigma=p.lidar_range_sigma_m;o.angleSigma=p.lidar_angle_sigma_rad;
     o.mapSigma=p.map_uncertainty_floor_m;o.residualSigma=p.point_plane_sigma_m;
@@ -109,7 +132,7 @@ LocalMap::LocalMap(const LidarParameters& p,const ImuParameters& imu,bool displa
 // 准备流程：固定时钟成员关系→去畸变→同索引抽样/协方差→地图查询→去重分桶→因子与信息矩阵。
 // bootstrap 先返回几何和静止证据，不要求已有平面；常规路径只读取退休地图。
 std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasurementDeque& samples,
-    const backend::StateEstimate& state,const Calibration* calibration,bool captureDebug) const {
+    const backend::StateEstimate& state,const Calibration* calibration,bool captureDebug,bool directional) const {
     const bool online=parameters_.online_calibration.enabled();
     const auto reference=calibration?*calibration:Calibration{T_BL_,parameters_.td_lidar_s};
 // 时间偏移估计时，先按初始区间成员关系去掉两端最大允许偏移的边缘点，
@@ -176,9 +199,10 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
     const Eigen::Matrix3d R_BW=state.T_WB.q().conjugate().toRotationMatrix();
     const Eigen::Matrix3d R_LW=(state.T_WB*reference.T_BL).C().transpose();
     update.cloudCovariance.reserve(update.cloud.size());
+    const Eigen::Matrix3d R_SL=T_SL.C();
     for(size_t i=0;i<update.cloud.size();++i) {
         const auto raw=xyz(frame.raw[i]);
-        const auto covariance=hashvoxel::measurementCovariance(pod(raw),matrixPod(R_LW*timeMotion[i].R_WS*T_SL.C()),options_);
+        const auto covariance=hashvoxel::measurementCovariance(pod(raw),matrixPod(R_LW*timeMotion[i].R_WS*R_SL),options_);
         update.cloudCovariance.push_back(eigen(covariance).cast<float>());
         update.maximumRange=std::max(update.maximumRange,raw.norm());
         update.maximumDt=std::max(update.maximumDt,double(frame.raw[i].timestampNs+frame.offsetNs-int64_t(frame.anchor.time.toNSec()))*1e-9);
@@ -219,6 +243,9 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
     };
     std::vector<hashvoxel::Query> queries;
     std::vector<size_t> queryIndices;
+    const auto queryCount=(update.cloud.size()+stride-1)/stride;
+    queries.reserve(queryCount); queryIndices.reserve(queryCount);
+    unique.reserve(queryCount); byPlane.reserve(queryCount);
     const Eigen::Matrix3d R_WL=(state.T_WB*reference.T_BL).C();
 // 在当前种子位姿将锚点L点变到W，再把同索引协方差旋到W。
 // 排除半米内、地图半径外以及超大/非有限坐标；原始射线量程单独提供给距离相关搜索半径。
@@ -266,15 +293,49 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
         if(allocated==previous) break;
     }
     if(allocated<minimumMatches) return update;
+    // 72 bytes per tracked point, at most 396000 bytes. Keep no raw IMU or
+    // additional cloud copy. Bootstrap uses a single stationary pose instead.
+    update.rawBeginNs=int64_t(frame.anchor.time.toNSec())-frame.offsetNs;
+    update.cloudBias.reserve(biasJacobians.size());
+    for(const auto& J:biasJacobians)update.cloudBias.push_back(J.cast<float>());
 
+    // Examine all distinct, NIS-gated surfaces before subsampling. In a
+    // tube, keep measurable seams/cross sections inside each time stratum.
+    TranslationSupport support;
+    if(directional && unique.size()>allocated) {
+        Eigen::Matrix3d scatter=Eigen::Matrix3d::Zero();
+        for(const auto& candidate:unique) {
+            const Eigen::Vector3d n=candidate.invSigma*eigen(candidate.plane.normal);
+            scatter.noalias()+=n*n.transpose();
+        }
+        support=translationSupport(scatter);
+    }
+    const bool selectAxial=directional && support.weak() && !support.axis.isZero();
     std::vector<const Candidate*> selected;
     selected.reserve(allocated);
     for(size_t i=0;i<buckets.size();++i) {
         const auto& bucket=buckets[i];
-        for(size_t j=0;j<quota[i];++j)
+        for(size_t j=0;j<quota[i];++j) {
 // 每个桶在扫描索引上取等分区间中点，避免只选扫描开头；最终再按原点索引排序。
 // 方向均衡与时间均匀抽样作用于已过门控且逐面去重的候选，不能替代前面的概率准入。
-            selected.push_back(&bucket[(2*j+1)*bucket.size()/(2*quota[i])]);
+            const auto* chosen=&bucket[(2*j+1)*bucket.size()/(2*quota[i])];
+            if(selectAxial) {
+                const auto axialInformation=[&](const Candidate& c) {
+                    const double axial=support.axis.dot(eigen(c.plane.normal));
+                    if(axial*axial<=.05 || c.plane.nis>1.) return 0.;
+                    return axial*axial*c.invSigma*c.invSigma/(1.+c.plane.nis);
+                };
+                double best=axialInformation(*chosen);
+                // Round boundaries to nearest: the original midpoint always
+                // belongs to its own interval, even for non-integer strides.
+                const auto edge=[&](size_t x) { return (2*x*bucket.size()+quota[i])/(2*quota[i]); };
+                for(size_t k=edge(j);k<edge(j+1);++k) {
+                    const double score=axialInformation(bucket[k]);
+                    if(score>best) { chosen=&bucket[k]; best=score; }
+                }
+            }
+            selected.push_back(chosen);
+        }
     }
     std::sort(selected.begin(),selected.end(),[](const Candidate* a,const Candidate* b) {
         return a->index<b->index;
@@ -316,6 +377,7 @@ std::optional<MapUpdate> LocalMap::prepare(VirtualFrame frame,const ImuMeasureme
     }
 // 用白化平移/旋转观测行累计 6×6 信息矩阵，按 max(1,最大特征值·1e-5) 判秩。
 // 秩描述该批几何约束方向覆盖，minimumInformation 供入图时进一步拒绝弱约束。
+    update.translation=translationSupport(information.topLeftCorner<3,3>());
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eigen(information,Eigen::EigenvaluesOnly);
     if(eigen.info()==Eigen::Success) {update.minimumInformation=eigen.eigenvalues().minCoeff();update.rank=size_t((eigen.eigenvalues().array()>
         std::max(1.0,eigen.eigenvalues().maxCoeff()*1e-5)).count());}
@@ -350,9 +412,11 @@ PendingMapCommit LocalMap::pending(MapUpdate&& u,const backend::StateEstimate& a
         }
         p.informationRows.push_back(row);
     }
+    p.translation=translationSupport(information.topLeftCorner<3,3>());
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> spectrum(information,Eigen::EigenvaluesOnly);
     p.rank=spectrum.info()==Eigen::Success?size_t((spectrum.eigenvalues().array()>std::max(1.0,spectrum.eigenvalues().maxCoeff()*1e-5)).count()):0;
     p.qualityPassed=hasMappingSupport(u)&&u.minimumInformation>1&&u.rank==6&&p.rank==6&&p.survivors>=minimumMatches&&p.survivors*4>=p.admitted*3;
+    p.cloudBias=std::move(u.cloudBias);p.rawBeginNs=u.rawBeginNs;
     p.cloud=std::move(u.cloud);p.covariance=std::move(u.cloudCovariance);p.cloudMotion=std::move(u.cloudMotion);
     return p;
 }
@@ -366,8 +430,10 @@ size_t LocalMap::commit(const MapUpdate& update,const backend::StateEstimate& st
 // 最终入图门：检查数组对齐/数值；启动走连续静止证据，追踪走质量快照、满秩与传感器健康；
 // 再检查速度/偏置/姿态/重力变化造成的去畸变误差及外参变化幅度，最后才放置世界几何。
 size_t LocalMap::commit(const PendingMapCommit& update,const backend::StateEstimate& state,const Calibration* calibration) {
-    if(update.covariance.size()!=update.cloud.size()||(!update.cloudMotion.empty()&&update.cloudMotion.size()!=update.cloud.size())
+    if((!update.bootstrap && update.cloudBias.size()!=update.cloud.size())
+        ||update.covariance.size()!=update.cloud.size()||(!update.cloudMotion.empty()&&update.cloudMotion.size()!=update.cloud.size())
         ||!state.T_WB.T().allFinite()||!state.speedBias.allFinite()
+        ||!state.gravityDirection.allFinite()||!update.seed.gravityDirection.allFinite()
         ||(calibration&&(!calibration->T_BL.T().allFinite()||!std::isfinite(calibration->offsetSeconds)))) return 0;
     if(update.bootstrap) {
 // 已完成启动则拒绝迟到的启动包；更老/重放的时间区间也不能增加静止时长或重置更新的启动状态。
@@ -431,6 +497,13 @@ size_t LocalMap::commit(const PendingMapCommit& update,const backend::StateEstim
     // dead-reckoning pose fluctuations into the first map.
     const auto& placement=update.bootstrap?bootstrapReference_->T_WB:state.T_WB;
     const auto R_WL=(placement*reference.T_BL).C();
+    // A rigid re-placement rotates velocity and gravity already baked into
+    // the deskewed cloud. Restore the explicit world terms of PlaneMatch.
+    const Eigen::Matrix3d rotationDelta=placement.C()*update.seed.T_WB.C().transpose();
+    const Eigen::Vector3d velocityDelta=state.speedBias.head<3>()-rotationDelta*update.seed.speedBias.head<3>();
+    const Eigen::Vector3d seedGravity=rotationDelta*update.seed.gravityDirection;
+    const Eigen::Vector3d leverDelta=placement.q()*(backend::skew(imu_.T_BS.r())*imu_.T_BS.C()*change.segment<3>(3));
+    const double shift=calibration&&!update.cloudMotion.empty()?calibration->offsetSeconds-reference.offsetSeconds:0;
     for(size_t i=0;i<update.cloud.size();++i) {
         const auto p=xyz(update.cloud[i]);
         if(!p.allFinite()||!update.covariance[i].allFinite()
@@ -443,7 +516,15 @@ size_t LocalMap::commit(const PendingMapCommit& update,const backend::StateEstim
             const Eigen::Vector3d change=calibration->T_BL.q()*raw+calibration->T_BL.r()-(reference.T_BL.q()*raw+reference.T_BL.r());
             body+=m.rotationInAnchor.cast<double>()*change+(calibration->offsetSeconds-reference.offsetSeconds)*m.velocityInAnchor.cast<double>();
         }
-        const Eigen::Vector3d world=placement.q()*body+placement.r();
+        Eigen::Vector3d world=placement.q()*body+placement.r();
+        if(!update.bootstrap) {
+            const double dt=double(update.cloud[i].timestampNs-update.rawBeginNs)*1e-9;
+            const double liveDt=dt+shift;
+            world+=rotationDelta*(update.cloudBias[i].cast<double>()*change.tail<6>())+dt*leverDelta;
+            // The cached online time derivative includes the seed velocity
+            // and -g*dt. Remove only those first-order seed terms.
+            world+=liveDt*velocityDelta+0.5*imu_.g*(dt*(dt+2*shift)*seedGravity-liveDt*liveDt*state.gravityDirection);
+        }
         const Eigen::Matrix3d covariance=R_WL*update.covariance[i].cast<double>()*R_WL.transpose();
         samples.push_back({pod(world),matrixPod(covariance)});
     }
@@ -462,18 +543,17 @@ size_t LocalMap::commit(const PendingMapCommit& update,const backend::StateEstim
             bootstrapPoints_.insert(bootstrapPoints_.end(),samples.begin(),samples.end());
             bootstrapStatistics_.reason="accumulating continuous stationary clouds";
             if(bootstrapStatistics_.duration+1e-9<parameters_.bootstrap_static_duration_s)return 0;
-            const size_t total=bootstrapPoints_.size();
-            map_.insert(std::move(bootstrapPoints_),pod(placement.r()),uint64_t(bootstrapEndNs_));bootstrapPoints_.clear();
+            const size_t total=map_.insert(std::move(bootstrapPoints_),pod(placement.r()),uint64_t(bootstrapEndNs_));bootstrapPoints_.clear();
             statistics_=map_.statistics();bootstrapDurationSatisfied_=true;
             bootstrapStatistics_.reason=ready()?"ready":"stationary duration passed; waiting for supported planes";
             return total;
         }
     }
 // 普通追踪与已满足时长的启动增量都按当前世界机体位置裁剪地图，刷新节点/平面统计。
-// 返回值是送入底层的有效点数，不等于新建体素数，亦不承诺每点生成独立平面。
-    map_.insert(std::move(samples),pod(state.T_WB.r()),state.timestamp.toNSec());statistics_=map_.statistics();
+// 返回值是地图预算准入后的点数，不等于新建体素数，亦不承诺每点生成独立平面。
+    const size_t committed=map_.insert(std::move(samples),pod(state.T_WB.r()),state.timestamp.toNSec());statistics_=map_.statistics();
     if(update.bootstrap)bootstrapStatistics_.reason=ready()?"ready":"waiting for supported planes";
-    return inserted;
+    return committed;
 }
 // 清空启动参考、累计点/IMU 均值和地图，保留并递增重置计数及原因，防止不连续静止段拼接。
 void LocalMap::resetBootstrap(const std::string& reason) {

@@ -23,7 +23,8 @@ template<class T> T scalar(const uint8_t* bytes,bool bigEndian) {
 double pointScalar(const uint8_t* point,const CloudField& field,bool bigEndian)
 {
     const auto data=point+field.offset;
-    switch(field.datatype) {
+    switch(field.datatype) 
+    {
     case 1: return scalar<int8_t>(data,bigEndian);
     case 2: return scalar<uint8_t>(data,bigEndian);
     case 3: return scalar<int16_t>(data,bigEndian);

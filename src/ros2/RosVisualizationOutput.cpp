@@ -40,7 +40,7 @@ void RosVisualizationOutput::present(const ViVisualizer::VisualizationData& data
     nav_msgs::msg::Odometry msg;
     msg.header.stamp.sec = int32_t(stamp / nsPerSecond);
     msg.header.stamp.nanosec = uint32_t(stamp % nsPerSecond);
-    msg.header.frame_id = worldFrame_;
+    msg.header.frame_id = data.segment ? worldFrame_+"_segment_"+std::to_string(data.segment) : worldFrame_;
     msg.child_frame_id = imuFrame_;
     const auto& p = data.T_WS.r();
     const auto q = data.T_WS.q();
@@ -58,7 +58,10 @@ void RosVisualizationOutput::present(const ViVisualizer::VisualizationData& data
     msg.twist.twist.angular.x = data.angularVelocitySensor.x();
     msg.twist.twist.angular.y = data.angularVelocitySensor.y();
     msg.twist.twist.angular.z = data.angularVelocitySensor.z();
-    odometry_->publish(msg);
+    // The odometry topic carries no tracking status. Keep lost predictions
+    // available to the debug views without presenting them as measured poses.
+    if(data.trackingQuality!=ViVisualizer::VisualizationData::TrackingQuality::Lost)
+        odometry_->publish(msg);
 
     if (map_ && data.activeMap &&
         (map_->get_subscription_count() || map_->get_intra_process_subscription_count()))

@@ -65,6 +65,7 @@ struct Plan {
     uint64_t predictedQueries=0, unpredictedQueries=0;
     size_t mapJobs=0,seedJobs=0;
     size_t expansionJobs=0,broadJobs=0;
+    size_t adaptiveRounds=0,savedHistoryJobs=0;
     size_t deferredStereoJobs=0;
     double stageRotationRadians=0;
     std::vector<size_t> stageMapMatches,stagePrimaryMatches,stageExpandedMatches;

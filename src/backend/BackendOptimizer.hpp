@@ -9,6 +9,7 @@
 #include "Marginalizer.hpp"
 
 namespace cgmli {
+    namespace lidar::detail { struct PlaneLinearization; }
     namespace backend {
         class LandmarkStore;
         namespace detail { struct VisualCudaWorkspace; }
@@ -68,14 +69,14 @@ namespace cgmli {
             SolveReport optimizeLatestTwo(BackendGraph&,const SolveBudget&,const LandmarkStore*,StateId previous,StateId latest) const;
             SolveReport optimizeImpl(BackendGraph&,const SolutionValidator&,const SolveBudget&,bool validateInput,
                 const LandmarkStore* observations=nullptr,StateId currentFrame=StateId()) const;
-            struct GateEntry {
-                FactorRecord* factor=nullptr;
-                const ::ceres::CostFunction* evaluationCost=nullptr;
-                std::vector<const double*> parameters; // Valid only during one optimize() transaction.
-            };
-            bool statisticalGate(const std::vector<GateEntry>& entries,size_t& rejected,std::string& error,int threads,
-                ResidualStatisticsArray* evaluated=nullptr,ResidualStatisticsArray* admitted=nullptr,double* statisticsMs=nullptr,
-                std::vector<FactorId>* rejectedLidar=nullptr) const;
+            struct GateWorkspace;
+            struct GateHistory;
+            // Copied candidates share only immutable, value-checked snapshots.
+            mutable std::shared_ptr<const GateHistory> gateHistory_;
+            mutable std::shared_ptr<const lidar::detail::PlaneLinearization> planeHistory_;
+            bool statisticalGate(GateWorkspace&,size_t& rejected,std::string& error,int threads,
+                ResidualStatisticsArray& evaluated,ResidualStatisticsArray& admitted,double& statisticsMs,
+                std::vector<FactorId>& rejectedLidar) const;
             BackendOptions options_;
             Marginalizer marginalizer_;
             std::shared_ptr<detail::VisualCudaWorkspace> visualCudaWorkspace_;

@@ -8,10 +8,12 @@
 #include "FixedLagBackend.hpp"
 #include "GravityDirection.hpp"
 #include "BackendFactors.hpp"
+#include "WindowVisualFactor.hpp"
 #include <factor/BodyImuFactor.hpp>
 #include <Eigen/Cholesky>
 #include <cmath>
 #include <exception>
+#include <future>
 #include <stdexcept>
 #include <algorithm>
 #include <chrono>
@@ -22,6 +24,40 @@
 #include <visual/MultiFrame.hpp>
 
 namespace cgmli { namespace backend {
+namespace {
+// A short IMU edge can join two otherwise floating poses after a stored gap.
+// Follow only pose-to-pose dependencies. Shared calibration, gravity and a
+// velocity-only prior cannot attach an inertial segment to a world position.
+bool hasPoseAnchor(const BackendGraph& graph,BlockKey oldest,BlockKey newest) {
+    std::set<BlockKey> anchored{oldest};
+    if(graph.prior) for(auto key:graph.prior->keys())
+        if(key.kind==BlockKind::Pose) anchored.insert(key);
+    std::map<BlockKey,std::set<BlockKey>> links;
+    for(const auto& item:graph.factors) {
+        const auto& factor=item.second;
+        if(!factor.participates()) continue;
+        std::optional<BlockKey> first;
+        bool multiple=false;
+        for(auto key:factor.keys) if(key.kind==BlockKind::Pose) {
+            if(!first) { first=key; continue; }
+            multiple=true;
+            links[*first].insert(key);
+            links[key].insert(*first);
+        }
+        if(first && !multiple && factor.kind!=FactorKind::Visual && factor.kind!=FactorKind::Imu)
+            anchored.insert(*first);
+    }
+    std::vector<BlockKey> queue(anchored.begin(),anchored.end());
+    for(size_t i=0;i<queue.size();++i) {
+        const auto key=queue[i];
+        if(key==newest) return true;
+        const auto it=links.find(key);
+        if(it!=links.end()) for(auto neighbor:it->second)
+            if(anchored.insert(neighbor).second) queue.push_back(neighbor);
+    }
+    return false;
+}
+}
 FixedLagBackend::FixedLagBackend(const BackendOptions& o) : options_(o),window_(o),optimizer_(o) { options_.validate(); }
 SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int threads,bool initialized) {
     SolveReport report;
@@ -62,9 +98,7 @@ SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int t
 }
 bool FixedLagBackend::append(const StateEstimate& prediction,const MultiFrame& frame,
     const ImuMeasurementDeque& imu,std::string& error) {
-    auto staged=window_;
-    if(!staged.append(prediction,error) || !staged.attachFrame(frame,error) || !staged.attachImu(prediction.id,imu,error)) return false;
-    window_=std::move(staged); return true;
+    return window_.appendMeasurements(prediction,frame,&imu,error);
 }
 bool FixedLagBackend::initializeCalibration(const std::vector<ParameterBlock>& blocks, std::string& error) {
     if (window_.size()) { error="calibration must be initialized before any FusionEpoch"; return false; }
@@ -102,6 +136,13 @@ bool FixedLagBackend::applyFrontendUpdate(StateId id,const std::optional<kinemat
             error="frontend reseeding cannot overwrite an already published pose"; return false;
         }
         if(!ParameterBlock::pose(BlockKey::pose(id),*T_WB,id).valid(&error)) return false;
+    }
+    // With no topology changes, the checked pose is the only write.
+    // Validate the window before it and retain the existing block's storage.
+    if(rejected.empty()) {
+        if(!window_.valid(error)) return false;
+        if(T_WB) window_.graph_.blocks.at(BlockKey::pose(id)).value=ParameterBlock::pose(BlockKey::pose(id),*T_WB,id).value;
+        return true;
     }
     auto staged=window_;
     for(const auto& key:rejected) {
@@ -207,12 +248,41 @@ std::shared_ptr<const BackendSnapshot> FixedLagBackend::makeSnapshot(uint64_t re
     auto snapshot=std::make_shared<BackendSnapshot>(); snapshot->revision=revision;
     const auto gravity=window_.graph().blocks.find(BlockKey::gravityDirection());
     if(gravity!=window_.graph().blocks.end()) {snapshot->estimatesGravityDirection=true;snapshot->gravityDirection=gravity->second.value;}
+    snapshot->states.reserve(window_.order().size());
     for (auto id:window_.order()) snapshot->states.push_back(*window_.estimate(id));
     for (const auto& p:window_.graph().blocks) if (p.first.isCalibration()) snapshot->calibration.emplace(p.first,p.second.value);
-    for(const auto& item:window_.landmarks().landmarks()) {
-        auto estimate=window_.landmark(item.first);
-        if(!estimate) throw std::runtime_error("failed to export a managed landmark");
-        snapshot->landmarks.push_back(std::move(*estimate));
+    // Many points share one anchor camera. Resolve its accepted pose only
+    // once per snapshot, and obtain the timed bearing from the exported view.
+    const auto& store=window_.landmarks();
+    const auto& graph=window_.graph();
+    const auto td=graph.blocks.find({BlockKind::CameraTimeOffset,0});
+    std::map<std::pair<uint64_t,size_t>,kinematics::Transformation> cameras;
+    snapshot->landmarks.reserve(store.size());
+    for(const auto& item:store.landmarks()) {
+        auto& estimate=snapshot->landmarks.emplace_back();
+        const auto& meta=item.second;
+        estimate.metadata=meta;
+        const auto& keys=store.ofLandmark(item.first);
+        estimate.observations.reserve(keys.size());
+        const WindowObservation* anchor=nullptr;
+        for(const auto& key:keys) {
+            const auto* view=store.find(key);
+            if(!view) throw std::runtime_error("missing snapshot observation");
+            estimate.observations.push_back(*view);
+            if(key==meta.anchor) anchor=view;
+        }
+        if(!meta.initialized) continue;
+        const double rho=graph.blocks.at({BlockKind::Landmark,item.first.value()}).value[0];
+        if(!anchor || !(rho>0)) throw std::runtime_error("invalid snapshot landmark");
+        const auto camera=cameras.try_emplace(std::make_pair(meta.anchor.frameId,meta.anchor.cameraIndex));
+        auto& pose=camera.first->second;
+        std::string error;
+        if(camera.second && !window_.frames_.cameraPose(graph,StateId(meta.anchor.frameId),meta.anchor.cameraIndex,pose,error))
+            throw std::runtime_error(error);
+        const double dt=td==graph.blocks.end()?0.:anchor->referenceTimeOffset-td->second.value[0];
+        estimate.inverseDepth=rho;
+        estimate.pointWorld=pose.C()*(timeBearing(meta.anchorBearing,anchor->bearingVelocity,dt)/rho)+pose.r();
+        if(!estimate.pointWorld->allFinite()) throw std::runtime_error("non-finite snapshot landmark");
     }
     if (!window_.order().empty()) {
         const auto& e=window_.epochs().at(window_.order().back());
@@ -228,13 +298,25 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     StepReport out; out.snapshot=snapshot();
     if (!window_.size()) { out.message="empty backend window"; return out; }
     const auto inputValidationStarted=std::chrono::steady_clock::now();
-    if(!window_.valid(out.message)) return out;
+    // Validation and checkpoint construction both read the same immutable
+    // window. Join before any mutation (including calibration permissions).
+    std::future<bool> validation;
+    if(budget.allowOnlineSchur && budget.numThreads.value_or(options_.numThreads)>1 &&
+       window_.graph_.factors.size()>=512) {
+        try {
+            validation=std::async(std::launch::async,[this,&out]{return window_.valid(out.message);});
+        } catch(const std::system_error&) {} // resource pressure: validate inline
+    }
+    if(!validation.valid() && !window_.valid(out.message)) return out;
     const auto checkpointStarted=std::chrono::steady_clock::now();
-    out.inputValidationMs=std::chrono::duration<double,std::milli>(checkpointStarted-inputValidationStarted).count();
     // 检查点包括前端已经提交的帧/预测/测量；这里失败只撤销本次后端尝试，
     // 不会把输入提交倒退掉，调用者可修复或补充测量后重试同一 epoch。
     auto checkpoint=window_;
     out.checkpointMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-checkpointStarted).count();
+    if(validation.valid() && !validation.get()) return out;
+    // Charge only non-overlapping validation time to the step breakdown.
+    out.inputValidationMs=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-inputValidationStarted).count()-out.checkpointMs;
     // The checkpoint includes already-staged measurements/predictions. Failure rolls
     // back this attempt, not input submission; the caller can repair/retry the same epoch.
     const auto rollback=[&](const std::string& text) {
@@ -244,18 +326,27 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     };
     const auto& newest=window_.epochs().at(window_.order().back());
     const bool scoped=budget.latestTwoPoseVelocityOnly;
+    if(scoped && budget.conditionOnHistory) {
+        out.message="conflicting motion update strategies";return out;
+    }
     if(scoped && (!window_.canOptimizeLatestTwo() ||
         (policy && *policy!=MarginalizationPolicy::MARGIN_SECOND_NEW))) {
         out.message="two-frame solve requires a redundant epoch and a replayable IMU bridge";
         return out;
     }
     const StateId penultimate=scoped?window_.order()[window_.size()-2]:StateId{};
-    bool connected=false;
+    bool connected=false, nativeImuTail=false;
     const BlockKey newestPose=BlockKey::pose(newest.id);
     // Sensor packets may arrive independently. Do not publish an unconstrained latest
     // prediction just because older epochs still have enough residuals to run Ceres.
-    for (const auto& item:window_.graph_.factors) if (item.second.participates())
-        for (auto k:item.second.keys) connected=connected || k==newestPose;
+    for (const auto& item:window_.graph_.factors) {
+        const auto& f=item.second;
+        if(!f.participates()) continue;
+        if(f.imuReplay && f.keys[2]==newestPose) { connected=true; nativeImuTail=true; break; }
+        if(!connected) connected=std::find(f.keys.begin(),f.keys.end(),newestPose)!=f.keys.end();
+    }
+    const bool checkInertialTail=!policy && nativeImuTail && newest.visual==SensorHealth::Invalid
+        && newest.lidar==SensorHealth::Invalid;
     if (window_.graph_.prior) for (auto k:window_.graph_.prior->keys()) connected=connected || k==newestPose;
     // 最新 pose 必须有活动约束或先验连接；旧窗口仍有足够残差并不能证明最新预测已被观测约束。
     if (!connected) { out.message="latest epoch pose has no active constraint; awaiting measurements"; return out; }
@@ -281,8 +372,10 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
         // again at the final candidate, then invoke the application's stronger quality gate.
         const SolutionValidator validateConnected=[&](const BackendGraph& graph,std::string& reason) {
             bool constrained=false;
-            for (const auto& item:graph.factors) if (item.second.participates())
-                for (auto k:item.second.keys) constrained=constrained || k==newestPose;
+            for (const auto& item:graph.factors) if (item.second.participates()) {
+                const auto& keys=item.second.keys;
+                if(std::find(keys.begin(),keys.end(),newestPose)!=keys.end()) { constrained=true; break; }
+            }
             if (graph.prior) for (auto k:graph.prior->keys()) constrained=constrained || k==newestPose;
             if (!constrained) { reason="latest epoch lost all pose constraints after NIS gating"; return false; }
             return !validator || validator(graph,reason);
@@ -486,10 +579,41 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
         const double refreshMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-refreshStarted).count();
         const auto* visualObservations=budget.collectCameraLandmarkCounts?&window_.landmarks():nullptr;
         if(scoped) out.solve=optimizer_.optimizeLatestTwo(window_.graph_,budget,visualObservations,penultimate,newest.id);
-        else out.solve=optimizer_.optimizeImpl(window_.graph_,validateConnected,budget,false,visualObservations,newest.id);
+        else if(budget.conditionOnHistory) {
+            if(order.size()<3) return rollback("conditional motion update requires an inertial history");
+            // Condition on previously optimized structure and trajectory. The new
+            // scan belongs to the previous epoch, so both terminal states move.
+            // Restore every constant flag before forming the full marginal prior.
+            const auto anchor=order[order.size()-2];
+            std::vector<ParameterBlock*> frozen;
+            for(auto& item:window_.graph_.blocks) {
+                const auto key=item.first;
+                if(key.isState() && (key.id==anchor.value() || key.id==newest.id.value())) continue;
+                if(!item.second.constant) {
+                    frozen.push_back(&item.second);
+                    item.second.constant=true;
+                }
+            }
+            out.solve=optimizer_.optimizeImpl(window_.graph_,validateConnected,budget,false,visualObservations,newest.id);
+            for(auto* block:frozen) block->constant=false;
+        } else out.solve=optimizer_.optimizeImpl(window_.graph_,validateConnected,budget,false,visualObservations,newest.id);
         out.solve.refreshedImuFactors=refreshed;
         out.solve.imuRefreshMs=refreshMs;
         if (!out.solve.accepted) return rollback(out.solve.message);
+        const auto& imuStats=out.solve.postSolveResiduals[1];
+        if(budget.maxWindowImuMedianNis>0 && out.solve.residualStatisticsValid && imuStats.factors>=3
+            && imuStats.medianNis>budget.maxWindowImuMedianNis) {
+            // Refuse to absorb an inconsistent window into the next frozen prior.
+            // A retry may still recover with a different solver / calibration policy.
+            std::ostringstream reason;
+            reason<<"IMU window median NIS "<<imuStats.medianNis<<" exceeds "<<budget.maxWindowImuMedianNis
+                <<" over "<<imuStats.factors<<" active factors";
+            out.solve.retryable=true;
+            out.solve.message=reason.str();
+            return rollback(out.solve.message);
+        }
+        if(budget.conditionOnHistory && (!imuStats.factors || imuStats.maxNis>60.0))
+            return rollback("conditional motion update requires consistent IMU edges");
         if(scoped && !validateConnected(window_.graph_,out.message)) return rollback(out.message);
         if(!scoped) imuDiagnostics("post_solve");
         const auto maintenanceStarted=std::chrono::steady_clock::now();
@@ -508,7 +632,7 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
         // Topology changes follow numeric acceptance. Save the outgoing final estimate
         // before deleting its buffers; a failed Schur step rolls back the numeric solve too.
         if (window_.needsMarginalization()) {
-            const auto selected=policy.value_or(window_.choosePolicy());
+            const auto selected=policy?*policy:window_.choosePolicy();
             const auto id=selected==MarginalizationPolicy::MARGIN_OLD?window_.order().front():window_.order()[window_.size()-2];
             retired=window_.estimate(id); // Final accepted values, before erasing buffers.
             for(const auto& item:window_.landmarks().landmarks()) if(item.second.anchor.frameId==id.value()) {
@@ -523,9 +647,12 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
             out.outgoingMs=std::chrono::duration<double,std::milli>(marginalizationStarted-outgoingStarted).count();
             // 边缘化仍在本次求解事务内：失败必须回滚已优化数值与拓扑，
             // 仅在成功后才有资格生成退休状态/地图候选并发布新快照。
-            out.marginalization=window_.marginalize(selected,reanchor);
+            out.marginalization=window_.marginalizeImpl(selected,reanchor,true);
             out.marginalizationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-marginalizationStarted).count();
             if (!out.marginalization->success) return rollback("marginalization failed: "+out.marginalization->message);
+            if(checkInertialTail && (out.marginalization->suppressedImuFactors || out.marginalization->imuMode=="prior_bridge")
+                && !hasPoseAnchor(window_.graph_,BlockKey::pose(window_.order().front()),newestPose))
+                return rollback("inertial tail disconnected from retained pose history after eviction");
             if(scoped && !validateConnected(window_.graph_,out.message)) return rollback(out.message);
             // SECOND_NEW is a redundancy decision and never emits a normal map candidate.
             // OLD still requires valid LiDAR, keyframe status, and every external map gate.

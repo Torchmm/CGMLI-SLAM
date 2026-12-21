@@ -156,6 +156,27 @@ void pooledRelativeAndLoopFrames() {
     }
     require(pairs.size()>1,"camera pairs pooled rather than separate monocular solves");
     const auto result=ps::RelativePoseSolver(options()).solve(input.data,&f.relative);
+    // Reliable rotation, deliberately no usable propagation distance. Resolve
+    // metric translation from the binocular lever arm without the six-point kernel.
+    ps::RelativeSolveBudget gyroOnly;
+    gyroOnly.inertialRotation=true; gyroOnly.recovery=true;
+    const kinematics::Transformation unknownTravel(Eigen::Vector3d::Zero(),f.relative.q());
+    const auto guided=ps::RelativePoseSolver(options()).solve(input.data,&unknownTravel,&gyroOnly);
+    require(guided.success() && guided.translationScaleObservable && gyroOnly.translationDraws>0 &&
+        gyroOnly.sixPointDraws==0 && (guided.pose.r()-f.relative.r()).norm()<1e-3,
+        "gyro rotation should recover metric travel without assuming a translation length");
+    auto disturbed=input.data;
+    for(size_t i=0;i<disturbed.size();++i) {
+        auto& ray=disturbed[i].ray_S2.direction;
+        ray=Eigen::AngleAxisd(i%9 ? 1e-5*std::sin(double(i)) : .1,ray.unitOrthogonal())*ray;
+    }
+    ps::RelativeSolveBudget bounded;
+    const auto analytic=ps::RelativePoseSolver(options()).solve(disturbed,&f.relative,&bounded);
+    const auto numeric=ps::RelativePoseSolver(options()).solve(disturbed,&f.relative);
+    require(analytic.success() && numeric.success() && analytic.inliers==numeric.inliers &&
+        (analytic.pose.r()-numeric.pose.r()).norm()<1e-4 && rotationError(analytic.pose,numeric.pose)<1e-5 &&
+        analytic.timing.jacobianEvaluations>0 && analytic.timing.residualEvaluations<numeric.timing.residualEvaluations,
+        "relative analytic and central difference LO must agree on a noisy rig");
     require(result.success() && result.translationScaleObservable && (result.pose.r()-f.relative.r()).norm()<1e-3
         && rotationError(result.pose,f.relative)<1e-3,"generalized relative output is old-body from new-body with metric scale");
     kinematics::Transformation seed;
@@ -190,6 +211,11 @@ void centralScaleAndRotationFallback() {
         rotationData.push_back(match);
     }
     const auto rotation=ps::RotationPoseSolver(options()).solve(rotationData);
+    ps::RelativeSolveBudget gyro;
+    gyro.inertialRotation=true;
+    const auto predicted=ps::RotationPoseSolver(options()).solve(rotationData,&f.relative,&gyro);
+    require(predicted.success() && !predicted.iterations && !predicted.translationScaleObservable &&
+        predicted.pose.r().isZero(),"IMU-only rotation must not manufacture metric translation");
     require(rotation.success() && !rotation.translationScaleObservable && rotation.pose.r().norm()==0
         && rotationError(rotation.pose,f.relative)<1e-6,"Wahba/PoseLib fallback estimates rotation only");
     for(auto& item:rotationData) { item.ray_S1.direction=Eigen::Vector3d::UnitZ(); item.ray_S2.direction=Eigen::Vector3d::UnitZ(); }
@@ -326,6 +352,12 @@ void absoluteAnalyticRecoveryAndBudgetGuard() {
     }
     fp::Options guard; require(fp::absolutePredictionHealthy(data,truth,guard),"clean well-supported prediction permits reduced sampling floor");
     const kinematics::Transformation wrong(Eigen::Vector3d(0.8,-0.5,0.7),Eigen::Quaterniond::Identity());
+    const auto verified=ps::AbsolutePoseSolver(options()).solve(data,&truth,true);
+    const auto recovered=ps::AbsolutePoseSolver(options()).solve(data,&wrong,true);
+    require(verified.success() && verified.generatedModels==0 && !verified.iterations,
+        "verified prediction should bypass GP3P");
+    require(recovered.success() && recovered.generatedModels>0 && (recovered.pose.r()-truth.r()).norm()<1e-4,
+        "contradicted prediction must fall back to GP3P");
     require(!fp::absolutePredictionHealthy(data,wrong,guard),"wrong prediction must retain full RANSAC budget");
     require(!fp::absolutePredictionHealthy(ps::AbsolutePoseCorrespondences(data.begin(),data.begin()+20),truth,guard),"small support must retain full budget");
     for(size_t i=0;i<data.size();++i) {

@@ -49,9 +49,8 @@ namespace cgmli {
                 return true;
             }
             bool bearingFor(const cv::KeyPoint& keypoint, const cameras::CameraBase* camera,
-                const cv::Mat& region, Eigen::Vector3d& bearing, bool needBearing) {
+                const cv::Mat& region, Eigen::Vector3d& bearing) {
                 if (!validPixel(keypoint.pt, camera, region)) return false;
-                if (!needBearing) return true;
                 if (!camera->backProject(Eigen::Vector2d(keypoint.pt.x, keypoint.pt.y), &bearing) || !bearing.allFinite()) return false;
                 const double norm = bearing.stableNorm();
                 if (!std::isfinite(norm) || norm < 1e-12) return false;
@@ -84,6 +83,40 @@ namespace cgmli {
                 bool passes(const OrbMatcherOptions& options) const {
                     return index[0]>=0 && distance[0]<=options.maxHammingDistance
                         && (index[1]<0?options.allowSingleCandidate:distance[0]<options.ratioThreshold*distance[1]);
+                }
+            };
+            // Plane angles about the baseline are periodic over pi (opposite
+            // rays define the same plane). The index only culls impossible pairs.
+            struct EpipolarIndex {
+                static constexpr int bins=64;
+                std::array<int,bins> head;
+                std::vector<int> next;
+                Eigen::Vector3d u,v;
+                int nearAxis=-1;
+                int bin(const Eigen::Vector3d& ray) const {
+                    constexpr double scale=bins/3.14159265358979323846;
+                    const int angle=int(std::floor(scale*std::atan2(ray.dot(v),ray.dot(u))));
+                    return (angle+bins)%bins;
+                }
+                void build(const Eigen::Vector3d& baseline,const OrbBearings& rays,
+                           const std::vector<uint8_t>& valid,const std::vector<double>& norms) {
+                    u=baseline.unitOrthogonal();
+                    v=baseline.cross(u);
+                    head.fill(-1);next.resize(valid.size());
+                    for(int j=int(valid.size())-1;j>=0;--j) if(valid[j] && norms[j]>=1.e-12) {
+                        int& first=norms[j]<1.e-6?nearAxis:head[bin(rays[j])];
+                        next[j]=first;first=j;
+                    }
+                }
+                template<class Visit>
+                void visit(const Eigen::Vector3d& ray,double queryNorm,double threshold,const Visit& consider) const {
+                    // Symmetric gate implies |sin(delta)| <= threshold / queryNorm.
+                    // asin(x) <= pi*x/2. Round outwards, including bin boundaries.
+                    const int center=bin(ray);
+                    const int radius=int(std::ceil((bins/2)*(threshold/queryNorm+1.e-8)));
+                    for(int k=-radius;k<=radius;++k)
+                        for(int j=head[(center+k+bins)%bins];j>=0;j=next[j]) consider(j,true);
+                    for(int j=nearAxis;j>=0;j=next[j]) consider(j,true);
                 }
             };
             using DescriptorWords=OrbDescriptorWords;
@@ -229,21 +262,25 @@ namespace cgmli {
                 std::abs(guidance.T_train_query.q().squaredNorm() - 1.0) > 1e-6))
                 throw std::invalid_argument("Invalid ORB guidance transform");
             if (query.empty() || train.empty()) return;
-            OrbBearings bearingsQ(query.rows), bearingsT(train.rows);
-            std::vector<bool> validQ(query.rows), validT(train.rows);
+            OrbBearings localRaysQ,localRaysT;
+            std::vector<uint8_t> validQ(query.rows), validT(train.rows);
             const auto prepare=[&](const auto& keys,const auto& camera,const cv::Mat& region,
-                const auto& enabled,const OrbBearings* cached,OrbBearings& rays,std::vector<bool>& valid) {
+                const auto& enabled,const OrbBearings* cached,OrbBearings& rays,std::vector<uint8_t>& valid) {
+                if(guidance.useSphericalGeometry && !cached) rays.resize(keys.size());
                 for(size_t i=0;i<keys.size();++i) {
                     if(!enabled.empty() && !enabled[i]) continue;
-                    if(cached && guidance.useSphericalGeometry) {
-                        rays[i]=(*cached)[i];
-                        valid[i]=validPixel(keys[i].pt,camera.get(),region) && rays[i].allFinite()
-                            && std::abs(rays[i].squaredNorm()-1.0)<1e-6;
-                    } else valid[i]=bearingFor(keys[i],camera.get(),region,rays[i],guidance.useSphericalGeometry);
+                    if(!guidance.useSphericalGeometry) valid[i]=validPixel(keys[i].pt,camera.get(),region);
+                    else if(cached) {
+                        const auto& ray=(*cached)[i];
+                        valid[i]=validPixel(keys[i].pt,camera.get(),region) && ray.allFinite()
+                            && std::abs(ray.squaredNorm()-1.0)<1e-6;
+                    } else valid[i]=bearingFor(keys[i],camera.get(),region,rays[i]);
                 }
             };
-            prepare(queryPoints,guidance.queryCamera,guidance.queryRegionMask,guidance.queryEnabled,guidance.queryBearings,bearingsQ,validQ);
-            prepare(trainPoints,guidance.trainCamera,guidance.trainRegionMask,guidance.trainEnabled,guidance.trainBearings,bearingsT,validT);
+            prepare(queryPoints,guidance.queryCamera,guidance.queryRegionMask,guidance.queryEnabled,guidance.queryBearings,localRaysQ,validQ);
+            prepare(trainPoints,guidance.trainCamera,guidance.trainRegionMask,guidance.trainEnabled,guidance.trainBearings,localRaysT,validT);
+            const auto& bearingsQ=guidance.queryBearings?*guidance.queryBearings:localRaysQ;
+            const auto& bearingsT=guidance.trainBearings?*guidance.trainBearings:localRaysT;
 
             OrbWordRows localQ,localT;
             if(!guidance.queryWords) { localQ.resize(query.rows); for(int i=0;i<query.rows;++i) std::memcpy(localQ[i].data(),query.ptr(i),32); }
@@ -295,11 +332,13 @@ namespace cgmli {
             // and the reverse pass must see exactly the same admissible pairs.
             std::vector<std::vector<int>> filteredGrid;
             std::map<int,std::vector<int>> filteredOctaves;
-            const bool filterTrain=std::find(validT.begin(),validT.end(),false)!=validT.end();
+            const bool filterTrain=std::find(validT.begin(),validT.end(),uint8_t(0))!=validT.end();
             if(filterTrain) {
-                filteredGrid.resize(index.grid.size());
-                for(size_t cell=0;cell<index.grid.size();++cell)
-                    for(int j:index.grid[cell]) if(validT[j]) filteredGrid[cell].push_back(j);
+                if(!guidance.predictedTrainPixels.empty()) {
+                    filteredGrid.resize(index.grid.size());
+                    for(size_t cell=0;cell<index.grid.size();++cell)
+                        for(int j:index.grid[cell]) if(validT[j]) filteredGrid[cell].push_back(j);
+                }
                 for(const auto& bucket:index.octaves) {
                     auto& destination=filteredOctaves[bucket.first];
                     for(int j:bucket.second) if(validT[j]) destination.push_back(j);
@@ -418,6 +457,7 @@ namespace cgmli {
 #endif
             // 设备不可用/不支持/执行失败时遍历完整 CPU 候选池；不接纳不完整 GPU 暂存结果。
             // 有预测走圆形像素窗口，无预测走 octave/球面候选，两者都再施加相同点级开关与配对门。
+            EpipolarIndex planes;
             if(!usedCuda) for (int i = 0; i < query.rows; ++i) {
                 if (!validQ[i]) continue;
                 const bool predicted=!guidance.predictedTrainPixels.empty()
@@ -433,10 +473,13 @@ namespace cgmli {
                 }
                 // 单候选先筛 mask、octave、像素半径及球面几何，最后才算 Hamming。
                 // 平移基线非零时用对称极平面角约束，近零基线改用旋转后 bearing 的点积角约束。
-                const auto consider=[&](int j) {
+                const auto* allowed=guidance.allowedPairs.empty()?nullptr:guidance.allowedPairs.ptr<uchar>(i);
+                // Both views are already filtered by validT. The octave path visits
+                // only admissible buckets; a spatial grid still needs the scale gate.
+                const auto consider=[&](int j,bool checkOctave) {
                     if(statistics) ++statistics->candidatePairs;
-                    if (!validT[j] || (!guidance.allowedPairs.empty() && guidance.allowedPairs.at<uchar>(i, j) == 0)) return;
-                    if (options_.maxOctaveDifference >= 0 &&
+                    if (allowed && !allowed[j]) return;
+                    if (checkOctave && options_.maxOctaveDifference >= 0 &&
                         std::abs(static_cast<long long>(queryPoints[i].octave) - trainPoints[j].octave) > options_.maxOctaveDifference) return;
                     if (predicted) {
                         const cv::Point2f displacement = trainPoints[j].pt - guidance.predictedTrainPixels[i];
@@ -471,14 +514,19 @@ namespace cgmli {
                     const auto cell=[&](double coordinate,int limit) { return int(std::clamp(std::floor(coordinate/cellSize),0.0,double(limit-1))); };
                     for(int y=cell(p.y-radius,rows);y<=cell(p.y+radius,rows);++y)
                         for(int x=cell(p.x-radius,columns);x<=cell(p.x+radius,columns);++x)
-                            for(int j:grid[size_t(y)*columns+x]) consider(j);
+                            for(int j:grid[size_t(y)*columns+x]) consider(j,true);
+                } else if(guidance.useSphericalGeometry && !rotationOnly && train.rows>=64
+                          && queryPlaneNorm>std::max(1.e-6,2*sineThreshold)) {
+                    // Build lazily: projected map jobs never pay for the spherical index.
+                    if(planes.next.empty()) planes.build(translation,bearingsT,validT,trainPlaneNorm);
+                    planes.visit(rotated,queryPlaneNorm,sineThreshold,consider);
                 } else if(options_.maxOctaveDifference>=0) {
                     const long long lo=static_cast<long long>(queryPoints[i].octave)-options_.maxOctaveDifference;
                     const long long hi=static_cast<long long>(queryPoints[i].octave)+options_.maxOctaveDifference;
                     const int first=int(std::max(lo,static_cast<long long>(std::numeric_limits<int>::min())));
                     for(auto bucket=trainOctaves.lower_bound(first);bucket!=trainOctaves.end() && bucket->first<=hi;++bucket)
-                        for(int j:bucket->second) consider(j);
-                } else for(const auto& bucket:trainOctaves) for(int j:bucket.second) consider(j);
+                        for(int j:bucket->second) consider(j,false);
+                } else for(const auto& bucket:trainOctaves) for(int j:bucket.second) consider(j,false);
             }
             if(statistics) statistics->traversalMs=milliseconds(traversalStarted);
             const auto selectionStarted=std::chrono::steady_clock::now();

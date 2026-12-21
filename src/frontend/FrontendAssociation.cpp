@@ -18,7 +18,7 @@
 #include <tuple>
 #include <atomic>
 #include <chrono>
-#include <thread>
+#include <opencv2/core/utility.hpp>
 #include <exception>
 #include <cstring>
 #include <sstream>
@@ -311,6 +311,8 @@ namespace cgmli {
                 features::OrbBearings bearings;
                 features::OrbWordRows words;
                 features::OrbTrainIndex trainIndex;
+                // Borrowed from plan.finitePoints, immutable until all jobs join.
+                std::vector<const Eigen::Vector3d*> world;
                 std::vector<uint8_t> queryEnabled, trainEnabled,queryPriorities, evidenceTiers;
             };
             std::map<uint64_t, std::vector<PreparedCamera>> prepared;
@@ -325,6 +327,7 @@ namespace cgmli {
                     value.queryPriorities.resize(frame.numKeypoints(c));
                     if (recoverySearch) value.evidenceTiers.resize(frame.numKeypoints(c));
                     value.words.resize(frame.numKeypoints(c));
+                    value.world.resize(frame.numKeypoints(c),nullptr);
                     if (frame.id() == current->id()) {
                         Eigen::VectorXd intrinsics;frame.geometry(c)->getIntrinsics(intrinsics);
                         const float radius=options.okvisTracking && matureOnly
@@ -340,9 +343,12 @@ namespace cgmli {
                         const LandmarkId identity(frame.landmarkId(c,k));
                         value.queryPriorities[k]=identity.isInitialised()?1:0;
                         if (recoverySearch) value.evidenceTiers[k]=uint8_t(tier(identity));
-                        const auto metadata=estimator.window().landmarks().find(identity);
-                        if(frame.id()!=current->id() && metadata && !metadata->initialized && !retiredSeedIds.count(identity))
-                            plan.sourceSeedIds.insert(identity);
+                        if(identity.isInitialised()) {
+                            const auto point=points.find(identity);
+                            if(point!=points.end()) value.world[k]=&point->second;
+                            else if(frame.id()!=current->id() && !retiredSeedIds.count(identity) &&
+                                estimator.window().landmarks().find(identity)) plan.sourceSeedIds.insert(identity);
+                        }
                         value.trainEnabled[k] = !consumed && !observed;
                         if (!bearing(frame, key, value.bearings[k])) value.bearings[k].setConstant(std::numeric_limits<double>::quiet_NaN());
                     }
@@ -395,32 +401,46 @@ namespace cgmli {
                 candidates.insert(candidates.end(), result.matches.begin(), result.matches.end());
                 };
             const auto parallelFor = [&](size_t count, const auto& operation) {
-// 任务索引由 relaxed 原子递增分发；每任务只写自己的 Result 槽。主线程也参与执行，所有 worker join 后才归并异常和匹配。
-                std::atomic<size_t> next{ 0 }; std::vector<std::thread> workers;
-                const auto work = [&]() { for (;;) { const size_t i = next.fetch_add(1, std::memory_order_relaxed); if (i >= count) break; operation(i); } };
-                try { for (size_t t = 1; t < std::min(options.matchingThreads, count); ++t) workers.emplace_back(work); work(); }
-                catch (...) { for (auto& worker : workers) worker.join(); throw; }
-                for (auto& worker : workers) worker.join();
-                };
+                const int workers=static_cast<int>(std::min(options.matchingThreads,count));
+                if(workers<=1) {
+                    for(size_t i=0;i<count;++i) operation(i);
+                    return;
+                }
+                // Reuse OpenCV workers across the map, temporal and stereo
+                // stages. Each worker drains the same queue of private slots.
+                std::atomic<size_t> next{0};
+                cv::parallel_for_(cv::Range(0,workers),[&](const cv::Range&) {
+                    for(;;) {
+                        const auto i=next.fetch_add(1,std::memory_order_relaxed);
+                        if(i>=count) break;
+                        operation(i);
+                    }
+                },workers);
+            };
 // 成熟地图通道按 landmark 收集多个历史代表，再针对每个目标相机选视角和距离较近的代表。
 // 同身份代表共享组号，ratio 的次近邻仍须来自另一地图点。
             if ((plan.stagedUsed || matureOnly) && !seedsOnly && !motionOnly) {
                 struct Representative { KeypointIdentifier key; double score; };
                 std::map<LandmarkId, std::vector<KeypointIdentifier>> observations;
-                for (const auto& source : plan.sources) for (size_t q = 0; q < source.second->numFrames(); ++q)
+                for (const auto& source : plan.sources) for (size_t q = 0; q < source.second->numFrames(); ++q) {
+                    const auto& preparedQuery=immutable.at(source.second->id()).at(q);
                     for (size_t k = 0; k < source.second->numKeypoints(q); ++k) {
-                        const LandmarkId id(source.second->landmarkId(q, k));
-                        if (points.count(id) && immutable.at(source.second->id()).at(q).queryEnabled[k])
-                            observations[id].push_back({ source.second->id(),q,k });
+                        if (preparedQuery.world[k] && preparedQuery.queryEnabled[k])
+                            observations[LandmarkId(source.second->landmarkId(q,k))].push_back({ source.second->id(),q,k });
                     }
+                }
                 std::vector<Result> mapResults(current->numFrames());
                 parallelFor(current->numFrames(), [&](size_t t) { try {
                     auto& result = mapResults[t]; const auto guidanceStarted = std::chrono::steady_clock::now();
                     if(!current->numKeypoints(t)) return;
                     const auto& trainCache = immutable.at(current->id()).at(t); const auto T_CW = trainCache.T_WC.inverse();
-                    cv::Mat descriptors; std::vector<cv::KeyPoint> keys; features::OrbBearings rays;
+                    std::vector<cv::KeyPoint> keys;
                     std::vector<cv::Point2f> projections;
                     features::OrbWordRows words; std::vector<uint64_t> identities; std::vector<KeypointIdentifier> owners;
+                    const size_t capacity=observations.size()*options.mapDescriptorsPerLandmark;
+                    keys.reserve(capacity); projections.reserve(capacity); words.reserve(capacity);
+                    identities.reserve(capacity); owners.reserve(capacity);
+                    std::vector<Representative> representatives;
                     Eigen::VectorXd intrinsics;current->geometry(t)->getIntrinsics(intrinsics);
                     const float searchRadius=options.okvisTracking
                         ?float(3+.5*(intrinsics[0]+intrinsics[1])*(options.imuPrediction?.06:.34)):options.searchRadiusPixels;
@@ -438,9 +458,8 @@ namespace cgmli {
                             } else if(status!=cameras::ProjectionStatus::Successful || !usablePixel(*current->geometry(t),projection)) continue;
                         }
                         const Eigen::Vector3d currentView = appearance?Eigen::Vector3d::UnitZ().eval():Eigen::Vector3d((world - trainCache.T_WC.r()).normalized());
-                        const Eigen::Vector3d expectedBearing = pc.normalized();
                         const double distance = appearance?1.0:(world - trainCache.T_WC.r()).norm();
-                        std::vector<Representative> representatives;
+                        representatives.clear();
                         for (const auto& key : point.second) {
                             const auto& pose = immutable.at(key.frameId).at(key.cameraIndex).T_WC;
                             const Eigen::Vector3d delta = world - pose.r(); const double range = delta.norm();
@@ -463,11 +482,14 @@ namespace cgmli {
                                 cv::Point2f(float(projection.x()),float(projection.y()));
                             keys.push_back(kp);projections.emplace_back(float(projection.x()),float(projection.y()));
                             words.push_back(immutable.at(key.frameId).at(key.cameraIndex).words[key.keypointIndex]);
-                            descriptors.push_back(frame.descriptors(key.cameraIndex).row(int(key.keypointIndex)));
-                            rays.push_back(expectedBearing); identities.push_back(point.first.value()); owners.push_back(key);
+                            identities.push_back(point.first.value()); owners.push_back(key);
                         }
                     }
                     if (keys.empty()) return;
+                    // words already owns the exact 32-byte rows. The matcher borrows
+                    // them synchronously. A second growing descriptor Mat is redundant.
+                    static_assert(sizeof(features::OrbDescriptorWords)==32);
+                    const cv::Mat descriptors(int(words.size()),32,CV_8UC1,words.data());
                     features::OrbMatchGuidance guidance;
                     guidance.cudaSession=cudaMatcher;
                     if(descriptorSource) guidance.deviceTrain=descriptorSource->cudaDescriptorRows(t);
@@ -477,14 +499,10 @@ namespace cgmli {
 // winning finite-point bearing before claiming it below.
                     guidance.useSphericalGeometry = false;
                     guidance.queryCamera = current->geometry(t); guidance.trainCamera = current->geometry(t);
-                    guidance.queryBearings = &rays; guidance.trainBearings = &trainCache.bearings;
                     guidance.queryWords = &words; guidance.trainWords = &trainCache.words; guidance.trainIndex = &trainCache.trainIndex;
                     guidance.queryIdentities = &identities; guidance.trainEnabled = trainCache.trainEnabled;
                     guidance.searchRadiusPixels=searchRadius;
-                    if(!appearance) {
-                        if(options.okvisTracking) guidance.predictedTrainPixels=projections;
-                        else for(const auto& key:keys) guidance.predictedTrainPixels.push_back(key.pt);
-                    }
+                    if(!appearance) guidance.predictedTrainPixels=std::move(projections);
                     auto mapOptions = options.matcher; mapOptions.rotationThresholdRadians = options.okvisTracking?.49:std::min(options.maximumAngularError, 0.49);
                     features::OrbMatcher mapMatcher(mapOptions); std::vector<cv::DMatch> matches;
                     result.guidanceMs = milliseconds(guidanceStarted);
@@ -542,10 +560,10 @@ namespace cgmli {
                 guidance.queryEnabled = queryCache.queryEnabled; guidance.trainEnabled = trainCache.trainEnabled;
                 if(seedsOnly) for(size_t k=0;k<guidance.queryEnabled.size();++k) {
                     const LandmarkId identity(source.landmarkId(q,k));
-                    if(!identity.isInitialised() || points.count(identity)) guidance.queryEnabled[k]=0;
+                    if(!identity.isInitialised() || queryCache.world[k]) guidance.queryEnabled[k]=0;
                 }
                 if(motionOnly && !stereo) for(size_t k=0;k<guidance.queryEnabled.size();++k)
-                    if(points.count(LandmarkId(source.landmarkId(q,k)))) guidance.queryEnabled[k]=0;
+                    if(queryCache.world[k]) guidance.queryEnabled[k]=0;
                 guidance.queryBearings = &queryCache.bearings; guidance.trainBearings = &trainCache.bearings;
                 guidance.queryWords = &queryCache.words; guidance.trainWords = &trainCache.words;
                 guidance.queryPriorities=&queryCache.queryPriorities;
@@ -553,18 +571,18 @@ namespace cgmli {
                 if (mapReady[t]) {
                     for (size_t k = 0; k < guidance.trainEnabled.size(); ++k) if (mapClaimed[t][k]) guidance.trainEnabled[k] = 0;
                     if (!stereo) for (size_t k = 0; k < guidance.queryEnabled.size(); ++k)
-                        if (points.count(LandmarkId(source.landmarkId(q, k)))) guidance.queryEnabled[k] = 0;
+                        if (queryCache.world[k]) guidance.queryEnabled[k] = 0;
                 }
                 guidance.allowUnpredictedQueries = true; guidance.searchRadiusPixels = options.searchRadiusPixels;
                 const float unavailable = std::numeric_limits<float>::quiet_NaN();
-                guidance.predictedTrainPixels.assign(source.numKeypoints(q), cv::Point2f(unavailable, unavailable));
-                const auto T_CW = T_WT.inverse();
-                for (size_t i = 0; i < source.numKeypoints(q); ++i) {
-                    if (!guidance.queryEnabled[i]) continue;
-                    const LandmarkId id(source.landmarkId(q, i)); const auto point = points.find(id);
-                    Eigen::Vector2d projected;
-                    if (!appearance && point != points.end()) {
-                        const Eigen::Vector3d& world = point->second;
+                // A ready map already disabled all mature temporal queries.
+                // Empty predictions with allowUnpredictedQueries retain every seed.
+                if(!appearance && (stereo || !mapReady[t])) {
+                    const auto T_CW=T_WT.inverse();
+                    for (size_t i = 0; i < source.numKeypoints(q); ++i) {
+                        if (!guidance.queryEnabled[i] || !queryCache.world[i]) continue;
+                        const Eigen::Vector3d& world = *queryCache.world[i];
+                        Eigen::Vector2d projected;
 // Vector3 multiplication rotates directions only in this project.
 // A finite map point requires the complete affine transformation.
                         const Eigen::Vector3d pc = T_CW.C() * world + T_CW.r();
@@ -572,6 +590,8 @@ namespace cgmli {
                             || !usablePixel(*current->geometry(t), projected)) {
                             guidance.queryEnabled[i] = 0; continue;
                         }
+                        if(guidance.predictedTrainPixels.empty())
+                            guidance.predictedTrainPixels.assign(source.numKeypoints(q),cv::Point2f(unavailable,unavailable));
                         guidance.predictedTrainPixels[i] = cv::Point2f(float(projected.x()), float(projected.y()));
                     }
                 }
@@ -667,8 +687,19 @@ namespace cgmli {
 // Merge in job order, then sort by the original distance/key ordering so thread
 // scheduling cannot change track ownership or tie resolution.
             const auto runJobs = [&](const std::vector<size_t>& indices) {
-                parallelFor(indices.size(), [&](size_t item) {
-                    const auto index = indices[item];
+                // Dispatch large camera pairs first. Map-claimed targets are
+                // already masked out by collect(). Commit in original order.
+                auto schedule=indices;
+                if(indices.size()>options.matchingThreads && options.matchingThreads>1) {
+                    const auto load=[&](size_t i) {
+                        const auto& job=jobs[i];
+                        const auto claimed=mapReady[job.t]?plan.stageMapMatches[job.t]:0;
+                        return job.source->numKeypoints(job.q)*(current->numKeypoints(job.t)-claimed);
+                    };
+                    std::stable_sort(schedule.begin(),schedule.end(),[&](size_t a,size_t b){return load(a)>load(b);});
+                }
+                parallelFor(schedule.size(), [&](size_t item) {
+                    const auto index = schedule[item];
                     try { const auto& job = jobs[index]; collect(*job.source, job.q, job.t, job.stereo, results[index]); }
                     catch (...) { results[index].error = std::current_exception(); }
                     });
@@ -691,28 +722,37 @@ namespace cgmli {
             }
             runJobs(primary);
             if (plan.stagedUsed && !matureOnly && !seedsOnly && !motionOnly) {
+                // Count each target keypoint once, even if another source
+                // also predicts it. Consume only matches added since last round.
+                const size_t cameras=current->numFrames();
+                std::vector<std::vector<uint8_t>> seen(cameras);
+                for(size_t c=0;c<cameras;++c) seen[c].resize(current->numKeypoints(c));
+                std::vector<size_t> support(cameras),existing(cameras);
+                std::vector<unsigned> sectorMask(cameras);
+                size_t cursor=0;
                 const auto weakCoverage = [&](std::vector<size_t>& counts, std::vector<unsigned>& sectors,std::vector<size_t>& existingCounts) {
-                    std::vector<std::set<size_t>> covered(current->numFrames()),existingCovered(current->numFrames());
-                    sectors.assign(current->numFrames(), 0); counts.assign(current->numFrames(), 0);
-                    existingCounts.assign(current->numFrames(),0);
-                    const auto cover = [&](const KeypointIdentifier& key) {
-                        if (key.frameId != current->id()) return;
-                        const auto& point = current->keypoints(key.cameraIndex)[key.keypointIndex].pt;
-                        covered[key.cameraIndex].insert(key.keypointIndex);
-                        const int sector = int(point.x >= current->geometry(key.cameraIndex)->imageWidth() * 0.5)
-                            + 2 * int(point.y >= current->geometry(key.cameraIndex)->imageHeight() * 0.5);
-                        sectors[key.cameraIndex] |= 1u << sector;
-                        };
-                    for (const auto& match : candidates) {
-                        cover(match.first); cover(match.second);
-                        if(match.first.frameId!=current->id()
-                            && plan.sources.at(StateId(match.first.frameId))->landmarkId(match.first.cameraIndex,match.first.keypointIndex))
-                            existingCovered[match.second.cameraIndex].insert(match.second.keypointIndex);
+                    const auto cover=[&](const KeypointIdentifier& key,bool known) {
+                        if(key.frameId!=current->id()) return;
+                        const auto c=key.cameraIndex,k=key.keypointIndex;
+                        auto& flags=seen[c][k];
+                        if(known && !(flags&2)) { ++existing[c]; flags|=2; }
+                        if(flags&1) return;
+                        flags|=1; ++support[c];
+                        const auto& point=current->keypoints(c)[k].pt;
+                        const int sector=int(point.x>=current->geometry(c)->imageWidth()*0.5)
+                            +2*int(point.y>=current->geometry(c)->imageHeight()*0.5);
+                        sectorMask[c]|=1u<<sector;
+                    };
+                    for(;cursor<candidates.size();++cursor) {
+                        const auto& match=candidates[cursor];
+                        const bool known=match.first.frameId!=current->id()
+                            && plan.sources.at(StateId(match.first.frameId))->landmarkId(match.first.cameraIndex,match.first.keypointIndex);
+                        cover(match.first,false); cover(match.second,known);
                     }
-                    std::vector<uint8_t> weak(current->numFrames(), 0);
-                    for (size_t c = 0; c < current->numFrames(); ++c) if (current->numKeypoints(c)) {
-                        counts[c] = covered[c].size(); const unsigned mask = sectors[c];
-                        existingCounts[c]=existingCovered[c].size();
+                    counts=support; sectors=sectorMask; existingCounts=existing;
+                    std::vector<uint8_t> weak(cameras,0);
+                    for(size_t c=0;c<cameras;++c) if(current->numKeypoints(c)) {
+                        const unsigned mask=sectors[c];
                         const bool twoSectors = mask && (mask & (mask - 1));
 // New texture candidates do not certify continuation of the
 // map/seed identities. Retain a small independent existing-ID
@@ -753,11 +793,36 @@ namespace cgmli {
                         if (weak[job.t] && (job.q == job.t || StateId(job.source->id()) == latestSource)) expansion.push_back(i);
                         else deferred.push_back(i);
                     }
-// First recover same-camera history and newest cross-camera handoffs
-// for deficient targets. Do not cull temporal pairs by FOV overlap.
-                    plan.expansionJobs = expansion.size(); runJobs(expansion);
-                    std::vector<unsigned> expandedSectors;
-                    weak = weakCoverage(plan.stageExpandedMatches, expandedSectors,plan.stageExpandedExistingMatches);
+                    plan.stageExpandedMatches=plan.stagePrimaryMatches;
+                    plan.stageExpandedExistingMatches=plan.stagePrimaryExistingMatches;
+                    if(!expansion.empty()) {
+                        std::vector<unsigned> expandedSectors;
+                        const bool progressive=options.searchMode==Options::SearchMode::Guided &&
+                            !recovery.translationUncertain && !recoverySearch && options.imuPrediction;
+                        // Prefer recent same-camera continuations, then the
+                        // newest cross-camera handoff, then older history.
+                        std::vector<std::vector<size_t>> queues(cameras);
+                        for(auto it=expansion.rbegin();it!=expansion.rend();++it) {
+                            const auto& job=jobs[*it];
+                            queues[job.t].push_back(*it);
+                        }
+                        for(auto& q:queues) if(q.size()>1) {
+                            const auto same=std::find_if(q.begin(),q.end(),[&](size_t i){ return jobs[i].q==jobs[i].t; });
+                            if(same!=q.end()) std::rotate(q.begin(),same,same+1);
+                        }
+                        for(size_t round=0;;++round) {
+                            std::vector<size_t> wave;
+                            if(!progressive) wave=expansion;
+                            else for(size_t c=0;c<cameras;++c)
+                                if(weak[c] && round<queues[c].size()) wave.push_back(queues[c][round]);
+                            if(wave.empty()) break;
+                            plan.expansionJobs+=wave.size(); runJobs(wave);
+                            weak=weakCoverage(plan.stageExpandedMatches,expandedSectors,plan.stageExpandedExistingMatches);
+                            if(!progressive) break;
+                            ++plan.adaptiveRounds;
+                        }
+                        plan.savedHistoryJobs=expansion.size()-plan.expansionJobs;
+                    }
                     std::vector<size_t> broad;
                     for (auto i : deferred) if (weak[jobs[i].t]) broad.push_back(i);
                     plan.broadJobs = broad.size(); plan.broadFallback = !broad.empty();

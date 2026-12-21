@@ -105,7 +105,7 @@ namespace cgmli {
 
         // 拷贝并归一射线，保证不改调用者输入；PoseLib 内部世界到参考系模型最后取逆发布。
         PoseSolverResult AbsolutePoseSolver::solve(const AbsolutePoseCorrespondences& correspondences,
-            const kinematics::Transformation* initialT_WS) const {
+            const kinematics::Transformation* initialT_WS,bool verifyPrediction) const {
             PoseSolverResult result;
             if (!detail::validOptions(options_) || (initialT_WS && !detail::validPose(*initialT_WS))) return result;
             // 求解器归一化的是副本，不重排对应；inliers 原下标因此仍能安全映回调用方 observations。
@@ -121,6 +121,13 @@ namespace cgmli {
             ransacOptions.score_initial_model = initialT_WS != nullptr;
             // GP3P uses p_S = R_SW * p_W + t_SW. The project API returns T_WS.
             if (initialT_WS) best = detail::toPoseLib(initialT_WS->inverse());
+            if(verifyPrediction && initialT_WS) {
+                result=estimator.verifyPrediction(best,6,true);
+                if(result.success()) {
+                    result.pose=result.pose.inverse();
+                    return result;
+                }
+            }
             const auto stats = poselib::ransac<AbsolutePoseEstimator>(estimator, ransacOptions, &best);
             // 最终按六维可观测性验收并标记绝对位姿尺度可观测；finish 返回前不会暴露无效候选。
             result = estimator.finish(best, stats, 6, true);

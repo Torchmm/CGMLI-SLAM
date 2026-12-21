@@ -311,6 +311,8 @@ struct PriorFormationStatistics {
 struct LinearizationTiming {
     double setupMs=0, evaluateMs=0, normalMs=0;
     int normalThreads=1;
+    int reusedPriorColumns=0;
+    bool squareRootSchur=false;
     bool gpuFactors=false,gpuNormal=false,gpuSchur=false,gpuEigen=false;
 };
 
@@ -429,7 +431,9 @@ struct SolveBudget {
     bool skipPreNis=false; ///< The post-solve gate still runs before accepting or marginalizing.
     bool latestTwoPoseVelocityOnly=false; ///< Refine the two newest poses and velocities before evicting the penultimate state.
     bool gateLightweightNewImuNis=false; ///< Apply the newest-edge NIS limit in a two-frame solve.
+    bool conditionOnHistory=false; ///< LVIO motion update. Keep historical states and structure fixed only during nonlinear iterations.
     bool allowOnlineSchur=true; ///< Retries can force the original Ceres solve.
+    double maxWindowImuMedianNis=0.0; ///< Reject inconsistent windows before marginalization. Zero disables the guard.
     // Return a reason for a candidate calibration block outside its physical range.
     std::function<std::string(const ParameterBlock&)> calibrationBlockViolation;
 };

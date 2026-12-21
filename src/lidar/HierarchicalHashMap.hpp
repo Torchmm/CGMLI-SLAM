@@ -1,5 +1,5 @@
 // 阅读导引：分层哈希体素地图统一主机接口，隐藏 CPU 容器或 CUDA 设备池；并非指针八叉树。
-// 输入点/查询/中心均在世界系米制坐标；容量是初始分配，空间保留范围由 radius 裁剪。
+// 输入点/查询/中心均在世界系米制坐标；按 radius 裁剪，内存压力下优先保留近处的完整根体素及后代。
 #pragma once
 #include "HashVoxelMath.hpp"
 #include <memory>
@@ -11,12 +11,16 @@ namespace cgmli::lidar {
 // query 返回与输入同序的关联值；points 为限量显示数据，不能当作完整地图测量集。
 class HierarchicalHashMap {
 public:
-    struct Statistics {size_t nodes=0,planes=0,split=0,nonPlanar=0;int dropped=0;};
+    struct Statistics {
+        size_t nodes=0,planes=0,split=0,nonPlanar=0;
+        int dropped=0; // Unexpected allocation/hash failures. Pressure skips are counted separately.
+        uint64_t poolBytes=0,peakPoolBytes=0,capacity=0,pressureEvents=0,skippedGroups=0,evictedNodes=0;
+    };
     explicit HierarchicalHashMap(hashvoxel::Options,bool useCuda);
     ~HierarchicalHashMap();
 // 按值接收待插入世界样本，内部按根体素稳定分组；center 为本次局部地图裁剪中心，
-// stamp 标记节点本批更新，不以存储容量限制地图历史长度。
-    void insert(std::vector<hashvoxel::Sample>,hashvoxel::Vec center,uint64_t stamp);
+// 压力下优先接收近场的整组点，返回本次实际准入的样本点数。
+    size_t insert(std::vector<hashvoxel::Sample>,hashvoxel::Vec center,uint64_t stamp);
     std::vector<hashvoxel::Association> query(const std::vector<hashvoxel::Query>&) const;
     std::vector<hashvoxel::Vec> points(size_t maximum,bool planeCenters=false) const;
     Statistics statistics() const;

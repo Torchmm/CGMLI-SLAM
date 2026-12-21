@@ -1,4 +1,5 @@
 #include <pipeline/RuntimeStationarity.hpp>
+#include <pipeline/VisualRecovery.hpp>
 #define CGMLI_HAS_RUNTIME_ZUPT 1
 // Standalone numerical/integration regressions. Not compiled or executed by the
 // static-only workflow; register a dedicated test target before running these.
@@ -26,6 +27,66 @@
 
 namespace cgmli {
 struct ThreadedSlamRegressionAccess {
+    static bool isolateBadVisualSeed(ThreadedSlam& slam,const ImuMeasurementDeque& imu) {
+        using backend::SensorHealth;
+        std::string error;
+        backend::StateEstimate previous;
+        for(uint64_t i=1;i<=3;++i) {
+            backend::StateEstimate state;
+            state.id=StateId(i);
+            state.timestamp.fromNSec(100000000ULL*i);
+            state.visual=SensorHealth::Valid;
+            auto frame=std::make_shared<MultiFrame>(slam.parameters_.nCameraSystem,state.timestamp,i);
+            std::vector<cv::KeyPoint> pixels;
+            for(int k=0;k<10;++k) pixels.emplace_back(50.f+6*k,80.f,31.f);
+            frame->resetKeypoints(0,pixels);
+            if(i==3) slam.stagedCheckpoint_=slam.estimator_;
+            if(!slam.estimator_.addStates(*frame,state,imu,error)) throw std::runtime_error(error);
+            if(i>1 && !slam.estimator_.addFactor(factor::makeBodyImuRecord(imu,slam.parameters_.imu,previous,state)).accepted())
+                throw std::runtime_error("test IMU staging");
+            if(i==3) {
+                slam.pendingFrame_=frame;
+                slam.pendingPrediction_=state;
+                slam.pendingPredictionSeconds_=.1;
+                slam.pendingImu_=imu;
+                slam.lidarIntervals_.emplace_back();
+                auto& scan=slam.lidarIntervals_.back();
+                scan.id=previous.id; scan.begin=previous.timestamp; scan.end=state.timestamp;
+                auto& update=scan.prepared.emplace();
+                update.bootstrap=false; update.rank=6; update.translation.ratio=1;
+                for(int j=0;j<18;++j) {
+                    auto& m=update.matches.emplace_back();
+                    m.normal=Eigen::Vector3d::Unit(j%3);
+                    m.pointInBody=m.center=Eigen::Vector3d(j%5,j/5,2.);
+                    m.invSigma=10;
+                }
+            }
+            previous=state;
+        }
+        // These new anchors must not be published if the current frame
+        // cannot supply ten independent, usable observations.
+        for(uint64_t k=0;k<10;++k)
+            if(!slam.estimator_.addLandmark(LandmarkId(k+1),{3,0,k},.2,error)) throw std::runtime_error(error);
+        slam.pendingVisualLandmarks_=10;
+        slam.pendingAssociation_.okvisTracking=false;
+        slam.pendingAssociation_.trackingAccepted=true;
+        slam.lidarSupportedThisStep_=true;
+        slam.optimizationAttempts_=1;
+        slam.optimizationRetryable_=true;
+        if(!slam.stageLidar(slam.estimator_)) return false;
+        auto& scan=slam.lidarIntervals_.front();
+        scan.prepared->translation.ratio=0;
+        if(slam.prepareVisualRetry(true) || !slam.estimator_.window().landmarks().find(LandmarkId(1))) return false;
+        scan.prepared->translation.ratio=1;
+        if(!slam.prepareVisualRetry(true) || !slam.pendingBudget_.conditionOnHistory ||
+            slam.stagedCheckpoint_->numFrames()!=2 || slam.pendingAssociation_.trackingAccepted ||
+            slam.pendingVisualLandmarks_ || slam.estimator_.window().landmarks().find(LandmarkId(1)) ||
+            scan.factorIds.size()!=18 || slam.stagedLidar_.size()!=1) return false;
+        for(auto id:scan.factorIds) if(!slam.estimator_.window().graph().factors.at(id).participates()) return false;
+        const auto solve=slam.estimator_.optimize(std::nullopt,{},{},{},slam.pendingBudget_);
+        if(!solve.accepted) throw std::runtime_error(solve.message);
+        return solve.snapshot && solve.snapshot->imuOnly && solve.snapshot->states.size()==3;
+    }
     static bool okvisUsesFrontendSupportPolicy(ThreadedSlam& slam) {
         const StateId id(1);slam.pendingFrame_=std::make_shared<MultiFrame>(slam.parameters_.nCameraSystem,Time(1,0),1);
         backend::BackendGraph graph;
@@ -40,14 +101,26 @@ struct ThreadedSlamRegressionAccess {
             factor.keys.push_back({backend::BlockKind::Landmark,n});graph.factors.emplace(n,std::move(factor));
         }
         std::string error;slam.pendingAssociation_.okvisTracking=false;
-        const bool legacyRejected=!slam.validateSolution(graph,error);
+        bool lostVisualSupport=false;
+        const bool legacyRejected=!slam.validateSolution(graph,error,lostVisualSupport) && lostVisualSupport;
         slam.pendingAssociation_.okvisTracking=true;error.clear();
-        return legacyRejected&&slam.validateSolution(graph,error);
+        return legacyRejected && slam.validateSolution(graph,error,lostVisualSupport) && !lostVisualSupport;
     }
     static double imuHistorySeconds(const ThreadedSlam& slam) {
         return slam.imuBuffer_.size()<2?0:(slam.imuBuffer_.back().timeStamp-slam.imuBuffer_.front().timeStamp).toSec();
     }
     static bool finish(ThreadedSlam& slam) { return slam.waitForOptimization(); }
+    static bool ingestedFirstFrame(const ThreadedSlam& slam) {
+        return slam.pendingAssociation_.trackingPath!="ingestion_failed";
+    }
+    static bool simulateCommitFailure(ThreadedSlam& slam) {
+        slam.optimizationThread_.join();
+        if (!slam.accepted_) throw std::runtime_error("expected a solved frame");
+        // A failed map commit leaves the backend advanced without a history entry.
+        slam.localHistory_.erase(StateId(slam.pendingFrame_->id()));
+        slam.optimizationError_=std::make_exception_ptr(std::runtime_error("map commit failed"));
+        return slam.finishOptimization();
+    }
     static bool takeImages(ThreadedSlam& slam,std::vector<CameraMeasurement>& packet) {
         ThreadedSlam::EpochInput epoch;
         if(!slam.epochQueue_.PopNonBlocking(&epoch)) return false;
@@ -296,6 +369,108 @@ void failedSolveRollbackPreservesNextFrame() {
         require(!slam.hasPendingWork(),"failed input does not occupy the writer slot forever");
     }
 }
+void unaidedTimeoutStopsPropagation() {
+    auto p=parameters();
+    ThreadedSlam slam(p,""); slam.setBlocking(true);
+    cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128));
+    auto imu=samples(8.0);
+    for (int i=0;i<=21;++i) {
+        const double t=2.5+0.25*i;
+        while (!imu.empty() && imu.front().timeStamp<=timeAt(t+0.05)) {
+            const auto& m=imu.front();
+            require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue unaided IMU");
+            imu.pop_front();
+        }
+        require(slam.addImages(timeAt(t),{{0,blank},{1,blank}}),"enqueue unaided frame");
+        if (i<=20) require(slam.processFrame() && ThreadedSlamRegressionAccess::finish(slam),"bounded IMU propagation allowed");
+        else require(!slam.processFrame() && slam.hasFatalError(),"stop before publishing more than five unaided seconds");
+    }
+    slam.stopThreading();
+}
+void stationaryReinitializationAfterLoss() {
+    for(bool textured:{true,false}) {
+        auto p=parameters();
+        p.estimator.max_unaided_seconds=0.5;
+        p.estimator.reinitialization_timeout_s=5;
+        p.imu.zupt.enabled=true; // Zero velocity alone cannot restore visual support.
+        p.imu.zupt.require_visual_confirmation=false;
+        std::vector<std::pair<uint64_t,uint64_t>> published;
+        ThreadedSlam slam(p,""); slam.setBlocking(true);
+        slam.setOptimisedGraphCallback([&](const State& state,const TrackingState& tracking,
+            std::shared_ptr<const AlignedMap<StateId,State>> updates,std::shared_ptr<const MapPointVector>) {
+            if(tracking.segment && updates->begin()->first.value()<=3)
+                throw std::runtime_error("reinitialized window retained an old state");
+            published.emplace_back(state.id.value(),tracking.segment);
+        });
+        for(const auto& m:samples(9.0)) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"recovery IMU");
+        cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128)),pattern(160,160,CV_8UC1);
+        cv::RNG rng(1234); rng.fill(pattern,cv::RNG::UNIFORM,0,256);
+        cv::Mat shifted=blank.clone();
+        pattern.colRange(0,150).copyTo(shifted.colRange(10,160));
+        for(int i=0;i<=24;++i) {
+            const auto& im=textured && i>=14?(i<18?pattern:shifted):blank;
+            require(slam.addImages(timeAt(2.5+i*0.25),{{0,im},{1,im}}),"recovery images");
+            for(int n=0;n<8 && slam.hasPendingWork() && !slam.hasFatalError();++n) slam.processFrame();
+            if(slam.hasFatalError()) break;
+            require(!slam.hasPendingWork(),"visual recovery must not stall");
+            if(textured && i==22) break;
+        }
+        slam.stopThreading();
+        require(published.size()>=3 && published[2].first==3 && published[2].second==0,"last allowed prediction");
+        if(textured) require(!slam.hasFatalError() && slam.awaitingReinitialization()
+            && ThreadedSlamRegressionAccess::ingestedFirstFrame(slam) && published.size()>3 && published[3].first==23
+            && published[3].second==1,"resume in a new segment only after fresh stationary image support");
+        else require(slam.hasFatalError() && published.size()==3 && slam.lastError().find("reinitialization")!=std::string::npos,
+            "a static IMU and blank images never produce repeated false restarts");
+    }
+}
+void stationaryLidarReinitializationAfterLoss() {
+    auto p=parameters();
+    p.mode=SlamMode::Lio;
+    p.lidar.emplace();
+    p.imu.zupt.enabled=true;
+    p.estimator.max_unaided_seconds=1.5;
+    p.estimator.reinitialization_timeout_s=6;
+    std::vector<TrackingState> published;
+    ThreadedSlam slam(p,""); slam.setBlocking(true);
+    slam.setOptimisedGraphCallback([&](const State&,const TrackingState& tracking,
+        std::shared_ptr<const AlignedMap<StateId,State>>,std::shared_ptr<const MapPointVector>) {
+        published.push_back(tracking);
+    });
+    for(const auto& m:samples(10.0))
+        require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"LIO recovery IMU");
+    bool waiting=false;
+    for(int i=25;i<=95;++i) {
+        const int64_t end=int64_t(i)*100000000;
+        std::vector<lidar::Point> scan;
+        if(i>=45) {
+            for(int a=-20;a<=20;++a) for(int b=-20;b<=20;++b) {
+                const float x=.1f*a,y=.1f*b;
+                scan.push_back({3,x,y}); scan.push_back({x,3,y}); scan.push_back({x,y,3});
+            }
+            for(size_t j=0;j<scan.size();++j)
+                scan[j].timestampNs=end-100000000+int64_t(j)*100000000/int64_t(scan.size());
+        }
+        require(slam.addLidarScan(end,std::move(scan)),"LIO recovery scan");
+        for(int n=0;n<8 && slam.hasPendingWork() && !slam.hasFatalError();++n) slam.processFrame();
+        require(!slam.hasPendingWork() && !slam.hasFatalError(),"LIO recovery must not stall");
+        waiting=waiting||slam.awaitingReinitialization();
+        if(waiting && !slam.awaitingReinitialization()) break;
+    }
+    slam.stopThreading();
+    require(waiting && !slam.awaitingReinitialization() && !published.empty() &&
+        published.back().segment==1 && published.back().trackingQuality==TrackingQuality::Good,
+        "LIO requires a fresh static scene and a fully constrained map after loss");
+}
+void failedCommitIsTerminal() {
+    auto p=parameters(); ThreadedSlam slam(p,""); slam.setBlocking(true);
+    for (const auto& m:samples(3.0)) require(slam.addImuMeasurement(m.timeStamp,m.measurement.accelerometers,m.measurement.gyroscopes),"enqueue commit IMU");
+    cv::Mat blank(160,160,CV_8UC1,cv::Scalar(128));
+    require(slam.addImages(timeAt(2.5),{{0,blank},{1,blank}}) && slam.processFrame(),"stage commit test");
+    require(!ThreadedSlamRegressionAccess::simulateCommitFailure(slam) && slam.hasFatalError(),"post-solve exception stops segment");
+    require(!slam.hasPendingWork() && !slam.processFrame(),"never solve the advanced frame twice");
+    slam.stopThreading();
+}
 void imuGapStopsCurrentSegment() {
     auto p=parameters(); auto data=samples(3.0);
     data.erase(std::remove_if(data.begin(),data.end(),[](const auto& m){return m.timeStamp>timeAt(2.6) && m.timeStamp<timeAt(2.7);}),data.end());
@@ -407,6 +582,20 @@ void nativeSecondNewestImuReplay() {
     };
     for(uint64_t id=1;id<=2;++id) require(window.append(state(id),error),"IMU replay state");
     require(window.addFactor(factor::makeBodyImuRecord(data,p.imu,state(1),state(2))).accepted(),"initial replayable IMU");
+    {
+        auto graph=window.graph();
+        const auto ready=[&] { return pipeline::completeImuEdge(graph,StateId(1),StateId(2),timeAt(.2),timeAt(.4)); };
+        require(ready() && !pipeline::completeImuEdge(graph,StateId(2),StateId(1),timeAt(.2),timeAt(.4)) &&
+            !pipeline::completeImuEdge(graph,StateId(1),StateId(2),timeAt(.2),timeAt(.5)),"retry requires exact IMU endpoints");
+        auto& edge=graph.factors.begin()->second;
+        edge.solveEnabled=false;
+        require(!ready(),"disabled IMU cannot certify recovery");
+        edge.solveEnabled=true;
+        auto partial=std::make_shared<backend::ImuFactorReplay>(*edge.imuReplay);
+        partial->completeSamples=false;
+        edge.imuReplay=partial;
+        require(!ready(),"partial IMU cannot certify recovery");
+    }
     auto trace=debug::artifactFile("second_newest_imu_replay.csv");
     if(trace) trace<<"frame,raw_samples,active_imu,prior_reused,residual_error,jacobian_error\n";
     for(uint64_t id=3;id<=4;++id) {
@@ -566,6 +755,115 @@ void scopedPoseVelocityKeepsWindowAndCalibration() {
             "GPU lightweight solve agrees with the host objective and respects IMU geometry");
     }
 #endif
+}
+void automaticEvictionKeepsImuChain() {
+    using namespace backend;
+    const auto p=parameters(); const auto data=samples(3.0);
+    BackendOptions options; options.windowSize=2; options.maxImuIntervalSeconds=0.5;
+    const auto state=[](uint64_t id) {
+        StateEstimate s; s.id=StateId(id); s.timestamp=timeAt(0.25*double(id)); return s;
+    };
+    FixedLagBackend backend(options); std::string error;
+    for(uint64_t id=1;id<=10;++id) {
+        require(backend.append(state(id),error),"automatic IMU chain append");
+        if(id==1) {
+            const auto& blocks=backend.window().graph().blocks;
+            require(backend.addFactor(makeParameterPrior(blocks.at(BlockKey::pose(StateId(1))),
+                Eigen::Matrix<double,6,6>::Identity())).accepted(),"anchor pose");
+            require(backend.addFactor(makeParameterPrior(blocks.at(BlockKey::speedBias(StateId(1))),
+                Eigen::Matrix<double,9,9>::Identity())).accepted(),"anchor velocity and bias");
+        } else {
+            require(backend.addFactor(factor::makeBodyImuRecord(data,p.imu,state(id-1),state(id))).accepted(),
+                "valid short IMU edge");
+        }
+        if(id<3) continue;
+        const auto expected=id%2 ? MarginalizationPolicy::MARGIN_SECOND_NEW : MarginalizationPolicy::MARGIN_OLD;
+        require(backend.window().choosePolicy()==expected,
+            "allow the exact duration boundary but retain the middle epoch before its IMU edge would be suppressed");
+        // In the first SECOND_NEW step the prior on pose 1 survives untouched.
+        // The outer rollback checkpoint is sufficient to protect it.
+        const auto retainedId=backend.window().graph().factors.begin()->first;
+        const auto retainedAddress=reinterpret_cast<uintptr_t>(&backend.window().graph().factors.begin()->second);
+        const auto result=backend.step();
+        require(result.accepted && result.marginalization && result.marginalization->policy==expected,
+            "automatic IMU-only window remains solvable during sustained visual outage");
+        const auto& window=backend.window();
+        require(result.marginalization->suppressedImuFactors==0 && result.marginalization->activeImuFactors==1
+            && window.size()==2 && window.valid(error),"automatic eviction never severs or duplicates the IMU chain");
+        const auto& factors=window.graph().factors;
+        if(id==3) require(reinterpret_cast<uintptr_t>(&factors.at(retainedId))==retainedAddress,
+            "checkpoint-backed eviction transfers retained factor nodes without cloning them");
+        const auto edge=std::find_if(factors.begin(),factors.end(),[](const auto& f){return f.second.imuReplay!=nullptr;});
+        require(edge!=factors.end() && edge->second.participates()
+            && edge->second.keys[0]==BlockKey::pose(window.order().front())
+            && edge->second.keys[2]==BlockKey::pose(StateId(id)),"live bridge joins both retained epochs");
+    }
+}
+void windowImuMedianRejectsBeforeCommit() {
+    using namespace backend;
+    const auto p=parameters(); const auto data=samples(1.5);
+    BackendOptions options; options.windowSize=3;
+    FixedLagBackend estimator(options); std::string error;
+    StateEstimate previous;
+    for(uint64_t id=1;id<=4;++id) {
+        StateEstimate s; s.id=StateId(id); s.timestamp=timeAt(id*0.25);
+        // Fixed, inconsistent displacements with zero velocity force a bad IMU residual.
+        s.T_WB.set(Eigen::Vector3d(0.02*id,0,0),Eigen::Quaterniond::Identity());
+        require(estimator.append(s,error),"IMU median state");
+        require(estimator.configureParameter(BlockKey::pose(s.id),true,{},{},error),"fixed pose");
+        if(id>1) require(estimator.addFactor(factor::makeBodyImuRecord(data,p.imu,previous,s)).accepted(),
+            "IMU median edge");
+        const auto& sb=estimator.window().graph().blocks.at(BlockKey::speedBias(s.id));
+        require(estimator.addFactor(makeParameterPrior(sb,1e5*Eigen::Matrix<double,9,9>::Identity())).accepted(),
+            "strong stationary velocity reference");
+        previous=s;
+    }
+    SolveBudget budget; budget.maxWindowImuMedianNis=1;
+    const auto rejected=estimator.step(std::nullopt,{},{},{},{},budget);
+    require(!rejected.accepted && rejected.solve.retryable && !rejected.marginalization
+        && rejected.solve.postSolveResiduals[1].medianNis>budget.maxWindowImuMedianNis
+        && rejected.message.find("median")!=std::string::npos && estimator.window().size()==4
+        && !estimator.snapshot(),"high IMU median rolls back before marginalization, leaving inputs for retry");
+    for(uint64_t id=2;id<=4;++id)
+        require(estimator.configureParameter(BlockKey::pose(StateId(id)),false,{},{},error),"release inconsistent pose");
+    const auto recovered=estimator.step(std::nullopt,{},{},{},{},budget);
+    require(recovered.accepted && recovered.marginalization && estimator.window().size()==3
+        && recovered.solve.postSolveResiduals[1].medianNis<=budget.maxWindowImuMedianNis,
+        "consistent retry publishes and evicts exactly once");
+}
+void disconnectedImuTailRequiresAnchor() {
+    using namespace backend;
+    const auto p=parameters(); const auto data=samples(2.0);
+    BackendOptions options; options.windowSize=3; options.maxImuIntervalSeconds=0.5;
+    FixedLagBackend estimator(options); std::string error;
+    StateEstimate previous;
+    for(uint64_t id=1;id<=4;++id) {
+        StateEstimate s; s.id=StateId(id); s.timestamp=timeAt(id==1?0.25:0.5+id*0.25);
+        require(estimator.append(s,error),"disconnected IMU tail append");
+        if(id>1) require(estimator.addFactor(factor::makeBodyImuRecord(data,p.imu,previous,s)).accepted(),
+            "short tail after a storage-only interval");
+        const auto& blocks=estimator.window().graph().blocks;
+        if(id==1) require(estimator.addFactor(makeParameterPrior(blocks.at(BlockKey::pose(s.id)),
+            Eigen::Matrix<double,6,6>::Identity())).accepted(),"anchor old trajectory");
+        if(id<=2) require(estimator.addFactor(makeParameterPrior(blocks.at(BlockKey::speedBias(s.id)),
+            Eigen::Matrix<double,9,9>::Identity())).accepted(),"a velocity prior cannot anchor a pose");
+        previous=s;
+    }
+    const auto before=estimator.window().graph().factors;
+    const auto failed=estimator.step();
+    require(!failed.accepted && failed.message.find("disconnected")!=std::string::npos
+        && !estimator.snapshot() && estimator.window().size()==4,"reject floating IMU tail even with an active newest edge");
+    const auto& restored=estimator.window().graph().factors;
+    require(restored.size()==before.size() && estimator.window().valid(error),"failed eviction restores a valid window");
+    for(const auto& item:before) {
+        const auto& current=restored.at(item.first);
+        require(item.second.keys==current.keys && item.second.cost==current.cost
+            && item.second.lifecycle==current.lifecycle,"failed eviction restores original measurement identity");
+    }
+    const auto& pose=estimator.window().graph().blocks.at(BlockKey::pose(StateId(2)));
+    require(estimator.addFactor(makeParameterPrior(pose,Eigen::Matrix<double,6,6>::Identity())).accepted(),
+        "an independent pose observation anchors the tail");
+    require(estimator.step().accepted,"a separately anchored IMU segment can start past a stored gap");
 }
 void longImuIntervalsAreStorageOnly() {
     const auto p=parameters(); const auto data=samples(25.0); backend::BackendOptions options;
@@ -960,6 +1258,13 @@ void historicalLoopClosesMetricDrift() {
     require(closed,"historical ORB/GP3P candidate must pass temporal consistency and close a loop");
     require(graph.estimates().back().T_WB.r().norm()<0.1,"independent pose graph corrects the injected metric drift");
 }
+void visualFailureRestagesOnlyLidarImu() {
+    auto p=parameters(); p.mode=SlamMode::Lvio; p.lidar.emplace();
+    p.estimator.enforce_realtime=true; p.estimator.realtime_time_limit=1.; p.estimator.backend_max_retries=1;
+    ThreadedSlam slam(p,"");
+    require(ThreadedSlamRegressionAccess::isolateBadVisualSeed(slam,samples(.5)),
+        "only independent LiDAR and IMU support can replace the failed visual transaction");
+}
 void okvisBackendKeepsChosenSupportPolicy() {
     auto p=parameters();ThreadedSlam slam(p,"");
     require(ThreadedSlamRegressionAccess::okvisUsesFrontendSupportPolicy(slam),
@@ -1020,6 +1325,22 @@ void runtimeStationarityAndMotionGuards() {
     std::deque<pipeline::RuntimeVisualFrame> history{old};
     auto result=pipeline::detectRuntimeStationarity(imu,p.imu,current.timestamp,&current,history);
     require(result.stationary,"quiet IMU and stable raw multi-camera tracks confirm zero velocity");
+    auto calibrated=imu;
+    const Eigen::Vector3d bg(.0003,-.0004,.0005);
+    for(auto& m:calibrated) m.measurement.gyroscopes=m.timeStamp<=timeAt(2.4)?Eigen::Vector3d::Ones().eval():bg;
+    auto quiet=result;
+    quiet.imu.meanGyro=bg;
+    quiet.imu.gyroCovariance.setZero();
+    const auto observation=pipeline::stationaryGyroBias(calibrated,p.imu,quiet,timeAt(2.4),current.timestamp,bg);
+    require(observation && (observation->mean-bg).norm()<1e-10 && observation->sigma>0,
+        "only the new interval may contribute to the gyro bias observation");
+    quiet.imu.meanGyro.x()+=.02;
+    require(!pipeline::stationaryGyroBias(calibrated,p.imu,quiet,timeAt(2.4),current.timestamp,bg),
+        "steady rotation cannot be learned as gyro bias");
+    quiet.stationary=false;quiet.imu.meanGyro=bg;
+    require(!pipeline::stationaryGyroBias(calibrated,p.imu,quiet,timeAt(2.4),current.timestamp,bg),
+        "rejected stationarity evidence must not update the gyro");
+
     auto moving=current;for(auto& item:moving.tracks)item.second.x()+=8;
     require(!pipeline::detectRuntimeStationarity(imu,p.imu,moving.timestamp,&moving,history).stationary,
         "steady IMU cannot certify zero velocity when raw images translate");
@@ -1096,6 +1417,7 @@ void runtimeZuptRetainsImuHistory() {
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerPipelineCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"backend","visualFailureRestagesOnlyLidarImu",[]() { visualFailureRestagesOnlyLidarImu(); }});
     cases.push_back({"backend","okvisBackendKeepsChosenSupportPolicy",[]() { okvisBackendKeepsChosenSupportPolicy(); }});
     cases.push_back({"backend","runtimeZuptRetainsImuHistory",[]() { runtimeZuptRetainsImuHistory(); }});
     cases.push_back({"backend","optimizedDepthKeepsFrontendDomain",[]() { optimizedDepthKeepsFrontendDomain(); }});
@@ -1114,12 +1436,19 @@ void cgmli::debug::registerPipelineCases(std::vector<cgmli::debug::ModuleCase>& 
     cases.push_back({"jacobian","dynamicBodyImuJacobiansAndIntervals",[]() { dynamicBodyImuJacobiansAndIntervals(); }});
     cases.push_back({"backend","imuNoiseDensityUnits",[]() { imuNoiseDensityUnits(); }});
     cases.push_back({"marginalization","nativeSecondNewestImuReplay",[]() { nativeSecondNewestImuReplay(); }});
+    cases.push_back({"marginalization","automaticEvictionKeepsImuChain",[]() { automaticEvictionKeepsImuChain(); }});
+    cases.push_back({"marginalization","windowImuMedianRejectsBeforeCommit",[]() { windowImuMedianRejectsBeforeCommit(); }});
+    cases.push_back({"marginalization","disconnectedImuTailRequiresAnchor",[]() { disconnectedImuTailRequiresAnchor(); }});
     cases.push_back({"marginalization","longImuIntervalsAreStorageOnly",[]() { longImuIntervalsAreStorageOnly(); }});
     cases.push_back({"jacobian","fractionalIncrementalImuMatchesFullReplay",[]() { fractionalIncrementalImuMatchesFullReplay(); }});
     cases.push_back({"tracking","featureDebugSnapshotsAndRendering",[]() { featureDebugSnapshotsAndRendering(); }});
     cases.push_back({"tracking","imuGapAndAtomicPropagation",[]() { imuGapAndAtomicPropagation(); }});
     cases.push_back({"tracking","inertialPoseAcceptanceBounds",[]() { inertialPoseAcceptanceBounds(); }});
     cases.push_back({"tracking","failedSolveRollbackPreservesNextFrame",[]() { failedSolveRollbackPreservesNextFrame(); }});
+    cases.push_back({"tracking","failedCommitIsTerminal",[]() { failedCommitIsTerminal(); }});
+    cases.push_back({"tracking","unaidedTimeoutStopsPropagation",[]() { unaidedTimeoutStopsPropagation(); }});
+    cases.push_back({"tracking","stationaryLidarReinitializationAfterLoss",[]() { stationaryLidarReinitializationAfterLoss(); }});
+    cases.push_back({"tracking","stationaryReinitializationAfterLoss",[]() { stationaryReinitializationAfterLoss(); }});
     cases.push_back({"tracking","imuGapStopsCurrentSegment",[]() { imuGapStopsCurrentSegment(); }});
     cases.push_back({"tracking","nativePipelineImuWindowAndHistory",[]() { nativePipelineImuWindowAndHistory(); }});
 }
@@ -1130,7 +1459,13 @@ int main() {
         motionCalibrationRespectsTrackSupport();
         scopedPoseVelocityKeepsWindowAndCalibration();
         failedSolveRollbackPreservesNextFrame(); imuGapStopsCurrentSegment();
+        failedCommitIsTerminal(); unaidedTimeoutStopsPropagation();
+        stationaryReinitializationAfterLoss(); stationaryLidarReinitializationAfterLoss();
+        visualFailureRestagesOnlyLidarImu();
         nativeSecondNewestImuReplay();
+        automaticEvictionKeepsImuChain();
+        windowImuMedianRejectsBeforeCommit();
+        disconnectedImuTailRequiresAnchor();
         longImuIntervalsAreStorageOnly(); fractionalIncrementalImuMatchesFullReplay();
         dynamicBodyImuJacobiansAndIntervals(); imuNoiseDensityUnits();
         eucmBackProjectionJacobian(); stationaryInitializationAndAtomicFailure(); stationaryPoseEntryRejectsMotion(); bodyImuJacobianAndFrozenCost(); nativePipelineImuWindowAndHistory(); historicalSphericalImuBundleAdjustment(); historicalLoopClosesMetricDrift();

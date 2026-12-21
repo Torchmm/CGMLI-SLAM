@@ -9,7 +9,9 @@
 #include <pipeline/RuntimeStationarity.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <exception>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -61,6 +63,8 @@ public:
     /// A broken physical IMU interval cannot be repaired by retrying an optimizer.
     /// Stop this instance and explicitly initialize a new estimation segment.
     bool hasFatalError() const { return faulted_; }
+    /// Control thread only. Includes the new segment until geometry confirms tracking.
+    bool awaitingReinitialization() const { return recoveryStarted_.has_value(); }
     void stopThreading();
     void setFinalTrajectoryCsvFile(const std::string& path,bool rpg=false) { trajectoryFile_=path; rpg_=rpg; }
     void setMapCsvFile(const std::string& path) { mapFile_=path; }
@@ -94,14 +98,22 @@ private:
         std::shared_ptr<MapPointVector> points;
     };
     void initialize();
+    void configureRig();
+    bool recoveryEvidence(const MultiFramePtr&);
+    void resetSegment();
     bool collectImu(const Time&);
     bool predict(const MultiFrame&,State&);
     void extract(const MultiFramePtr&,const State&);
     void cacheFeatureDebug(const MultiFramePtr&);
     void prepareFeatureDebug(const MultiFramePtr&,const FrontendAssociationReport&);
     bool stage(const MultiFramePtr&,const State&);
-    bool stageLidar(ViSlamBackend&,const std::optional<backend::StateEstimate>&,const State&);
+    bool prepareLidar(const std::optional<backend::StateEstimate>&,const State&);
+    bool stageLidar(ViSlamBackend&);
+    bool prepareVisualRetry(bool preflight);
     void commitLidar(const backend::StepReport&);
+    void refreshLidarMapView(const Time& stamp,bool points);
+    void insertLidar(const lidar::PendingMapCommit&,const backend::StateEstimate&,const lidar::Calibration*);
+    bool finishLidarCommit();
     void launchOptimization();
     bool waitForOptimization();
     bool finishOptimization();
@@ -136,7 +148,7 @@ private:
         const std::vector<backend::BlockKey>& rejected);
     void recordCameraCalibration(const CameraCalibrationDecision&, const backend::StepReport&);
     std::string cameraCalibrationViolation(const backend::ParameterBlock&) const;
-    bool validateSolution(const backend::BackendGraph&,std::string&) const;
+    bool validateSolution(const backend::BackendGraph&,std::string&,bool& lostVisualSupport) const;
     void rollbackPendingFrame();
     void publishStep(const backend::StepReport&);
     void prepareVisualization(const Publication&,const backend::BackendSnapshot&,const backend::SolveReport&);
@@ -158,6 +170,17 @@ private:
     bool captureLidarDebug_=false;
     std::shared_ptr<ViVisualizer::LidarDebugData> lidarViewThisStep_;
     std::shared_ptr<const std::vector<Eigen::Vector3f>> lidarMapView_;
+    std::optional<Time> lidarMapViewTime_;
+    bool lidarMapViewDirty_=false;
+    // Read by the control thread only after joining the previous solve.
+    std::optional<Time> lastMotionSupport_;
+    std::optional<Time> recoveryStarted_;
+    MultiFramePtr recoveryReference_;
+    std::optional<Time> recoveryScanTime_,lastLidarSupport_;
+    std::vector<lidar::Point> recoveryScan_;
+    bool recoveryBootstrap_=false;
+    uint64_t segment_=0;
+    std::vector<pipeline::StateHistory> completedSegments_;
     // 每个锚状态负责的 LiDAR 时间区间，保存原始 IMU、待提交地图更新与对应因子身份。
     struct LidarInterval {
         StateId id;
@@ -165,7 +188,9 @@ private:
         ImuMeasurementDeque imu;
         std::optional<lidar::MapUpdate> prepared;
         std::vector<backend::FactorId> factorIds;
+        lidar::PendingMapCommit::Wall wall;
     };
+    bool lidarSupportedThisStep_=false;
     std::deque<LidarInterval> lidarIntervals_;
     std::map<StateId,lidar::PendingMapCommit> pendingLidarMap_;
     std::vector<StateId> stagedLidar_;
@@ -210,6 +235,7 @@ private:
     // Worker input remains unchanged from launch until the corresponding join.
     // 优化工作线程本轮输入，从 launch 到 join 保持稳定，不能在控制线程覆盖。
     MultiFramePtr pendingFrame_;
+    std::optional<std::chrono::steady_clock::time_point> lastWindowTime_;
     ImuMeasurementDeque pendingImu_;
     FrontendAssociationReport pendingAssociation_;
     backend::SolveBudget pendingBudget_;
@@ -239,5 +265,7 @@ private:
     mutable std::mutex errorMutex_;
     std::string error_;
     AlignmentPublishCallback alignmentCallback_;
+    // Single writer, drained before the next map read, reset or export.
+    std::future<void> lidarCommit_;
 };
 }

@@ -79,7 +79,22 @@ int runCsvOffline(int argc,char** argv,cgmli::ViParameters& parameters,
         std::atomic<size_t> publications{0},visualUpdates{0};
         cgmli::ThreadedSlam slam(parameters,argc>5?argv[5]:"",std::move(visualization)); slam.setBlocking(true);
         const int maxProcessingAttempts=2*(parameters.estimator.backend_max_retries+1)+4;
-        slam.setFinalTrajectoryCsvFile(argc>3?argv[3]:"trajectory.csv"); slam.setMapCsvFile(argc>4?argv[4]:"map.csv");
+        const auto trajectory=std::filesystem::u8path(argc>3?argv[3]:"trajectory.csv");
+        slam.setFinalTrajectoryCsvFile(trajectory.u8string()); slam.setMapCsvFile(argc>4?argv[4]:"map.csv");
+        const auto failReplay=[&](const std::string& reason) {
+            slam.stopThreading();
+            if(publications.load()>0) {
+                try {
+                    const auto partial=trajectory.parent_path()/std::filesystem::u8path(
+                        trajectory.stem().u8string()+"_partial"+trajectory.extension().u8string());
+                    slam.setFinalTrajectoryCsvFile(partial.u8string());
+                    slam.writeFinalTrajectoryCsv();
+                } catch(const std::exception& e) {
+                    LOG(ERROR)<<"[App] Partial trajectory export failed: "<<e.what();
+                }
+            }
+            throw std::runtime_error(reason);
+        };
         slam.setOptimisedGraphCallback([&](const cgmli::State& state,const cgmli::TrackingState& tracking,
             std::shared_ptr<const cgmli::AlignedMap<cgmli::StateId,cgmli::State>>,std::shared_ptr<const cgmli::MapPointVector>) {
             if(!state.T_WS.T().allFinite()) throw std::runtime_error("Non-finite published pose"); ++publications;
@@ -110,7 +125,7 @@ int runCsvOffline(int argc,char** argv,cgmli::ViParameters& parameters,
                     if(!slam.addImuMeasurement(t,Eigen::Vector3d(number(imuRow[4]),number(imuRow[5]),number(imuRow[6])),
                         Eigen::Vector3d(number(imuRow[1]),number(imuRow[2]),number(imuRow[3])))) throw std::runtime_error("IMU input rejected");
                     slam.processFrame();
-                    if(slam.hasFatalError()) throw std::runtime_error(slam.lastError());
+                    if(slam.hasFatalError()) failReplay(slam.lastError());
                     hasImu=row(imu,imuRow);
                     if(t>=required) { covered=true; break; }
                 }
@@ -118,15 +133,17 @@ int runCsvOffline(int argc,char** argv,cgmli::ViParameters& parameters,
             }
             // Consume this input while its solve can overlap the next extraction.
             for(int attempts=0;slam.hasPendingImages() && attempts<maxProcessingAttempts;++attempts) slam.processFrame();
-            if(slam.hasFatalError()) throw std::runtime_error(slam.lastError());
+            if(slam.hasFatalError()) failReplay(slam.lastError());
             if(slam.hasPendingImages()) throw std::runtime_error("Frame input was not consumed: "+slam.lastError());
         }
         // EOF drains all accepted work before stopping, final BA and exporting.
         for(int attempts=0;slam.hasPendingWork() && attempts<maxProcessingAttempts;++attempts) slam.processFrame();
-        if(slam.hasFatalError()) throw std::runtime_error(slam.lastError());
+        if(slam.hasFatalError()) failReplay(slam.lastError());
         if(slam.hasPendingWork()) throw std::runtime_error("Final frame did not commit: "+slam.lastError());
         slam.stopThreading();
         const bool cancelled=stop && stop->load();
+        if(!cancelled && slam.awaitingReinitialization())
+            failReplay("End of input during stationary reinitialization");
         if(!cancelled && parameters.estimator.do_final_ba) slam.doFinalBa();
         slam.writeFinalTrajectoryCsv(); if(!slam.saveMap()) throw std::runtime_error("Map CSV export failed");
         if(!cancelled && publications.load()==0) throw std::runtime_error("No accepted states; inspect initialization and calibration");

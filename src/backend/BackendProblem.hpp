@@ -71,10 +71,11 @@ namespace cgmli {
             };
             // 成本函数、鲁棒核和流形由图/共享指针拥有，临时 Problem 不取得删除责任。
             // 这使事务副本和多次求解可共享不可变测量对象，避免 Problem 析构破坏另一图的引用。
-            inline ::ceres::Problem::Options problemOptions() {
+            inline ::ceres::Problem::Options problemOptions(::ceres::Context* context=nullptr) {
                 // Graph records/shared_ptrs own these objects across solves and checkpoints. Default
                 // Ceres ownership would delete shared costs/manifolds when a temporary Problem dies.
                 ::ceres::Problem::Options o;
+                o.context=context;
                 o.cost_function_ownership = ::ceres::DO_NOT_TAKE_OWNERSHIP;
                 o.loss_function_ownership = ::ceres::DO_NOT_TAKE_OWNERSHIP;
                 o.manifold_ownership = ::ceres::DO_NOT_TAKE_OWNERSHIP;
@@ -116,8 +117,8 @@ namespace cgmli {
                 std::unique_ptr<::ceres::SubsetManifold> velocityManifold;
                 // Problem dies before its borrowed adapters/counters.
                 std::unique_ptr<::ceres::Problem> problem;
-                SolveWorkspace() {
-                    auto options=problemOptions(); options.evaluation_callback=&visualCache;
+                explicit SolveWorkspace(::ceres::Context* context=nullptr) {
+                    auto options=problemOptions(context); options.evaluation_callback=&visualCache;
                     problem=std::make_unique<::ceres::Problem>(options);
                 }
                 std::map<FactorId,::ceres::ResidualBlockId> residuals;

@@ -1094,7 +1094,7 @@ namespace cgmli {
                     std::array<uchar, 32> bits{};
                     for (int bit = 0; bit < 256; ++bit) {
                         const int* pair = detail::kOrbPattern[bit];
-                        // Integer reference-plane coordinates; no extra warp or image angle here.
+                        // Integer reference-plane coordinates; no extra warp or image angle here.u
                         const float a = filtered.at<float>(pair[1] * samplingScale + patchCentre, pair[0] * samplingScale + patchCentre);
                         const float b = filtered.at<float>(pair[3] * samplingScale + patchCentre, pair[2] * samplingScale + patchCentre);
                         if (a < b) bits[bit / 8] |= static_cast<uchar>(1u << (bit % 8));

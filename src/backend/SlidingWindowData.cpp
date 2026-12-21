@@ -53,9 +53,28 @@ bool SlidingWindowManager::applyVisualUpdatesImpl(const VisualUpdateBatch& batch
     return success;
 }
 bool SlidingWindowManager::append(const StateEstimate& prediction,const MultiFrame& frame,std::string& error) {
-    auto staged=*this;
-    if(!staged.append(prediction,error) || !staged.attachFrame(frame,error)) return false;
-    *this=std::move(staged); return true;
+    return appendMeasurements(prediction,frame,nullptr,error);
+}
+bool SlidingWindowManager::appendMeasurements(const StateEstimate& prediction,const MultiFrame& frame,
+    const ImuMeasurementDeque* imu,std::string& error) {
+    // Validate and freeze only the incoming epoch. No historical factors, tracks
+    // or priors need to be cloned for an append. Stage the initial rig as well.
+    FrameStore staged;
+    staged.rigBaselines_=frames_.rigBaselines_;
+    staged.rigModels_=frames_.rigModels_;
+    staged.insert(EpochNode{prediction.id,prediction.timestamp,prediction.visual,prediction.lidar,prediction.keyframe});
+    if(!staged.attach(frame,options_.retainFrameImages,error) ||
+       (imu && !staged.attachImu(prediction.id,*imu,options_.maxImuSamplesPerEpoch,error))) return false;
+    if(!append(prediction,error)) return false;
+    auto& incoming=staged.records_.at(prediction.id);
+    auto& attached=frames_.records_.at(prediction.id);
+    incoming.referenceCameraTimeOffset=attached.referenceCameraTimeOffset;
+    attached=std::move(incoming);
+    if(frames_.rigBaselines_.empty()) {
+        frames_.rigBaselines_.swap(staged.rigBaselines_);
+        frames_.rigModels_.swap(staged.rigModels_);
+    }
+    return true;
 }
 bool SlidingWindowManager::attachFrame(const MultiFrame& frame,std::string& error) {
     return frames_.attach(frame,options_.retainFrameImages,error);
@@ -267,7 +286,9 @@ std::optional<LandmarkEstimate> SlidingWindowManager::landmark(LandmarkId id) co
         if(!pointWorld(graph_,landmarks_,id,point,error)) return std::nullopt;
         result.pointWorld=point; result.inverseDepth=graph_.blocks.at({BlockKind::Landmark,id.value()}).value[0];
     }
-    for(const auto& key:landmarks_.ofLandmark(id)) result.observations.push_back(*landmarks_.find(key));
+    const auto& keys=landmarks_.ofLandmark(id);
+    result.observations.reserve(keys.size());
+    for(const auto& key:keys) result.observations.push_back(*landmarks_.find(key));
     return result;
 }
 bool SlidingWindowManager::getLandmark(LandmarkId id,MapPoint2& point) const {
@@ -394,9 +415,14 @@ bool SlidingWindowManager::valid(std::string& error) const {
             }
         }
     }
+    // Factor IDs have the same order in both indexes, including gaps
+    // left by rejected measurements. Preserve the orphan check in one pass.
+    auto binding=landmarks_.byFactor_.begin();
     for(const auto& item:graph_.factors) if(item.second.kind==FactorKind::Visual
         && (item.second.lifecycle==FactorLifecycle::Active || item.second.lifecycle==FactorLifecycle::Pending)) {
-        for(auto key:item.second.keys) if(key.kind==BlockKind::Landmark && !landmarks_.byFactor_.count(item.first)) {
+        while(binding!=landmarks_.byFactor_.end() && binding->first<item.first) ++binding;
+        if(binding!=landmarks_.byFactor_.end() && binding->first==item.first) continue;
+        for(auto key:item.second.keys) if(key.kind==BlockKind::Landmark) {
             error="visual landmark factor has no managed observation"; return false;
         }
     }

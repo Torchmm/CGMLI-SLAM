@@ -191,6 +191,9 @@ struct EstimatorParameters {
   int max_consecutive_lightweight_frames = 4; ///< Zero prevents lightweight solves.
   bool parallel_marginalization_accumulation = true;
     double max_imu_interval_seconds = 10.0;
+    double max_unaided_seconds = 5.0; ///< Maximum IMU propagation without accepted motion constraints. Zero disables.
+    double reinitialization_timeout_s = 0.0; ///< Wait for a stationary restart after tracking loss. Zero retains fail-stop behavior.
+    double max_window_imu_median_nis = 300.0; ///< Post-solve consistency guard for at least three IMU edges. Zero disables.
     bool incremental_imu = true;
     bool preserve_oldest_visual_information = true;
     bool vins_landmark_migration = true; ///< VIO: marginalize old depth, migrate its value and rebuild window views.
@@ -236,7 +239,8 @@ struct LidarParameters {
     size_t point_ring_capacity=500000;
     double voxel_size_m=0.6;
     int voxel_max_level=2; ///< Flat hash levels: s, s/2, s/4; no pointer octree.
-    int voxel_initial_capacity=4096; ///< Initial pool only; grows without a configured total-node ceiling.
+    int voxel_initial_capacity=4096; ///< Initial node allocation.
+    int map_pool_budget_mib=2048; ///< Nodes, free list and both hash tables, including simultaneous pools during growth.
     double voxel_allowed_error_m=0.025;
     int plane_min_points=6;
     double plane_max_eigenvalue_m2=0.0025; ///< Absolute normal-direction variance, before noise subtraction.

@@ -79,24 +79,34 @@ __global__ void projectVisualRows(const VisualBatchInput* factors,const DirectVi
 
 __global__ void accumulateVisualPairs(const int* rows,const int* columns,const double* values,const double* r,
     int count,int nr,double* pose,double* cross,double* diagonal,double* g) {
-    const int factor=int(blockIdx.x*blockDim.x+threadIdx.x);
+    // One warp per correspondence. Each lane owns one column of
+    // J'J instead of serializing the whole outer product on one thread.
+    // Adjacent lanes read adjacent entries of both residual rows.
+    const int factor=int(blockIdx.x*blockDim.x+threadIdx.x)/32;
     if(factor>=count) return;
-    const int row=2*factor,begin=rows[row],end=rows[row+1],width=end-begin;
-    // The two residuals share the same column pattern. Sum both products
-    // before touching global memory and store only the upper state triangle.
-    for(int i=begin;i<end;++i) {
-        const int column=columns[i];
-        const double a=values[i],b=values[i+width];
-        if(a==0 && b==0) continue;
-        atomicAdd(g+column,a*r[row]+b*r[row+1]);
-        if(column>=nr) atomicAdd(diagonal+column-nr,a*a+b*b);
-        for(int j=begin;j<end;++j) {
-            const int other=columns[j];
-            if(other>=nr || (column<nr && other<column)) continue;
-            const double value=a*values[j]+b*values[j+width];
+    const int row=2*factor,begin=rows[row],width=rows[row+1]-begin;
+    const int lane=int(threadIdx.x)%32;
+    for(int chunk=0;chunk<width;chunk+=32) {
+        const int local=chunk+lane;
+        const int i=begin+local;
+        const int column=local<width?columns[i]:-1;
+        const double a=local<width?values[i]:0.,b=local<width?values[i+width]:0.;
+        const bool live=local<width && (a!=0 || b!=0);
+        if(live) {
+            atomicAdd(g+column,a*r[row]+b*r[row+1]);
+            if(column>=nr) atomicAdd(diagonal+column-nr,a*a+b*b);
+        }
+        for(int j=0;j<width;++j) {
+            // All lanes must participate in each shuffle, including padding.
+            const int other=__shfl_sync(0xffffffffu,column,j%32);
+            const double x=__shfl_sync(0xffffffffu,a,j%32),y=__shfl_sync(0xffffffffu,b,j%32);
+            const bool inTile=j>=chunk && j<chunk+32;
+            const int k=inTile?other:columns[begin+j];
+            if(!live || k>=nr || (column<nr && k<column)) continue;
+            const double value=a*(inTile?x:values[begin+j])+b*(inTile?y:values[begin+j+width]);
             if(value==0) continue;
-            if(column<nr) atomicAdd(pose+column*nr+other,value);
-            else atomicAdd(cross+(column-nr)*nr+other,value);
+            if(column<nr) atomicAdd(pose+column*nr+k,value);
+            else atomicAdd(cross+(column-nr)*nr+k,value);
         }
     }
 }
@@ -173,7 +183,8 @@ __global__ void prepareStateSolve(const double* retainedH,const double* retained
         reduced[i]+=retainedH[i];
         if(i%(n+1)==0) reduced[i]+=lambda*fmax(reduced[n*(n+1)+i/(n+1)]+retainedH[i],1e-6);
     } else if(i<n*(n+1)) {
-        delta[i-n*n]=-(reduced[i]+retainedG[i-n*n]);
+        reduced[i]=-(reduced[i]+retainedG[i-n*n]);
+        delta[i-n*n]=reduced[i];
     }
 }
 
@@ -284,14 +295,30 @@ __global__ void retainedCost(const double* residual,int rows,double* cost,int* i
 }
 
 __global__ void accumulateRetained(const double* J,const double* r,int rows,int n,double* H,double* g) {
-    const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
-    if(i>=n*(n+1)) return;
-    const int column=i%n,other=i/n;
-    if(other<n && other>column) return;
+    // Tile J'J and J'r together. Stage coalesced chunks of the two
+    // column panels so a retained entry is loaded once per tile.
+    constexpr int tile=16;
+    __shared__ double left[tile][tile+1],right[tile][tile+1];
+    if(blockIdx.y>blockIdx.x && int(blockIdx.y+1)*tile<=n) return;
+    const int x=int(threadIdx.x),y=int(threadIdx.y);
+    const int column=int(blockIdx.x)*tile+x,other=int(blockIdx.y)*tile+y;
+    const int panel=int(blockIdx.y)*tile+x;
+    const bool live=column<n && (other==n || other<=column);
     double product=0;
-    for(int k=0;k<rows;++k) product+=J[k*n+column]*(other==n?r[k]:J[k*n+other]);
+    for(int base=0;base<rows;base+=tile) {
+        const int k=base+y;
+        left[y][x]=(k<rows && column<n)?J[k*n+column]:0.;
+        right[y][x]=(k>=rows || panel>n)?0.:(panel==n?r[k]:J[k*n+panel]);
+        __syncthreads();
+        if(live) {
+            #pragma unroll
+            for(int j=0;j<tile;++j) product+=left[j][x]*right[j][y];
+        }
+        __syncthreads();
+    }
+    if(!live) return;
     if(other==n) g[column]+=product;
-    else H[i]+=product;
+    else H[other*n+column]+=product;
 }
 
 __global__ void prepareResidentVariables(const GpuVariable* variables,int count,const double* values,
@@ -535,7 +562,7 @@ bool VisualCudaBatch::Impl::launchVisualLinearization() {
     evaluateVisual<<<blocks,128,0,stream>>>(inputs.data(),count,parameters.data(),residuals.data(),jacobians.data());
     projectVisualRows<<<blocks,128,0,stream>>>(inputs.data(),layout.data(),lifts.data(),residuals.data(),jacobians.data(),
         rows.data(),count,tangent.data(),whiteResiduals.data());
-    accumulateVisualPairs<<<blocks,128,0,stream>>>(rows.data(),columns.data(),tangent.data(),whiteResiduals.data(),count,nr,
+    accumulateVisualPairs<<<(count+3)/4,128,0,stream>>>(rows.data(),columns.data(),tangent.data(),whiteResiduals.data(),count,nr,
         pose.data(),cross.data(),diagonal.data(),gradient.data());
     visualCost<<<blocks,128,0,stream>>>(residuals.data(),layout.data(),count,metric.data(),invalid.data());
     return cudaGetLastError()==cudaSuccess;
@@ -549,20 +576,24 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
     auto& s=*impl_;
     const int nr=s.retained,ne=s.eliminated,n=nr+ne,size=nr*(nr+2);
     if(nr<=0 || !std::isfinite(lambda) || lambda<=0 || lower.size()!=std::size_t(n) || upper.size()!=lower.size()) return false;
-    if(!s.solver) {
+    // A mixed window already needs its increments on the host. For small
+    // separators, one packed download and a host LLT avoid a sequence of tiny
+    // factorizations/triangular kernels. Resident windows stay on the device.
+    const bool hostSolve=retainedH && !s.residentCount && nr<=192;
+    if(!hostSolve && !s.solver) {
         if(cusolverDnCreate(&s.solver)!=CUSOLVER_STATUS_SUCCESS) return false;
         if(cusolverDnSetStream(s.solver,s.stream)!=CUSOLVER_STATUS_SUCCESS) {
             cusolverDnDestroy(s.solver); s.solver=nullptr; return false;
         }
     }
-    if(s.solverDimension!=nr) {
+    if(!hostSolve && s.solverDimension!=nr) {
         int work=0;
         if(cusolverDnDpotrf_bufferSize(s.solver,CUBLAS_FILL_MODE_LOWER,nr,s.reduced.data(),nr,&work)!=CUSOLVER_STATUS_SUCCESS ||
             work<1 || !s.solverWork.reserve(work)) return false;
         s.solverDimension=nr; s.solverWorkSize=work;
     }
     if(!s.retainedH.reserve(nr*nr) || !s.retainedG.reserve(nr) || !s.lower.reserve(n) || !s.upper.reserve(n) ||
-        !s.step.reserve(n) || !s.solverInfo.reserve(2) || !s.hostRetainedH.reserve(nr*nr) ||
+        !s.step.reserve(n) || !s.solverInfo.reserve(2) || !s.hostRetainedH.reserve(nr*(nr+1)) ||
         !s.hostRetainedG.reserve(nr) || !s.hostLower.reserve(n) || !s.hostUpper.reserve(n) ||
         !s.hostStep.reserve(n) || !s.hostMetrics.reserve(4)) return false;
     const auto upload=[&](auto& device,auto& host,const double* data,int count) {
@@ -584,13 +615,24 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
         s.offsets.data(),s.support.data(),nr,lambda,s.reduced.data());
     prepareStateSolve<<<(nr*(nr+1)+127)/128,128,0,s.stream>>>(s.retainedH.data(),s.retainedG.data(),nr,lambda,
         s.reduced.data(),s.step.data());
+    if(cudaGetLastError()!=cudaSuccess) { s.finishPending(); return false; }
+    if(hostSolve) {
+        // Previous uploads from this pinned buffer precede the download on s.stream.
+        double* A=s.hostRetainedH.data();
+        double* rhs=A+nr*nr;
+        if(cudaMemcpyAsync(A,s.reduced.data(),nr*(nr+1)*sizeof(double),cudaMemcpyDeviceToHost,s.stream)!=cudaSuccess ||
+            cudaStreamSynchronize(s.stream)!=cudaSuccess || !solveSmallSchur(A,rhs,nr) ||
+            cudaMemcpyAsync(s.step.data(),rhs,nr*sizeof(double),cudaMemcpyHostToDevice,s.stream)!=cudaSuccess) {
+            s.finishPending(); return false;
+        }
+        out.hostCholesky=true;
     // Row-major upper triangle is the column-major lower triangle expected by cuSOLVER.
-    if(cudaGetLastError()!=cudaSuccess ||
+    } else if(
         cusolverDnDpotrf(s.solver,CUBLAS_FILL_MODE_LOWER,nr,s.reduced.data(),nr,s.solverWork.data(),
             s.solverWorkSize,s.solverInfo.data())!=CUSOLVER_STATUS_SUCCESS ||
         cusolverDnDpotrs(s.solver,CUBLAS_FILL_MODE_LOWER,nr,1,s.reduced.data(),nr,s.step.data(),nr,
-            s.solverInfo.data()+1)!=CUSOLVER_STATUS_SUCCESS ||
-        cudaMemsetAsync(s.metric.data()+1,0,sizeof(double),s.stream)!=cudaSuccess) { s.finishPending(); return false; }
+            s.solverInfo.data()+1)!=CUSOLVER_STATUS_SUCCESS) { s.finishPending(); return false; }
+    if(cudaMemsetAsync(s.metric.data()+1,0,sizeof(double),s.stream)!=cudaSuccess) { s.finishPending(); return false; }
     // 保留步求出后先施加边界，再用该实际步回代 rho 并计算预测下降量。
     // 有界截断后的步与无界线性解可能不同，验收必须使用实际候选的代价和预测量。
     clampStateStep<<<(nr+127)/128,128,0,s.stream>>>(s.step.data(),nr,s.lower.data(),s.upper.data());
@@ -615,8 +657,10 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
         }
     } else if(ok) ok=download(s.hostStep.data(),s.step.data(),n);
     ok=ok && download(s.hostMetrics.data(),s.metric.data(),s.residentCount?4:2) &&
-        download(s.hostInvalid.data(),s.invalid.data(),s.residentCount?2:1) && download(s.hostInvalid.data()+2,s.solverInfo.data(),2);
-    if(!s.finishPending() || !ok || s.hostInvalid.data()[0] || s.hostInvalid.data()[2] || s.hostInvalid.data()[3]) return false;
+        download(s.hostInvalid.data(),s.invalid.data(),s.residentCount?2:1) &&
+        (hostSolve || download(s.hostInvalid.data()+2,s.solverInfo.data(),2));
+    if(!s.finishPending() || !ok || s.hostInvalid.data()[0] ||
+        (!hostSolve && (s.hostInvalid.data()[2] || s.hostInvalid.data()[3]))) return false;
     out.cost=s.hostMetrics.data()[0]; out.predictedReduction=s.hostMetrics.data()[1];
     if(s.residentCount) {
         out.maxIncrement=s.hostMetrics.data()[3]; out.trialCost=s.hostMetrics.data()[2];
@@ -658,7 +702,7 @@ bool VisualCudaBatch::Impl::evaluateRetained(const double* values,bool derivativ
             chartDerivative.data(),retained,retainedResidual.data(),J);
     }
     retainedCost<<<(retainedRows+127)/128,128,0,stream>>>(retainedResidual.data(),retainedRows,metric.data()+metricIndex,invalid.data()+invalidIndex);
-    if(J) accumulateRetained<<<(retained*(retained+1)+127)/128,128,0,stream>>>(J,retainedResidual.data(),retainedRows,retained,
+    if(J) accumulateRetained<<<dim3((retained+15)/16,(retained+16)/16),dim3(16,16),0,stream>>>(J,retainedResidual.data(),retainedRows,retained,
         pose.data(),gradient.data());
     return cudaGetLastError()==cudaSuccess;
 }

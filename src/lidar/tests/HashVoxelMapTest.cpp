@@ -1,4 +1,5 @@
 #include <lidar/HierarchicalHashMap.hpp>
+#include <lidar/HashVoxelStorage.hpp>
 #include <Eigen/Eigenvalues>
 #include <array>
 #include <iostream>
@@ -141,6 +142,13 @@ void exceedsFormerNodeCeiling(bool cuda) {
     }
     require(map.statistics().nodes==total&&map.statistics().dropped==0,"map must retain more than 120000 nodes without a total-node ceiling");
     require(map.points(total).size()==total,"growth or rehash silently lost node samples");
+    const auto stats=map.statistics();
+    if(cuda) require(stats.peakPoolBytes < stats.poolBytes+16ull*1024*1024,
+        "device growth duplicated the original 65536-node pool");
+    map.clear();
+    for(int i=0;i<32;++i) map.insert({sample({.12,.12,.12})},{},2000000000+i);
+    require(map.statistics().nodes==1 && map.points(100).size()==samplesPerVoxel,
+        "rehash after clear resurrected inactive pages");
 }
 void exportHonorsRequestedCount(bool cuda) {
     Options o;o.capacity=16384;o.slots=32768;o.maxLevel=0;o.radius=100;HierarchicalHashMap map(o,cuda);
@@ -149,6 +157,11 @@ void exportHonorsRequestedCount(bool cuda) {
         for(int c=first;c<std::min(first+500,11000);++c)for(int i=0;i<6;++i)for(int j=0;j<4;++j)
             points.push_back(sample({.6*(c%110)+.02+.07*i,.6*(c/110)+.02+.09*j,.2}));
         map.insert(std::move(points),{},1000000000);
+    }
+    for(size_t limit:{1u,37u,15113u,263999u}) {
+        const auto displayed=map.points(limit);
+        require(displayed.size()==limit,"capped display missed its sample quota");
+        for(const auto& p:displayed) require(std::abs(p.z-.2)<1.e-6,"capped display selected an uninitialized sample");
     }
     require(map.points(300000).size()==264000,"GPU export must not inherit the old fixed 240000-point staging ceiling");
 }
@@ -215,6 +228,107 @@ void collisionAndPressure(bool cuda) {
     require(pressure.query({{{20.52,0.12,0.2},identity()*0.0001,5}})[0].found,"full pool kept stale geometry and rejected all new surfaces");
     require(pressure.statistics().nodes==17&&pressure.statistics().dropped==0,"growing storage must not evict still-in-range older surfaces");
 }
+void boundedNearField(bool cuda) {
+    Options o;o.maxLevel=0;o.capacity=16;o.slots=32;o.radius=200;
+    o.poolBudgetBytes=256*1024;
+    HierarchicalHashMap map(o,cuda);
+    std::vector<Sample> scan;
+    for(int k=0;k<180;++k) {
+        const auto patch=plane(.6*k);
+        scan.insert(scan.end(),patch.begin(),patch.end());
+    }
+    // Far surfaces appear first in sort order. A budget must retain the close
+    // ones, without dropping points halfway through a root's update.
+    const auto submitted=map.insert(scan,{105.3,.3,.3},1);
+    const auto stats=map.statistics();
+    // Capacity depends on the compiled node layout. Independently account
+    // for both slot tables, the free list and the old pool during growth.
+    size_t slots=1;
+    while(slots<2*stats.capacity) slots*=2;
+    const auto bytes=[cuda](uint64_t nodes,uint64_t slots) {
+        return nodes*(sizeof(Node)+sizeof(int))+2*slots*sizeof(Slot)
+            +(cuda?((nodes+nodesPerPage-1)/nodesPerPage)*sizeof(Node*):0);
+    };
+    require(stats.nodes>0 && stats.dropped==0 && stats.poolBytes==bytes(stats.capacity,slots) &&
+        bytes(o.capacity,o.slots)+stats.poolBytes<=o.poolBudgetBytes,
+        "node storage exceeded a 256 KiB map budget");
+    require(stats.capacity>=stats.nodes&&stats.poolBytes<=stats.peakPoolBytes&&stats.peakPoolBytes<=o.poolBudgetBytes,
+        "simultaneous old and new pools exceeded the configured byte limit");
+    require(stats.pressureEvents==1&&stats.skippedGroups+stats.nodes==180&&submitted==stats.nodes*81,
+        "pressure did not report exactly the skipped roots and admitted samples");
+    const auto q=[](int cell) {return Query{{cell*.6+.25,.25,.2},identity()*.0001,1};};
+    auto matches=map.query({q(175),q(0)});
+    require(matches[0].found&&matches[0].support==81&&!matches[1].found,"budget lost near support or retained far geometry");
+    for(int i=0;i<40;++i) map.insert(scan,{.3,.3,.3},2+i);
+    matches=map.query({q(175),q(0)});
+    require(!matches[0].found&&matches[1].found&&matches[1].support==40*81,"pressure stopped updates after a centre change");
+    require(map.statistics().dropped==0&&map.statistics().evictedNodes>=stats.nodes,"pressure leaked stale nodes");
+    map.clear();
+    require(map.statistics().nodes==0&&map.statistics().pressureEvents==0,"clear retained stale pressure accounting");
+}
+void boundedSubtrees(bool cuda) {
+    Options o;o.capacity=16;o.slots=32;o.radius=100;o.poolBudgetBytes=1024*1024;
+    HierarchicalHashMap map(o,cuda);
+    std::vector<Sample> points;
+    for(int c=-8;c<=8;++c)for(int i=0;i<15;++i)for(int j=0;j<15;++j) {
+        points.push_back(sample({c*.6+.22,.01+i*.04,.01+j*.04}));
+        points.push_back(sample({c*.6+.01+i*.04,.22,.01+j*.04}));
+    }
+    for(int cell:{-7,-7,7,7}) {
+        const Vec origin{cell*.6,.0,.0};
+        const auto submitted=map.insert(points,origin+Vec{.3,.3,.3},uint64_t(cell+10));
+        const auto match=map.query({{origin+Vec{.222,.48,.35},identity()*.0001,3}}).front();
+        require(submitted>0&&submitted%450==0&&match.found&&match.key.level>0,
+            "budget split the closest corner or lost its children");
+        const auto stats=map.statistics();
+        require(stats.skippedGroups>0&&stats.dropped==0&&stats.split>0&&stats.peakPoolBytes<=o.poolBudgetBytes,
+            "bounded hierarchical map attempted partial insertion");
+    }
+}
+void incrementalInventory(bool cuda) {
+    Options o;o.capacity=16;o.slots=32;o.maxLevel=0;o.radius=4;
+    HierarchicalHashMap map(o,cuda);
+    const auto check=[&](int nodes,int samples) {
+        const auto stats=map.statistics();
+        require(stats.nodes==nodes && stats.planes==nodes && !stats.split && !stats.nonPlanar,
+            "incremental plane inventory disagrees with active roots");
+        require(map.points(1000,true).size()==nodes && map.points(1000,false).size()==samples,
+            "incremental reservoir inventory disagrees with export");
+    };
+    for(int i=1;i<=35;++i) {
+        map.insert(plane(),{},i);
+        check(1,samplesPerVoxel);
+    }
+    map.insert(plane(1.2),{},36);
+    check(2,2*samplesPerVoxel);
+    map.insert(plane(12),{12,0,0},37);
+    check(1,samplesPerVoxel);
+    map.clear();
+    check(0,0);
+    map.insert(plane(),{},38);
+    check(1,samplesPerVoxel);
+}
+void queryOrder(bool cuda) {
+    // Extent three puts the earlier root (cell 122) in lane 26 and the
+    // later root (cell 171) in lane 11. Lane priority would break this tie.
+    Options o;o.rootSize=.5;o.maxLevel=0;
+    HierarchicalHashMap map(o,cuda);
+    std::vector<Sample> cloud;
+    for(int sign:{-1,1}) for(int i=1;i<=9;++i) for(int j=1;j<=9;++j)
+        cloud.push_back(sample({sign*i/32.,j/32.,.25}));
+    map.insert(cloud,{},1);
+    std::vector<Query> queries;
+    for(int i=0;i<131;++i)
+        queries.push_back({{i%3==2?5.:0.,5./32.,i%3==1?.62:.25},identity()*.0001,i%2?60.:5.});
+    const auto matches=map.query(queries);
+    require(matches.size()==queries.size(),"partial query block lost results");
+    for(size_t i=0;i<matches.size();++i) {
+        const auto& m=matches[i];
+        require(m.found==(i%3==0),"unexpected admission for symmetric query");
+        if(i%3==2) require(!m.support,"empty query returned support");
+        else require(m.key.x==-1 && m.support==81,"serial tie order or rejected support changed");
+    }
+}
 int main() {
     int failures=0;
     for(const auto& test:std::array<std::pair<const char*,void(*)()>,2>{{{"absolute_thickness",absolutePlaneThickness},{"plane_footprint",planeFootprint}}}) {
@@ -224,6 +338,9 @@ int main() {
         covarianceDifferential();associationProximity();auto cpu=geometry(false);worldTranslation(false);curvature(false);
         const auto policies=[&](bool cuda) {
             const auto check=[&](const char* name,auto test) {try{test(cuda);std::cout<<"PASS "<<name<<(cuda?" CUDA":" CPU")<<'\n';}catch(const std::exception& e){++failures;std::cerr<<"FAIL "<<name<<(cuda?" CUDA: ":" CPU: ")<<e.what()<<'\n';}};
+            check("query_order",queryOrder);
+            check("incremental_inventory",incrementalInventory);
+            check("bounded_near_field",boundedNearField);check("bounded_subtrees",boundedSubtrees);
             check("dense_initial_subdivision",denseInitialSubdivision);check("dynamic_growth",capacityAndAging);check("no_time_expiry",noTemporalExpiry);check("over_120000_nodes",exceedsFormerNodeCeiling);check("large_export",exportHonorsRequestedCount);check("collision_and_growth",collisionAndPressure);
         };
         policies(false);

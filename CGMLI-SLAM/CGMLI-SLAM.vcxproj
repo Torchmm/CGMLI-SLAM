@@ -18,6 +18,7 @@
       <Platform>x64</Platform>
     </ProjectConfiguration>
     <ClInclude Include="..\src\lidar\HashMapCapacity.hpp" />
+    <ClInclude Include="..\src\lidar\PointPlaneNormals.hpp" />
     <ClInclude Include="..\src\pipeline\RuntimeStationarity.hpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
@@ -187,6 +188,7 @@
     <ClInclude Include="..\src\kinematics\Transformation.hpp" />
     <ClInclude Include="..\src\logging\logger.hpp" />
     <ClInclude Include="..\src\pipeline\ThreadedSlam.hpp" />
+    <ClInclude Include="..\src\pipeline\VisualRecovery.hpp" />
     <ClInclude Include="..\src\utils\assert_macros.hpp" />
     <ClInclude Include="..\src\utils\Duration.h" />
     <ClInclude Include="..\src\utils\source_file_pos.hpp" />
@@ -212,6 +214,7 @@
     <ClCompile Include="..\src\backend\BackendOptimizer.cpp" />
     <ClInclude Include="..\src\backend\BackendOptimizer.hpp" />
     <ClInclude Include="..\src\backend\BackendProblem.hpp" />
+    <ClInclude Include="..\src\backend\IncrementalMotion.hpp" />
     <ClCompile Include="..\src\backend\BackendTypes.cpp" />
     <ClInclude Include="..\src\backend\BackendTypes.hpp" />
     <ClInclude Include="..\src\backend\GravityDirection.hpp" />
@@ -345,6 +348,8 @@
     <ClCompile Include="..\src\lidar\LidarFrontend.cpp" />
     <ClCompile Include="..\src\lidar\LocalMap.cpp" />
     <ClInclude Include="..\src\lidar\LidarFrontend.hpp" />
+    <ClInclude Include="..\src\lidar\StationaryScan.hpp" />
+    <ClInclude Include="..\src\lidar\PipeMotion.hpp" />
     <ClInclude Include="..\src\lidar\LocalMap.hpp" />
     <ClCompile Include="..\src\lidar\PointCloud.cpp" />
     <ClInclude Include="..\src\lidar\PointCloud.hpp" />

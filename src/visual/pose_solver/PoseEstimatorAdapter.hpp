@@ -28,7 +28,8 @@ namespace cgmli {
                 std::size_t generatedModels = 0;
 /// MSAC score: sum min(angle^2, threshold^2). Invalid geometry costs a full cap.
 // 所有候选在同一弧度阈值下作截断平方评分；非法几何不会被误计为小误差内点。
-                double score_model(const poselib::CameraPose& model, std::size_t* inlierCount) const {
+                double score_model(const poselib::CameraPose& model, std::size_t* inlierCount,
+                    double cutoff=std::numeric_limits<double>::infinity()) const {
                     ScopedPoseTimer timer(timing_.scoringMs); ++timing_.scoringPasses;
                     *inlierCount = 0;
                     const double cap = options_.angularThreshold * options_.angularThreshold;
@@ -41,6 +42,9 @@ namespace cgmli {
                             ++*inlierCount; score += e * e;
                         }
                         else score += cap;
+                        // MSAC terms are non-negative. Discard losing proposals
+                        // without evaluating the rest of their observations.
+                        if(score>=cutoff) break;
                     }
                     return score;
                 }
@@ -124,6 +128,27 @@ namespace cgmli {
                     result.translationScaleObservable = scaleObservable;
                     result.status = SolverStatus::Success;
                     result.timing=timing_;
+                    return result;
+                }
+                // A motion prediction is only a starting model. Check the complete
+                // consensus before LO, then reclassify and test observability at
+                // the refined model, exactly as for a sampled hypothesis.
+                PoseSolverResult verifyPrediction(poselib::CameraPose model,int rank,bool metric,
+                    const std::chrono::steady_clock::time_point* deadline=nullptr) const {
+                    std::size_t n=0;
+                    const double score=score_model(model,&n);
+                    const double cap=options_.angularThreshold*options_.angularThreshold;
+                    if(n<std::max(sample_sz,options_.minInliers) || n<.9*num_data ||
+                       score>(num_data-n+.25*n)*cap) return {};
+                    refine_model(&model,deadline);
+                    if(deadline && std::chrono::steady_clock::now()>=*deadline) return {};
+                    poselib::RansacStats stats{};
+                    // finish() reclassifies the refined pose on every ray.
+                    stats.model_score=score;
+                    stats.refinements=1;
+                    auto result=finish(model,stats,rank,metric);
+                    if(!result.success() || result.inlierRatio<.9 ||
+                        result.rmsAngularError>.5*options_.angularThreshold) return {};
                     return result;
                 }
             protected:

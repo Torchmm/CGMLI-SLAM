@@ -4,6 +4,7 @@
 #include <debug/ModuleDebugArtifacts.hpp>
 #include <frontend/Frontend.hpp>
 #include <frontend/FrontendRecoveryMatching.hpp>
+#include <visual/features/OrbMatcher.hpp>
 #include <visual/pose_solver/RelativePoseSolver.hpp>
 #include <cameras/PinholeCamera.hpp>
 #include <cameras/EucmCamera.hpp>
@@ -23,6 +24,100 @@ using namespace cgmli;
 namespace {
 
 void require(bool pass,const char* message) { if(!pass) throw std::runtime_error(message); }
+void guidedBucketsMatchDenseMask() {
+    using namespace cgmli::features;
+    const auto camera=std::make_shared<cameras::PinholeCamera<cameras::NoDistortion>>(
+        640,480,220,220,320,240,cameras::NoDistortion());
+    constexpr int n=96;
+    std::vector<cv::KeyPoint> keys;
+    std::vector<uint8_t> priorities;
+    OrbBearings rays;
+    cv::Mat descriptors(n,32,CV_8UC1);
+    cv::RNG random(572);
+    random.fill(descriptors,cv::RNG::UNIFORM,0,256);
+    OrbMatchGuidance guided;
+    guided.queryCamera=guided.trainCamera=camera;
+    guided.queryPriorities=&priorities;
+    guided.queryBearings=guided.trainBearings=&rays;
+    guided.allowUnpredictedQueries=true;
+    guided.searchRadiusPixels=30;
+    for(int i=0;i<n;++i) {
+        keys.emplace_back(8.f+12*(i%16),12.f+12*(i/16),31.f,-1.f,1.f,(i*3)%8);
+        priorities.push_back(i%2);
+        rays.push_back(Eigen::Vector3d(.002*(i%16),.003*(i/16),1).normalized());
+        guided.trainEnabled.push_back(i%9!=1);
+        guided.queryEnabled.push_back(i%7!=1);
+    }
+    rays[5].x()=std::numeric_limits<double>::quiet_NaN();
+    const auto index=OrbMatcher::prepareTrainIndex(keys,camera.get(),guided.searchRadiusPixels);
+    guided.trainIndex=&index;
+    for(int mode=0;mode<3;++mode) {
+        if(mode==1) {
+            guided.predictedTrainPixels.resize(n);
+            for(int i=0;i<n;++i) guided.predictedTrainPixels[i]=i%2?keys[i].pt:
+                cv::Point2f(std::numeric_limits<float>::quiet_NaN(),0);
+        }
+        if(mode==2) {
+            guided.T_train_query.set(Eigen::Vector3d(.25,0,0),Eigen::Quaterniond::Identity());
+            guided.allowedPairs=cv::Mat::ones(n,n,CV_8UC1);
+            for(int i=0;i<n;i+=3) guided.allowedPairs.at<uchar>(i,i)=0;
+        }
+        auto dense=guided;
+        dense.predictedTrainPixels.clear();
+        dense.allowedPairs.release(); // The copied Mat shares the original input mask.
+        dense.allowedPairs=cv::Mat::zeros(n,n,CV_8UC1);
+        for(int i=0;i<n;++i) for(int j=0;j<n;++j) {
+            if(std::abs(keys[i].octave-keys[j].octave)>1) continue;
+            if(mode && i%2 && cv::norm(keys[i].pt-keys[j].pt)>guided.searchRadiusPixels) continue;
+            if(!guided.allowedPairs.empty() && !guided.allowedPairs.at<uchar>(i,j)) continue;
+            dense.allowedPairs.at<uchar>(i,j)=1;
+        }
+        std::vector<cv::DMatch> matches,reference;
+        OrbMatcherOptions options; options.allowSingleCandidate=true;
+        OrbMatchStatistics counts,expected;
+        OrbMatcher(options).matchGuided(descriptors,descriptors,keys,keys,guided,matches,&counts);
+        options.maxOctaveDifference=-1;
+        OrbMatcher(options).matchGuided(descriptors,descriptors,keys,keys,dense,reference,&expected);
+        require(!matches.empty() && matches.size()==reference.size() &&
+            counts.descriptorComparisons==expected.descriptorComparisons && counts.ownedMatches==expected.ownedMatches,
+            "guided feature buckets changed the admissible Hamming pairs");
+        for(size_t i=0;i<matches.size();++i)
+            require(matches[i].queryIdx==reference[i].queryIdx && matches[i].trainIdx==reference[i].trainIdx &&
+                matches[i].distance==reference[i].distance,"guided feature buckets changed match order or identity");
+    }
+    // Independent dense reference for spherical stereo/temporal matching.
+    // Cross the angular wrap, include both epipoles and perturb descriptor bits.
+    guided.predictedTrainPixels.clear();
+    for(int i=0;i<n;++i)
+        rays[i]=Eigen::Vector3d(random.uniform(-1.,1.),random.uniform(-1.,1.),random.uniform(-1.,1.)).normalized();
+    cv::Mat altered=descriptors.clone();
+    for(int i=0;i<n;++i) altered.at<uchar>(i,i%32)^=0x53;
+    for(const Eigen::Vector3d axis:{Eigen::Vector3d(1,0,0),Eigen::Vector3d(.01,.2,1).normalized().eval()}) {
+        rays[0]=axis;rays[2]=-axis;rays[3]=(axis+axis.unitOrthogonal()*1.e-9).normalized();
+        guided.T_train_query.set(.2*axis,Eigen::Quaterniond::Identity());
+        for(int octave:{-1,1}) {
+            OrbMatcherOptions options;options.maxOctaveDifference=octave;options.allowSingleCandidate=true;
+            auto dense=guided;dense.useSphericalGeometry=false;dense.allowedPairs=guided.allowedPairs.clone();
+            for(int i=0;i<n;++i) for(int j=0;j<n;++j) {
+                const Eigen::Vector3d normal=axis.cross(rays[i]);
+                const double bound=std::min(normal.norm(),axis.cross(rays[j]).norm());
+                if(bound<1.e-12 || std::abs(rays[j].dot(normal))>std::sin(.01)*bound)
+                    dense.allowedPairs.at<uchar>(i,j)=0;
+            }
+            std::vector<cv::DMatch> actual,reference;
+            OrbMatchStatistics counts,expected;
+            OrbMatcher(options).matchGuided(descriptors,altered,keys,keys,guided,actual,&counts);
+            OrbMatcher(options).matchGuided(descriptors,altered,keys,keys,dense,reference,&expected);
+            require(counts.descriptorComparisons==expected.descriptorComparisons && !actual.empty() &&
+                actual.size()==reference.size(),"epipolar index changed geometric admission");
+            for(size_t i=0;i<actual.size();++i)
+                require(actual[i].queryIdx==reference[i].queryIdx && actual[i].trainIdx==reference[i].trainIdx &&
+                    actual[i].distance==reference[i].distance,"epipolar index changed reciprocal matches");
+            if(octave<0) require(counts.candidatePairs*2<expected.candidatePairs,
+                "unpredicted epipolar lookup still scans the full train set");
+        }
+    }
+}
 struct Scene {
     cameras::NCameraSystem rig;
     kinematics::Transformation T_BS{Eigen::Vector3d(0.12,-0.03,0.01),
@@ -229,6 +324,17 @@ void promotionSurvivesImpendingEviction() {
         "deferral retains identity and current tracking without transient range optimization");
     require(estimator.window().graph().blocks.count({backend::BlockKind::Landmark,3})==0,
         "deferred range never enters Ceres");
+}
+void appendRejectsPreviousImage() {
+    Scene scene;ViSlamBackend estimator;scene.initialize(estimator);std::string error;
+    require(estimator.addState(scene.state(1),error),"append IMU epoch");
+    require(!estimator.addStates(*scene.frame(1),scene.state(2),{},error) && estimator.numFrames()==1,
+        "staging a new epoch accepted an image belonging to an older IMU-only epoch");
+    ImuMeasurementDeque invalid(2);
+    require(!estimator.addStates(*scene.frame(2),scene.state(2),invalid,error) && estimator.numFrames()==1,
+        "bad IMU samples consumed an epoch");
+    require(estimator.addStates(*scene.frame(2),scene.state(2),{},error) && estimator.numFrames()==2,
+        "corrected input could not reuse rejected epoch");
 }
 void vinsFrontendKeyframePromotion() {
     Scene scene(true);backend::BackendOptions backendOptions;backendOptions.vinsLandmarkMigration=true;
@@ -491,6 +597,10 @@ void stagedMapMatchingAndCoverageFallback() {
     auto second=s.frame(2); require(estimator.addStates(*second,s.state(2),{},error),"staged map next image");
     options.minimumStageMatchesPerCamera=5;
     auto staged=frontend_association::propose(estimator,options);
+    if(!staged.expansionJobs && !staged.stageExpandedMatches.empty())
+        require(staged.stageExpandedMatches==staged.stagePrimaryMatches &&
+            staged.stageExpandedExistingMatches==staged.stagePrimaryExistingMatches,
+            "empty expansion changed feature coverage");
     options.stagedMatching=false; auto reference=frontend_association::propose(estimator,options);
     require(staged.stagedUsed && staged.mapJobs>0,"finite points must use landmark-organized map matching");
     std::map<KeypointIdentifier,LandmarkId> expected,actual;
@@ -501,6 +611,15 @@ void stagedMapMatchingAndCoverageFallback() {
         "map-first matching changed physical point identity");
     options.stagedMatching=true; options.minimumStageMatchesPerCamera=10000;
     auto broad=frontend_association::propose(estimator,options);
+    options.matchingThreads=4;
+    auto parallel=frontend_association::propose(estimator,options);
+    require(parallel.adaptiveRounds>0 && !parallel.savedHistoryJobs &&
+        parallel.seedJobs==broad.seedJobs && parallel.descriptorComparisons==broad.descriptorComparisons,
+        "a weak camera must exhaust its queue regardless of worker count");
+    std::map<KeypointIdentifier,LandmarkId> threaded;
+    for(const auto& observation:parallel.batch.observations)
+        if(estimator.isLandmarkInitialised(observation.landmark)) threaded[observation.key]=observation.landmark;
+    require(threaded==expected,"scheduling changed landmark ownership");
     auto stages=debug::artifactFile("coverage_fallback.csv");
     if(stages) {
         stages<<"strategy,seed_jobs,expansion_jobs,broad_jobs,broad_flag,reason\n";
@@ -532,6 +651,37 @@ void stagedMapMatchingAndCoverageFallback() {
     require(local.stagePrimaryMatches[0]>=5 && local.stagePrimaryMatches[1]<5,"partial fixture must isolate the weak target camera");
     require(local.expansionJobs>0 && local.seedJobs<complete.seedJobs,"Weak camera must not expand healthy-camera jobs");
     require(partial.window().landmarks().inFrame(StateId(2)).empty(),"Per-camera expansion must remain a private proposal");
+
+    // Intermittent feature loss: only an older image has continuing seeds.
+    // The first same-camera wave should rescue the target, leaving the
+    // cross-camera handoff unsearched. A recovery proposal must still do both.
+    ViSlamBackend intermittent; s.initialize(intermittent);
+    options.stagedMatching=true;
+    require(intermittent.addStates(*first,s.state(1),{},error),"history bootstrap");
+    auto bootstrap=frontend_association::propose(intermittent,options);
+    frontend_association::triangulate(intermittent,bootstrap,options,s.state(1).T_WB,false);
+    size_t mature=0;
+    for(auto& landmark:bootstrap.batch.landmarks)
+        if(landmark.inverseDepth && ++mature>3) landmark.inverseDepth.reset();
+    require(intermittent.applyFrontendBatch(StateId(1),bootstrap.batch,std::nullopt,backend::SensorHealth::Valid,true,error),"history map");
+    auto blind=s.frame(2),visible=s.frame(3);
+    const auto thin=[](MultiFrame& image,size_t c) {
+        const auto point=image.keypoints(c).front();
+        const auto row=image.descriptors(c).row(0).clone();
+        image.resetKeypoints(c,{point}); image.resetDescriptors(c,row);
+        image.setDescriptorProfile(c,"synthetic32");
+    };
+    thin(*blind,0); thin(*blind,1); thin(*visible,0);
+    require(intermittent.addStates(*blind,s.state(2),{},error) &&
+        intermittent.addStates(*visible,s.state(3),{},error),"temporary occlusion");
+    auto rescued=frontend_association::propose(intermittent,options);
+    require(rescued.stagedUsed && rescued.stagePrimaryExistingMatches[1]<5 &&
+        rescued.stageExpandedExistingMatches[1]>=5 && rescued.savedHistoryJobs>0,
+        "same-camera history should rescue the target before a cross-camera search");
+    options.imuPrediction=false;
+    auto uncertain=frontend_association::propose(intermittent,options);
+    require(uncertain.savedHistoryJobs==0 && uncertain.seedJobs>rescued.seedJobs,
+        "without motion support do not short-circuit the expansion");
 }
 void seedReplenishmentPreservesExistingCoverage() {
     Scene scene; scene.points.clear();
@@ -887,6 +1037,14 @@ void okvisNewestStateRefinementIsPrivate() {
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cRecoveryEvidenceAndExpiredBudget() {
+    FrontendAssociationReport report;
+    report.metricPose=report.committed=report.trackingAccepted=true;
+    report.inliers=40; report.inlierRatio=.96; report.angularRmsFraction=.2;
+    report.bearingInformation=Eigen::Vector3d(0,1,1).asDiagonal();
+    require(report.translationConfidence(Eigen::Vector3d::UnitX())==0 &&
+        report.translationConfidence(Eigen::Vector3d::UnitY())>.8,"forward rays cannot protect axial motion");
+    report.metricPose=false;
+    require(report.translationConfidence(Eigen::Vector3d::UnitY())==0,"rotation does not observe displacement");
     frontend_association::TrackEvidence evidence;
     require(evidence.tier()==0,"unobserved seed has no support");
     evidence.observedEpochs=2;evidence.validatedEpochs=1;
@@ -903,6 +1061,22 @@ void cRecoveryEvidenceAndExpiredBudget() {
     pose_solver::RelativeSolveBudget budget;budget.deadline=decltype(budget)::Clock::now();
     const auto result=pose_solver::RelativePoseSolver().solve(input.data,nullptr,&budget);
     require(!result.success() && result.iterations==0,"expired frame budget must launch no minimal solves");
+    const auto actual=scene.state(1).T_WB.inverse()*scene.state(2).T_WB;
+    const kinematics::Transformation prediction(Eigen::Vector3d(0,actual.r().norm(),0),actual.q());
+    budget.deadline=decltype(budget)::Clock::time_point::max();
+    budget.inertialProposals=true;
+    const auto verified=pose_solver::RelativePoseSolver().solve(input.data,&actual,&budget);
+    require(verified.success() && verified.translationScaleObservable && verified.generatedModels==0 &&
+        verified.iterations==0 && (verified.pose.r()-actual.r()).norm()<.01,
+        "verified metric prediction should not launch random hypotheses");
+    const auto guided=pose_solver::RelativePoseSolver().solve(input.data,&prediction,&budget);
+    require(guided.success() && guided.translationScaleObservable && guided.generatedModels>0 &&
+        (guided.pose.r()-actual.r()).norm()<.01 && guided.inliers.size()>=6,
+        "two-ray proposals must recover direction and validate full stereo rank");
+    auto few=input.data;
+    few.resize(5);
+    require(!pose_solver::RelativePoseSolver().solve(few,&prediction,&budget).success(),
+        "two-ray proposals must not reduce generalized consensus requirements");
 }
 
 void cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(bool forceInvalidPromotion=false) {
@@ -955,6 +1129,7 @@ void cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(bool forceInvalidPromotio
 }
 
 void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"matching","guidedBucketsMatchDenseMask",[]() { guidedBucketsMatchDenseMask(); }});
     cases.push_back({"tracking","cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost",[]() { cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(); }});
     cases.push_back({"tracking","cRejectedTransactionMarksLost",[]() { cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost(true); }});
     cases.push_back({"tracking","cRecoveryEvidenceAndExpiredBudget",[]() { cRecoveryEvidenceAndExpiredBudget(); }});
@@ -978,6 +1153,7 @@ void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase
     cases.push_back({"backend","proposalOwnershipAndRange",[]() { proposalOwnershipAndRange(); }});
     cases.push_back({"backend","healthyPromotionBudgetPreservesSeeds",[]() { healthyPromotionBudgetPreservesSeeds(); }});
     cases.push_back({"backend","promotionSurvivesImpendingEviction",[]() { promotionSurvivesImpendingEviction(); }});
+    cases.push_back({"backend","appendRejectsPreviousImage",[]() { appendRejectsPreviousImage(); }});
     cases.push_back({"backend","vinsFrontendKeyframePromotion",[]() { vinsFrontendKeyframePromotion(); }});
     cases.push_back({"backend","nonKeyframeRetainsSeedsWithoutRho",[]() { nonKeyframeRetainsSeedsWithoutRho(); }});
     cases.push_back({"backend","seedAdmissionIsBoundedAndExpiresAtomically",[]() { seedAdmissionIsBoundedAndExpiresAtomically(); }});
@@ -992,6 +1168,8 @@ void cgmli::debug::registerAssociationCases(std::vector<cgmli::debug::ModuleCase
 }
 #else
 int main() {
+    try { guidedBucketsMatchDenseMask(); }
+    catch(const std::exception& error) { std::cerr<<error.what()<<'\n'; return 1; }
     try { matchingWithoutPredictionIgnoresTemporalPose(); seedReplenishmentPreservesExistingCoverage(); exportedRingRigKeepsStereoGate(); imageTimingSurvivesFrozenCopies(); proposalOwnershipAndRange(); frontendCallOrderAndFrozenIndices(); capacityPreservesExistingObservations(); staleSeedRetirementIsAtomic(); immutableRayCacheSurvivesCopies(); stagedMapMatchingAndCoverageFallback(); missingOrFailedPropagation(); stationaryKeyframesPreserveMatureAnchors();
         healthyPromotionBudgetPreservesSeeds(); promotionSurvivesImpendingEviction();
         nonKeyframeRetainsSeedsWithoutRho(); seedAdmissionIsBoundedAndExpiresAtomically(); seedReferenceUpdateCannotRewriteOptimizedGeometry();

@@ -12,6 +12,7 @@
 #include <deque>
 #include <map>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace cgmli { namespace pipeline {
@@ -29,6 +30,38 @@ struct RuntimeStationarityResult {
     double visualBaseline=0,visualMedianPixels=0;
     std::string reason;
 };
+struct StationaryGyroBias {
+    Eigen::Vector3d mean=Eigen::Vector3d::Zero();
+    double sigma=0;
+};
+// A speed ZUPT alone cannot distinguish slow rotation from a bias. Require
+// the full stationary interval to agree with zero corrected angular rate.
+// Only the disjoint (previous,current] samples contribute to the observation.
+inline std::optional<StationaryGyroBias> stationaryGyroBias(const ImuMeasurementDeque& samples,
+    const ImuParameters& imu,const RuntimeStationarityResult& test,const Time& previous,
+    const Time& current,const Eigen::Vector3d& predictedBias) {
+    const auto& s=test.imu;
+    const double dt=(current-previous).toSec();
+    if(!test.stationary || s.samples<2 || !(dt>0 && dt<=s.duration) ||
+       !predictedBias.allFinite() || !(imu.sigma_g_c>0) || !s.gyroCovariance.allFinite()) return {};
+    // Use the more conservative of white noise density and measured scatter.
+    const double variance=std::max(imu.sigma_g_c*imu.sigma_g_c,
+        s.gyroCovariance.diagonal().maxCoeff()*s.duration/double(s.samples));
+    constexpr double chiSquare99=11.344866730144373; // 3 degrees of freedom
+    if(!s.meanGyro.allFinite() || (s.meanGyro-predictedBias).squaredNorm()*s.duration>chiSquare99*variance) return {};
+    StationaryGyroBias observed;
+    size_t count=0;
+    for(auto it=samples.rbegin();it!=samples.rend() && it->timeStamp>previous;++it) {
+        if(it->timeStamp>current) continue;
+        observed.mean+=it->measurement.gyroscopes; ++count;
+    }
+    if(count<2) return {};
+    observed.mean/=double(count);
+    observed.sigma=std::sqrt(std::max(variance/dt,s.gyroCovariance.diagonal().maxCoeff()/double(count)));
+    if(!observed.mean.allFinite() || !std::isfinite(observed.sigma) ||
+        (observed.mean-predictedBias).squaredNorm()>chiSquare99*observed.sigma*observed.sigma) return {};
+    return observed;
+}
 inline bool validRuntimeZupt(const ZuptParameters& p) {
     const auto positive=[](double x){return std::isfinite(x)&&x>0;};
     return positive(p.duration_s)&&p.duration_s>=.5&&p.duration_s<=5

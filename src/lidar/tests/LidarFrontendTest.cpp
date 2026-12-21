@@ -1,6 +1,10 @@
 #include <lidar/LidarFrontend.hpp>
 #include <lidar/LocalMap.hpp>
+#include <lidar/PipeMotion.hpp>
+#include <lidar/PointPlaneNormals.hpp>
+#include <lidar/StationaryScan.hpp>
 #include <backend/LeftSE3Manifold.hpp>
+#include <backend/Marginalizer.hpp>
 #include <backend/BackendFactors.hpp>
 #include <backend/SlidingWindowManager.hpp>
 #include <common/ViParametersReader.hpp>
@@ -9,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 
@@ -18,6 +23,207 @@ using namespace cgmli::lidar;
 
 void require(bool passed,const char* message) {
     if(!passed) throw std::runtime_error(message);
+}
+
+// Compare the host contribution sent to CUDA with Ceres' robust, local-coordinate
+// system. Two interleaved anchors deliberately have nonadjacent pose/speed columns.
+void tunnelObservability() {
+    const Eigen::Matrix3d R=Eigen::AngleAxisd(.92,Eigen::Vector3d(1,2,3).normalized()).toRotationMatrix();
+    const Eigen::Matrix3d info=R*Eigen::Vector3d(.01,1.,1.).asDiagonal()*R.transpose();
+    const auto tube=translationSupport(info);
+    require(tube.weak() && std::abs(tube.axis.dot(R.col(0)))>.999999,"rotated pipe axis missed");
+    require(tube.huberScale(R.col(1),1.)==1.5 && tube.huberScale(R.col(0),1.)<tube.huberScale(R.col(0),0.),
+        "good metric vision must temper ambiguous axial returns, preserving walls");
+    MapUpdate scan;
+    // A perfectly smooth tube also lacks rotation about its own axis:
+    // two translations and two rotations are all a point-plane scan sees.
+    scan.rank=4; scan.translation=tube;
+    for(int i=0;i<32;++i) {
+        const double a=i*std::acos(-1.)/16.;
+        PlaneMatch m{};
+        m.normal=std::cos(a)*R.col(1)+std::sin(a)*R.col(2);
+        m.center=2.*m.normal+.12*i*R.col(0)+.2*R.col(2);
+        if(i%2) m.normal=-m.normal;
+        m.invSigma=50.;
+        scan.matches.push_back(m);
+    }
+    const auto wall=fitPipeWall(scan);
+    require(std::abs(wall.radius-2.)<1e-8,"rotated cylinder, unordered normal signs");
+    PendingMapCommit p;
+    p.rank=4; p.translation=tube; p.admitted=p.survivors=32; p.wall=wall;
+    auto older=p; older.translation.axis=-tube.axis;
+    backend::StateEstimate a,b,c;
+    a.timestamp.fromNSec(100000000); b.timestamp.fromNSec(200000000); c.timestamp.fromNSec(300000000);
+    for(auto state:{&a,&b,&c}) state->speedBias.head<3>()=-.6*R.col(0);
+    const auto constraint=[&] {return pipeVelocityRows(scan,wall,c,p,b,older,a,.03);};
+    auto rows=constraint();
+    require(rows && ((*rows)*R.col(0)).norm()<1e-10 && ((*rows)*R.col(1)).norm()>0 &&
+            ((*rows)*R.col(2)).norm()>0,"reverse travel must retain the axial nullspace");
+    c.speedBias.head<3>()*=-1;
+    require(!constraint(),"reversal must suspend motion model");
+    c.speedBias.setZero();
+    require(!constraint(),"stop must suspend motion model");
+    c.speedBias=b.speedBias;
+    c.T_WB.set(Eigen::Vector3d::Zero(),Eigen::Quaterniond(Eigen::AngleAxisd(.25,R.col(1))));
+    require(!constraint(),"turn must suspend motion model");
+    c.T_WB=b.T_WB;
+    older.survivors=12;
+    require(!constraint(),"rejected scan must break continuity");
+    older.survivors=32; older.wall.radius=1.;
+    require(!constraint(),"radius discontinuity must break continuity");
+    scan.matches.front().normal=R.col(0);
+    require(fitPipeWall(scan).radius>0,"a seam normal should not invalidate the entire wall");
+    scan.rank=3;
+    require(fitPipeWall(scan).radius==0,"insufficient transverse support");
+    scan.rank=4;
+    for(auto& m:scan.matches) m.normal=R.col(1);
+    require(fitPipeWall(scan).radius==0,"one wall is not a pipe");
+    require(!translationSupport(Eigen::Matrix3d::Identity()).weak(),"isotropic support misclassified");
+    const auto empty=translationSupport(Eigen::Matrix3d::Zero());
+    require(empty.weak() && empty.axis.isZero(),"empty scan invented an axis");
+    const auto pipe=translationSupport(Eigen::Vector3d(0,10,10).asDiagonal());
+    require(pipe.weak() && pipe.ratio==0 && pipe.huberScale(Eigen::Vector3d::UnitY(),1.)==1.5,
+        "an ideal pipe must retain transverse information");
+}
+
+void pointPlaneNormalParity() {
+    using Batch = cgmli::lidar::detail::PointPlaneNormals;
+    backend::LeftSE3Manifold manifold;
+    double pose[2][7]={{2,-3,1,0,0,0,1},{-1,2,4,0,0,0,1}};
+    double speed[2][9]={{.3,-.1,.2,.02,-.02,.04,.1,-.02,.07},{-.2,.6,.1,.01,.02,.03,.04,.05,.06}};
+    Eigen::Map<Eigen::Quaterniond> q(pose[1]+3);
+    q=Eigen::Quaterniond(Eigen::AngleAxisd(.65,Eigen::Vector3d(2,-1,3).normalized()));
+    std::vector<backend::FactorRecord> rows;
+    ::ceres::Problem::Options options;
+    options.cost_function_ownership=options.manifold_ownership=options.loss_function_ownership=::ceres::DO_NOT_TAKE_OWNERSHIP;
+    ::ceres::Problem problem(options);
+    ::ceres::Problem::EvaluateOptions eval;
+    eval.parameter_blocks={pose[1],pose[0],speed[0],speed[1]};
+    Batch batch;
+    for(int i=0;i<64;++i) {
+        const int a=i%2;
+        PlaneMatch m;
+        m.pointInBody={.1+i*.01,-.3,1.7};
+        m.normal=Eigen::Vector3d(std::sin(.2*i),std::cos(.3*i),.6).normalized();
+        m.center={1.2,-2.7,2};
+        m.dt=.001*i; m.gravity=9.81; m.invSigma=i%3==0?.1:12;
+        m.gravityDirection=Eigen::Vector3d(.01,.03,1).normalized();
+        m.referenceBias.setConstant(.02);
+        for(int j=0;j<18;++j) m.biasJacobian.data()[j]=.002*std::sin(i+j);
+        backend::FactorRecord f;
+        f.id=100+i; f.kind=backend::FactorKind::Lidar; f.lifecycle=backend::FactorLifecycle::Active;
+        f.sensorEpoch=StateId(17+a);
+        f.keys={backend::BlockKey::pose(f.sensorEpoch),backend::BlockKey::speedBias(f.sensorEpoch)};
+        f.cost=pointPlaneCost(m);
+        if(i%4) f.loss=std::make_shared<::ceres::HuberLoss>(1.5+.1*a);
+        const Batch::Block p{pose[a],a?0:6,6,&manifold},s{speed[a],a?21:12,9,nullptr};
+        if(!i) {
+            auto incompatible=f;
+            incompatible.loss=std::make_shared<::ceres::CauchyLoss>(1.);
+            require(!batch.add(incompatible,p,s),"unsupported loss escaped Ceres");
+            incompatible=f; incompatible.lifecycle=backend::FactorLifecycle::Rejected;
+            require(!batch.add(incompatible,p,s),"excluded factor entered normal equations");
+            incompatible=f; m.estimateGravity=true; incompatible.cost=pointPlaneCost(m);
+            require(!batch.add(incompatible,p,s),"gravity calibration escaped Ceres");
+            require(!batch.add(f,p,{speed[a],12,3,nullptr}),"speed subset escaped Ceres");
+        }
+        require(batch.add(f,p,s),"fixed plane factor did not enter fast path");
+        problem.AddResidualBlock(f.cost.get(),f.loss.get(),pose[a],speed[a]);
+        rows.push_back(std::move(f));
+    }
+    require(batch.size()==rows.size(),"normal equations lost or duplicated a factor");
+    const auto assemble=[&](const Batch& prev,bool shifted,size_t expected,double tolerance=1e-10) {
+        Batch current;
+        current.startIncremental(prev.history());
+        for(const auto& f:rows) {
+            int a=int(f.sensorEpoch.value()-17);
+            int slot=shifted?1-a:a;
+            require(current.add(f,{pose[a],slot?0:6,6,&manifold},{speed[a],slot?21:12,9,nullptr}),"cache assembly");
+        }
+        Batch::Matrix H=Batch::Matrix::Zero(30,30);
+        Eigen::VectorXd g=Eigen::VectorXd::Zero(30);
+        double cost=0;
+        require(current.accumulate(cost,&H,&g) && current.reused()==expected,"unexpected plane reuse");
+        Batch fresh;
+        for(const auto& f:rows) {
+            int a=int(f.sensorEpoch.value()-17);
+            int slot=shifted?1-a:a;
+            fresh.add(f,{pose[a],slot?0:6,6,&manifold},{speed[a],slot?21:12,9,nullptr});
+        }
+        Batch::Matrix reference=Batch::Matrix::Zero(30,30);
+        Eigen::VectorXd grad=Eigen::VectorXd::Zero(30);
+        double exact=0;
+        require(fresh.accumulate(exact,&reference,&grad) && exact==cost && reference.isApprox(H,tolerance)
+            && grad.isApprox(g,tolerance),"cache disagrees with fresh normals after window shift");
+        return current;
+    };
+    const auto saved=assemble(batch,false,0);
+    // Reusing a group may change robust weights, including crossing Huber's knee.
+    speed[1][0]+=150.;
+    assemble(saved,true,64);
+    speed[1][0]-=150.;
+    const auto oldPose=pose[0][0];
+    pose[0][0]=oldPose+.0015;
+    const auto moved=assemble(saved,true,64,.003);
+    pose[0][0]=oldPose+.0025;
+    assemble(moved,true,32); // displacement from original anchor exceeds the bound
+    pose[0][0]=oldPose;
+    auto removed=rows.back();
+    rows.pop_back();
+    assemble(saved,true,32);
+    rows.push_back(removed);
+    std::swap(rows[0],rows[2]);
+    assemble(saved,true,32);
+    std::swap(rows[0],rows[2]);
+    speed[1][0]+=.0001;
+    const auto next=assemble(saved,true,64);
+    pose[0][0]+=.25;
+    assemble(next,true,32);
+    pose[0][0]-=.25;
+    auto original=rows[0].loss;
+    rows[0].loss=std::make_shared<::ceres::HuberLoss>(1.5);
+    assemble(saved,true,32);
+    rows[0].loss=original;
+    speed[1][0]-=.0001;
+    for(auto& x:pose) problem.SetManifold(x,&manifold);
+    for(int trial=0;trial<2;++trial) {
+        double reference=0, cost=2, trialCost=3;
+        std::vector<double> gradient,residual;
+        ::ceres::CRSMatrix sparse;
+        require(problem.Evaluate(eval,&reference,&residual,&gradient,&sparse),"Ceres plane reference failed");
+        Eigen::MatrixXd J=Eigen::MatrixXd::Zero(sparse.num_rows,sparse.num_cols);
+        for(int r=0;r<sparse.num_rows;++r) for(int k=sparse.rows[r];k<sparse.rows[r+1];++k)
+            J(r,sparse.cols[k])=sparse.values[k];
+        Batch::Matrix H=Batch::Matrix::Constant(30,30,.25);
+        Eigen::VectorXd g=Eigen::VectorXd::Constant(30,.5);
+        require(batch.accumulate(cost,&H,&g) && batch.accumulate(trialCost),"plane normal or trial evaluation failed");
+        require(std::abs(cost-2-reference)<1e-10 && std::abs(trialCost-3-reference)<1e-10,
+            "robust plane cost disagrees with Ceres");
+        require((H.array()-.25).matrix().isApprox(J.transpose()*J,1e-11),"plane normal matrix disagrees with Ceres");
+        require((g.array()-.5).matrix().isApprox(Eigen::Map<const Eigen::VectorXd>(gradient.data(),30),1e-11),
+            "plane gradient disagrees with Ceres");
+        backend::BackendGraph graph;
+        std::vector<backend::FactorId> ids;
+        for(const auto& f:rows) { graph.factors.emplace(f.id,f); ids.push_back(f.id); }
+        for(int a=0;a<2;++a) {
+            const auto id=StateId(17+a);
+            const auto p=backend::BlockKey::pose(id),v=backend::BlockKey::speedBias(id);
+            auto b=backend::ParameterBlock::pose(p,kinematics::Transformation(),id);
+            b.value=Eigen::Map<Eigen::VectorXd>(pose[a],7);
+            b.constant=true;
+            graph.blocks.emplace(p,b);
+            graph.blocks.emplace(v,backend::ParameterBlock::euclidean(v,Eigen::Map<Eigen::VectorXd>(speed[a],9),id));
+        }
+        backend::LinearizedSystem lin;
+        std::string error;
+        require(backend::Marginalizer().linearize(graph,ids,false,true,lin,error),"plane-only marginalization failed");
+        J.leftCols<6>().swap(J.middleCols<6>(6)); // Graph orders pose 0 before pose 1.
+        const Eigen::Map<const Eigen::VectorXd> r(residual.data(),residual.size());
+        require(lin.H.isApprox(J.transpose()*J,1e-11) && lin.b.isApprox(J.transpose()*r,1e-11) &&
+            std::abs(lin.robustCost-reference)<1e-10 && std::abs(lin.residualSquaredNorm-r.squaredNorm())<1e-10,
+            "compressed prior lost frozen derivatives, robust cost or whitened norm");
+        pose[0][2]+=.1; speed[1][7]-=.05;
+    }
 }
 
 Time at(int64_t ns) { Time time; time.fromNSec(ns); return time; }
@@ -217,6 +423,83 @@ void decodeCloud() {
     try { decodePoints(layout,bad,data,1020000000,2,invalid); }
     catch(const std::invalid_argument&) { rejected=true; }
     require(rejected,"ambiguous point timestamp format was accepted");
+}
+
+void stationaryScanEvidence() {
+    std::vector<Point> reference,current,floor;
+    for(int i=-20;i<=20;++i)for(int j=-20;j<=20;++j) {
+        const float x=.10f*i,y=.10f*j;
+        // Keep the signed noise balanced on both sides of zero. A signed
+        // remainder on i or j would produce a coherent wall tilt.
+        const float noise=.003f*((i*17+j*13+600)%7-3);
+        reference.push_back({3,x,y});reference.push_back({x,3,y});reference.push_back({x,y,3});
+        current.push_back({3+noise,x+.01f,y});current.push_back({x,3-noise,y-.02f});current.push_back({x+.02f,y,3+noise});
+        floor.push_back({x,y,3});
+    }
+    require(stationaryScans(reference,current),"noisy stationary scans rejected");
+    require(!stationaryScans(floor,floor),"one plane cannot prove stationarity");
+    require(!stationaryScans(reference,{}),"empty scan accepted as stationary");
+    auto moved=current;
+    for(auto& p:moved)p.x+=.06f;
+    require(!stationaryScans(reference,moved),"translated scans accepted as stationary");
+    for(auto& p:current) {
+        const float x=p.x;
+        p.x=.9998f*x-.02f*p.y;p.y=.02f*x+.9998f*p.y;
+    }
+    require(!stationaryScans(reference,current),"rotated scans accepted as stationary");
+}
+
+// A single scan can be accepted first and then receive a refined anchor several
+// solves later. Its retired geometry must use the same motion as its factors.
+void retiredCloudMatchesPointPlane() {
+    for(bool online:{false,true}) {
+        ImuParameters imu{};imu.g=9.81;imu.estimate_gravity_direction=true;
+        LidarParameters options;
+        options.online_calibration.estimate_td_lidar=online;
+        options.online_calibration.max_td_deviation_s=.005;
+        LocalMap reference(options,imu);
+        backend::StateEstimate state;state.timestamp=at(1000000000);state.speedBias.setZero();
+        state.lidar=backend::SensorHealth::Valid;
+        auto frame=staticCloud(0);
+        MapUpdate seed;seed.bootstrap=true;seed.cloud=frame.raw;
+        require(publishBootstrap(reference,seed,state)>0&&reference.ready(),"missing test map");
+        frame.raw.resize(3*22*22);
+        for(size_t i=0;i<frame.raw.size();++i) {
+            auto& p=frame.raw[i];
+            p.timestampNs=1020000000+int64_t(i)*45000;
+            p.x-=float((p.timestampNs-1000000000)*1e-9);
+        }
+        frame.anchor.velocity.x()=1;
+        state.speedBias.x()=1;
+        Calibration initial{options.T_SL,0};
+        auto update=reference.prepare(frame,samples(),state,online?&initial:nullptr);
+        require(update&&update->rank==6&&update->matches.size()>=16,"motion fixture has no plane support");
+        const auto matches=update->matches;
+        auto pending=reference.pending(std::move(*update),state,online?&initial:nullptr);
+        require(pending.qualityPassed,"motion fixture was not admitted");
+        auto retired=state;
+        retired.T_WB.set({.01,-.02,.03},Eigen::Quaterniond(Eigen::AngleAxisd(.05,Eigen::Vector3d::UnitZ())));
+        retired.speedBias<<1.08,.02,-.03,.012,-.008,.015,.04,-.02,.07;
+        retired.gravityDirection=Eigen::Vector3d(.02,.01,1).normalized();
+        auto calibration=initial;
+        calibration.offsetSeconds=.002;
+        calibration.T_BL.set({.005,.001,-.003},Eigen::Quaterniond::Identity());
+        const auto* live=online?&calibration:nullptr;
+        // Isolate this one retired update from old bootstrap samples. Each voxel
+        // retains up to 24 samples, so some correct points may be absent.
+        LocalMap isolated(options,imu,true);
+        auto invalid=retired;
+        invalid.gravityDirection.z()=std::numeric_limits<double>::quiet_NaN();
+        require(isolated.commit(pending,invalid,live)==0&&isolated.empty(),"invalid gravity contaminated the map");
+        require(isolated.commit(pending,retired,live)==frame.raw.size(),"retired scan unexpectedly rejected");
+        const auto points=isolated.mapPoints(frame.raw.size());
+        size_t exact=0;
+        for(const auto& m:matches) {
+            const auto target=m.worldPoint(retired.T_WB,retired.speedBias,live,&retired.gravityDirection);
+            for(const auto& point:points)if((point.cast<double>()-target).norm()<2e-6) {++exact;break;}
+        }
+        require(exact*2>=matches.size(),"retired points disagree with point-plane motion after anchor refinement");
+    }
 }
 
 void stablePlaneFactors() {
@@ -591,13 +874,15 @@ void onlineCalibrationRecovery() {
 }
 
 int main() {
+    try { tunnelObservability(); pointPlaneNormalParity(); stationaryScanEvidence(); }
+    catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
     int failures=0;
     for(const auto& test:std::array<std::pair<const char*,void(*)()>,5>{{{"bootstrap_full_cloud",bootstrapKeepsFullCloud},{"bootstrap_half_second",bootstrapWaitsHalfSecond},
         {"bootstrap_interruptions",bootstrapResetsOnMotionAndGaps},{"bootstrap_evidence",bootstrapRejectsUnverifiedAndChangedCalibration},
         {"bootstrap_all_means",bootstrapRetainsAllIntervalMeans}}}) {
         try{test.second();}catch(const std::exception& e){++failures;std::cerr<<"FAIL "<<test.first<<": "<<e.what()<<'\n';}
     }
-    try { configurableMapRadius();decodeCloud(); motionAndMetadata(); deskewReferenceParity(); virtualFrames(); partialImuBiasJacobians(); stablePlaneFactors(); sparseBootstrap(); rangeAdaptivePlaneSearch(); onlineCalibrationRecovery(); lidarMarginalizationPolicy(); }
+    try { configurableMapRadius();decodeCloud(); motionAndMetadata(); deskewReferenceParity(); virtualFrames(); partialImuBiasJacobians(); retiredCloudMatchesPointPlane(); stablePlaneFactors(); sparseBootstrap(); rangeAdaptivePlaneSearch(); onlineCalibrationRecovery(); lidarMarginalizationPolicy(); }
     catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
     return failures?1:0;
 }

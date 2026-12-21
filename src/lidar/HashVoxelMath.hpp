@@ -83,6 +83,30 @@ CGMLI_LIDAR_HD inline uint64_t hash(Key k) {return mix(uint32_t(k.x))^mix(uint64
 // NonPlanar已到最深层仍无法拟合。层级键参与哈希，因此同空间不同尺度不混为同一面。
 enum class State : uint8_t { Empty, Accumulating, Plane, Split, NonPlanar };
 struct Sample { Vec point; Mat covariance; };
+CGMLI_LIDAR_HD inline int symmetricIndex(int a,int b) {
+    if(a>b) {const int t=a;a=b;b=t;}
+    return a==0?b:(a==1?b+2:5);
+}
+// Only the bounded reservoir is compressed. Coordinates stay in double so
+// splitting cannot move a sample across a voxel boundary. Geometry, live
+// measurements, noise moments and fitted plane covariance stay in double.
+struct ReservoirSample {
+    Vec point;
+    float upper[6]{};
+    CGMLI_LIDAR_HD double covariance(int a,int b) const { return upper[symmetricIndex(a,b)]; }
+    CGMLI_LIDAR_HD void store(const Sample& sample) {
+        point=sample.point;
+        for(int i=0;i<3;++i) for(int j=i;j<3;++j)
+            upper[symmetricIndex(i,j)]=float(sample.covariance(i,j));
+    }
+    CGMLI_LIDAR_HD operator Sample() const {
+        Sample result;
+        result.point=point;
+        for(int i=0;i<3;++i) for(int j=0;j<3;++j) result.covariance(i,j)=covariance(i,j);
+        return result;
+    }
+};
+static_assert(sizeof(ReservoirSample)*2==sizeof(Sample),"reservoir layout changed");
 // 每节点独占统计和24点有界库；count 是累计支撑，sampleCount 是保留样本数，两者不同。
 // scatter 使用全部点的在线中心散布，noiseSum/First/Second传播测量协方差；
 // planeCovariance 为 [normal,center] 的6×6行优先协方差，法向符号取主分量为正以稳定表示。
@@ -99,10 +123,10 @@ struct Node {
     Vec statisticsOrigin;
     Mat noiseFirst[3],noiseSecond[6];
     double eigenvalues[3]{},planeCovariance[36]{},curvatureError=0,confidence=0;
-    Sample samples[samplesPerVoxel];
+    ReservoirSample samples[samplesPerVoxel];
 };
 // 噪声：rangeSigma为径向米，angleSigma为角弧度；residualSigma与mapSigma提供残差/公共地图误差底噪。
-// 平面阈值兼顾绝对厚度、特征值比例与曲率；capacity/slots仅初始分配，不是地图点数截断。
+// 平面阈值兼顾绝对厚度、特征值比例与曲率；capacity/slots 是初始分配，扩容受 poolBudgetBytes 限制。
 struct Options {
     double rootSize=0.6,allowedError=0.025,rangeSigma=0.015,angleSigma=0.001;
     int minimumPlanePoints=6;
@@ -113,6 +137,7 @@ struct Options {
     // floor, not an assertion that correlated historic poses have become independent.
     double mapSigma=0.015;
     int maxLevel=2,capacity=4096,slots=8192; // Initial allocation; storage grows before insertion.
+    uint64_t poolBudgetBytes=2048ull*1024*1024;
 };
 CGMLI_LIDAR_HD inline double cellSize(const Options& o,int level) {return o.rootSize/double(1<<level);}
 // 按每层边长floor(p/s)得到整数坐标，负坐标也向负无穷取整；不能以C++整型截断替代。
@@ -125,10 +150,6 @@ CGMLI_LIDAR_HD inline Mat measurementCovariance(Vec ray,Mat rotation,const Optio
     Mat c=identity()*tangent;
     if(r2>1e-12) for(int i=0;i<3;++i) for(int j=0;j<3;++j) c(i,j)+=(o.rangeSigma*o.rangeSigma-tangent)*ray[i]*ray[j]/r2;
     return rotation*c*transpose(rotation);
-}
-CGMLI_LIDAR_HD inline int symmetricIndex(int a,int b) {
-    if(a>b) {const int t=a;a=b;b=t;}
-    return a==0?b:(a==1?b+2:5);
 }
 // Welford 在线更新均值/散布，同时累积相对首点的协方差加权一二阶矩。
 // 24点库采用确定性哈希水库抽样，供分裂播种和显示；平面拟合依赖全部累计统计而非这24点。
@@ -143,10 +164,10 @@ CGMLI_LIDAR_HD inline void addSample(Node& n,Sample s,uint64_t stamp) {
         n.noiseFirst[a]=n.noiseFirst[a]+s.covariance*local[a];
         for(int b=a;b<3;++b) n.noiseSecond[symmetricIndex(a,b)]=n.noiseSecond[symmetricIndex(a,b)]+s.covariance*(local[a]*local[b]);
     }
-    if(n.sampleCount<samplesPerVoxel) n.samples[n.sampleCount++]=s;
+    if(n.sampleCount<samplesPerVoxel) n.samples[n.sampleCount++].store(s);
     else { // Bounded, deterministic reservoir; never freeze the map after 256 points.
         const uint64_t selected=mix(uint64_t(n.count)^hash(n.key))%n.count;
-        if(selected<samplesPerVoxel) n.samples[selected]=s;
+        if(selected<samplesPerVoxel) n.samples[selected].store(s);
     }
     n.state=State::Accumulating;
 }

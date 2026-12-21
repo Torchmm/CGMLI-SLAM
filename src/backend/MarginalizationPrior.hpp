@@ -36,6 +36,13 @@ public:
     const Eigen::MatrixXd& squareRootInformation() const { return A_; }
     const Eigen::VectorXd& residualAtReference() const { return r0_; }
 private:
+    friend class Marginalizer;
+    static constexpr int maxCachedColumns=384;
+    bool chartJacobian(size_t index,const double* x,const Eigen::VectorXd& delta,Eigen::MatrixXd& D) const;
+    bool accumulate(const BackendGraph& graph,const std::vector<int>& destination,
+        Eigen::MatrixXd& H,Eigen::VectorXd& b,double& squaredNorm) const;
+    // Immutable supported Gram in the reference chart. Never store LM damping.
+    Eigen::MatrixXd normal_;
     // offsets_ indexes tangent columns of A_, while references_ stores ambient values.
     std::vector<BlockKey> keys_;
     std::vector<int> tangentSizes_, offsets_;

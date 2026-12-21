@@ -7,18 +7,22 @@
  */
 #include "Marginalizer.hpp"
 #include "BackendProblem.hpp"
+#include <lidar/PointPlaneNormals.hpp>
 #include "VisualCudaBatch.hpp"
 #include "GpuRetainedPacking.hpp"
 #include <Eigen/Eigenvalues>
+#include <Eigen/Cholesky>
 #include <Eigen/SparseCore>
-#include <system_error>
+#include <opencv2/core/utility.hpp>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <numeric>
+#include <limits>
 
 namespace cgmli { namespace backend {
 namespace {
+constexpr int hostNormalLimit=384;
 // Ceres has already produced robustified tangent-coordinate rows. Accumulate
 // their upper-triangular outer products without duplicating a sparse Jacobian.
 // Thread-local buffers and a fixed reduction order avoid shared matrix writes.
@@ -48,16 +52,10 @@ bool accumulateNormalEquations(const ::ceres::CRSMatrix& jacobian, const Eigen::
             }
         }
     };
-    std::vector<std::thread> workers;
-    workers.reserve(threadCount-1);
-    try {
-        for (int slot=1; slot<threadCount; ++slot) workers.emplace_back(work,slot);
-    } catch (const std::system_error&) {
-        for (auto& worker : workers) worker.join();
-        return false;
-    }
-    work(0);
-    for (auto& worker : workers) worker.join();
+    if(threadCount==1) work(0);
+    else cv::parallel_for_(cv::Range(0,threadCount),[&](const cv::Range& range) {
+        for(int slot=range.start;slot<range.end;++slot) work(slot);
+    },threadCount);
     result.H=std::move(partial[0].H);
     result.b=std::move(partial[0].b);
     for (int slot=1; slot<threadCount; ++slot) {
@@ -129,7 +127,7 @@ bool linearizeDevice(const BackendGraph& graph,const std::vector<FactorId>& fact
 }
 #endif
 }
-Marginalizer::Marginalizer(const BackendOptions& o) : options_(o) {
+Marginalizer::Marginalizer(const BackendOptions& o) : options_(o),context_(::ceres::Context::Create()) {
     options_.validate();
 #ifdef CGMLI_ENABLE_CUDA_ORB
     if(options_.visualBatchMode==VisualBatchMode::Schur) {
@@ -149,12 +147,14 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
     std::set<BlockKey> keys;
     // Use deterministic key ordering so Jacobian columns, reference snapshots, and
     // the eventual prior share exactly the same block-to-column correspondence.
+    bool hasLidar=false;
     std::set<FactorId> unique;
     for (auto id:factors) {
         auto f=graph.factors.find(id);
         if (!unique.insert(id).second || f==graph.factors.end() || !f->second.participates()) {
             error="linearization requested duplicate/missing/inactive factor"; return false;
         }
+        hasLidar|=f->second.kind==FactorKind::Lidar;
         keys.insert(f->second.keys.begin(),f->second.keys.end());
     }
     if (includePrior && graph.prior) keys.insert(graph.prior->keys().begin(),graph.prior->keys().end());
@@ -166,7 +166,7 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         out.keys.push_back(k); out.offsets.push_back(n); out.sizes.push_back(p.tangentSize()); n+=p.tangentSize();
     }
 #ifdef CGMLI_ENABLE_CUDA_ORB
-    if(options_.visualBatchMode==VisualBatchMode::Schur) {
+    if(!hasLidar && options_.visualBatchMode==VisualBatchMode::Schur) {
         const auto gpuStarted=Clock::now();
         if(linearizeDevice(graph,factors,includePrior,applyLoss,options_.visualHuberScale,n,out,visualCuda_)) {
             out.timing.setupMs=std::chrono::duration<double,std::milli>(gpuStarted-setupStarted).count();
@@ -176,7 +176,7 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         }
     }
 #endif
-    ::ceres::Problem problem(detail::problemOptions());
+    ::ceres::Problem problem(detail::problemOptions(context_.get()));
     ::ceres::Problem::EvaluateOptions eval;
     eval.apply_loss_function=applyLoss;
     eval.num_threads=options_.numThreads;
@@ -187,8 +187,50 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         eval.parameter_blocks.push_back(p.value.data());
     }
 
-    for (auto id:factors) detail::addFactor(problem,graph,graph.factors.at(id));
-    if (includePrior) detail::addPrior(problem,graph);
+    // Condense a scan directly into its 15x15 tangent block. Preserve the
+    // original IDs in the consumed set and let Ceres handle nonstandard costs,
+    // calibration blocks and the unrobustified information audit.
+    using Planes=lidar::detail::PointPlaneNormals;
+    Planes planes;
+    const auto planeBlock=[&](BlockKey key) -> Planes::Block {
+        const auto i=std::lower_bound(out.keys.begin(),out.keys.end(),key)-out.keys.begin();
+        const auto& p=graph.blocks.at(key);
+        return {p.value.data(),out.offsets[i],out.sizes[i],p.manifold.get()};
+    };
+    for(auto id:factors) {
+        const auto& f=graph.factors.at(id);
+        if(applyLoss && f.kind==FactorKind::Lidar && f.keys.size()==2 &&
+            planes.add(f,planeBlock(f.keys[0]),planeBlock(f.keys[1]))) continue;
+        detail::addFactor(problem,graph,f);
+    }
+    std::vector<int> destination;
+    if(includePrior && graph.prior) {
+        const auto& prior=*graph.prior;
+        if(prior.normal_.size()) {
+            for(size_t i=0;i<prior.keys().size();++i) {
+                const auto key=prior.keys()[i];
+                const auto& block=graph.blocks.at(key);
+                // Calibration may temporarily use a different tangent space.
+                if(block.manifold.get()!=prior.referenceManifold(i) ||
+                    block.value.size()!=prior.references()[i].size() || block.tangentSize()!=prior.tangentSizes()[i]) {
+                    destination.clear(); break;
+                }
+                destination.push_back(out.offsets[std::lower_bound(out.keys.begin(),out.keys.end(),key)-out.keys.begin()]);
+            }
+        }
+        if(destination.empty()) detail::addPrior(problem,graph);
+    }
+    const auto mergePrior=[&]() {
+        if(destination.empty()) return true;
+        if(!graph.prior->accumulate(graph,destination,out.H,out.b,out.incomingPriorSquaredNorm)) {
+            error="invalid transported Schur prior"; return false;
+        }
+        out.robustCost+=0.5*out.incomingPriorSquaredNorm;
+        out.residualSquaredNorm+=out.incomingPriorSquaredNorm;
+        out.timing.reusedPriorColumns=static_cast<int>(graph.prior->normal_.cols());
+        return true;
+    };
+    if(problem.NumResidualBlocks()<2) eval.num_threads=1;
     ::ceres::CRSMatrix sparse;
 
     // Ceres returns tangent Jacobians and consistent robustification when applyLoss is
@@ -198,6 +240,16 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
 
     const auto evaluateStarted=Clock::now();
     out.timing.setupMs=std::chrono::duration<double,std::milli>(evaluateStarted-setupStarted).count();
+    if(!problem.NumResidualBlocks()) {
+        out.H=Eigen::MatrixXd::Zero(n,n);
+        out.b=Eigen::VectorXd::Zero(n);
+        if(!planes.addToPrior(out.robustCost,out.H,out.b,out.residualSquaredNorm)) {
+            error="invalid point-plane linearization"; return false;
+        }
+        if(!mergePrior()) return false;
+        out.timing.normalMs=std::chrono::duration<double,std::milli>(Clock::now()-evaluateStarted).count();
+        return true;
+    }
     if (!problem.Evaluate(eval,&cost,&residuals,nullptr,&sparse) || !std::isfinite(cost) || sparse.num_cols!=n) {
         error="Ceres tangent linearization failed"; return false;
     }
@@ -207,7 +259,10 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
     out.robustCost=cost; out.residualSquaredNorm=r.squaredNorm();
     bool gpuNormal=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
-    if(options_.visualBatchMode==VisualBatchMode::Schur) {
+    // Host-evaluated factors already have robustified tangent rows here.
+    // For window-sized systems accumulate directly from CRS. Uploading them
+    // for a dense GPU normal product would discard the row sparsity.
+    if(options_.visualBatchMode==VisualBatchMode::Schur && n>hostNormalLimit) {
         std::vector<int> retained(n);
         std::iota(retained.begin(),retained.end(),0);
         detail::VisualNormalSystem normal;
@@ -232,7 +287,8 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         // lightly connected system where the existing Eigen product is cheaper.
         useParallel=products>=size_t(n)*n*normalThreads/2;
     }
-    if (!gpuNormal && (!useParallel || !accumulateNormalEquations(sparse,r,normalThreads,out))) {
+    const bool useDirect=useParallel || n<=hostNormalLimit;
+    if (!gpuNormal && (!useDirect || !accumulateNormalEquations(sparse,r,useParallel?normalThreads:1,out))) {
         std::vector<Eigen::Triplet<double>> entries;
         entries.reserve(sparse.values.size());
         for (int row=0;row<sparse.num_rows;++row)
@@ -241,6 +297,10 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         J.setFromTriplets(entries.begin(),entries.end());
         out.H=Eigen::MatrixXd(J.transpose()*J); out.b=J.transpose()*r;
     }
+    if(planes.size() && !planes.addToPrior(out.robustCost,out.H,out.b,out.residualSquaredNorm)) {
+        error="invalid point-plane linearization"; return false;
+    }
+    if(!mergePrior()) return false;
     out.timing.normalMs=std::chrono::duration<double,std::milli>(Clock::now()-normalStarted).count();
     out.timing.gpuNormal=gpuNormal;
     if (!out.H.allFinite() || !out.b.allFinite()) { error="nonfinite normal equations"; return false; }
@@ -270,7 +330,7 @@ bool Marginalizer::psdSolve(const Eigen::MatrixXd& H, const Eigen::MatrixXd& rhs
     }
     const Eigen::MatrixXd symmetric=0.5*(H+H.transpose());
 #ifdef CGMLI_ENABLE_CUDA_ORB
-    if(options_.visualBatchMode==VisualBatchMode::Schur) {
+    if(options_.visualBatchMode==VisualBatchMode::Schur && H.rows()>64) {
         x.resize(rhs.rows(),rhs.cols());
         if(marginalCuda_->psdSolve(symmetric.data(),rhs.data(),int(rhs.rows()),int(rhs.cols()),
             options_.absoluteEigenThreshold,options_.relativeEigenThreshold,x.data()) && x.allFinite()) return true;
@@ -334,10 +394,13 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     }
     if(graph.prior) {
         formation.incomingReferenceNorm=graph.prior->residualAtReference().norm();
-        std::vector<const double*> x; for(auto key:graph.prior->keys()) x.push_back(graph.blocks.at(key).value.data());
-        Eigen::VectorXd residual(graph.prior->num_residuals());
-        if(!graph.prior->Evaluate(x.data(),residual.data(),nullptr)) { out.message="invalid incoming prior during formation audit"; return out; }
-        formation.incomingCurrentNorm=residual.norm();
+        if(lin.timing.reusedPriorColumns) formation.incomingCurrentNorm=std::sqrt(lin.incomingPriorSquaredNorm);
+        else {
+            std::vector<const double*> x; for(auto key:graph.prior->keys()) x.push_back(graph.blocks.at(key).value.data());
+            Eigen::VectorXd residual(graph.prior->num_residuals());
+            if(!graph.prior->Evaluate(x.data(),residual.data(),nullptr)) { out.message="invalid incoming prior during formation audit"; return out; }
+            formation.incomingCurrentNorm=residual.norm();
+        }
     }
     const auto schurStarted=std::chrono::steady_clock::now();
     out.linearizeMs=std::chrono::duration<double,std::milli>(schurStarted-linearizeStarted).count();
@@ -367,7 +430,7 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     const auto subtract=[&](const Eigen::MatrixXd& coupling,const Eigen::MatrixXd& solution,
         Eigen::MatrixXd& H,Eigen::VectorXd& gradient) {
 #ifdef CGMLI_ENABLE_CUDA_ORB
-        if(options_.visualBatchMode==VisualBatchMode::Schur && coupling.rows()) {
+        if(out.linearization.gpuNormal && coupling.rows()) {
             Eigen::MatrixXd deviceH=H;
             Eigen::VectorXd deviceGradient=gradient;
             if(marginalCuda_->subtract(coupling.data(),solution.data(),int(coupling.rows()),int(coupling.cols()),
@@ -426,11 +489,33 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     //   b_prior = br  - Hrm*y.
     // Eliminating an interior epoch retains the information bridge between its neighbors.
     rhs.leftCols(nr)=Hmr; rhs.rightCols(1)=bm;
-    if (!psdSolve(Hmm,rhs,solved,out.message)) return out;
-    formation.eliminatedReduction+=0.5*bm.dot(solved.col(nr));
-    // Reuse the partition buffers for the dense separator instead of allocating
-    // another nr-by-nr product/subtraction result at the peak working-set size.
-    subtract(Hmr,solved,Hrr,br);
+    // Reuse one triangular factor for all separator columns, the gradient
+    // and the cost audit. Require a lower bound on lambda_min above the
+    // existing spectral cutoff. An inconclusive bound takes the PSD path.
+    if(Hmm.rows()>1 && Hmm.rows()<=64 && !Hmm.isDiagonal(0.0)) {
+        const Eigen::MatrixXd symmetric=(Hmm+Hmm.transpose())*0.5;
+        Eigen::LLT<Eigen::MatrixXd> factor(symmetric);
+        if(factor.info()==Eigen::Success) {
+            const double upper=symmetric.cwiseAbs().rowwise().sum().maxCoeff();
+            const double cutoff=std::max(options_.absoluteEigenThreshold,options_.relativeEigenThreshold*upper);
+            // 1/||L^-1||_F^2 <= lambda_min(LL^T). Include roundoff in the bound.
+            const Eigen::MatrixXd inverseL=factor.matrixL().solve(Eigen::MatrixXd::Identity(Hmm.rows(),Hmm.rows()));
+            const double lower=1.0/inverseL.squaredNorm();
+            if(lower>cutoff+64*Hmm.rows()*std::numeric_limits<double>::epsilon()*upper) {
+                solved=factor.matrixL().solve(rhs);
+                const auto Y=solved.leftCols(nr);
+                Hrr.noalias()-=Y.transpose()*Y;
+                br.noalias()-=Y.transpose()*solved.col(nr);
+                formation.eliminatedReduction+=0.5*solved.col(nr).squaredNorm();
+                out.linearization.squareRootSchur=true;
+            }
+        }
+    }
+    if(!out.linearization.squareRootSchur) {
+        if(!psdSolve(Hmm,rhs,solved,out.message)) return out;
+        formation.eliminatedReduction+=0.5*bm.dot(solved.col(nr));
+        subtract(Hmr,solved,Hrr,br);
+    }
     Eigen::MatrixXd H=std::move(Hrr);
     const Eigen::VectorXd b=std::move(br);
     H=(0.5*(H+H.transpose())).eval();
@@ -440,7 +525,7 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     Eigen::MatrixXd eigenvectors(nr,nr);
     bool gpuEigen=false;
 #ifdef CGMLI_ENABLE_CUDA_ORB
-    if(options_.visualBatchMode==VisualBatchMode::Schur)
+    if(out.linearization.gpuNormal)
         gpuEigen=marginalCuda_->eigen(H.data(),nr,eigenvalues.data(),eigenvectors.data()) &&
             eigenvalues.allFinite() && eigenvectors.allFinite();
 #endif

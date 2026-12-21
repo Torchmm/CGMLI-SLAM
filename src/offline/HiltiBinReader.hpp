@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -103,7 +104,11 @@ private:
     ReadLimits limits_;
     std::vector<std::filesystem::path> files_;
     std::vector<std::ifstream> inputs_;
-    std::mutex inputMutex_; // Protect seek/read, including legacy combined recordings.
+    struct Cursor {
+        std::mutex mutex;
+        uint64_t nextOffset=0; // No record starts before the 12-byte file header.
+    };
+    std::deque<Cursor> cursors_; // One cursor per physical input, including combined recordings.
     std::vector<uint64_t> fileSizes_;
     std::vector<std::string> fileTopics_;
     IndexStatistics statistics_;

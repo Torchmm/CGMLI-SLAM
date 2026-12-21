@@ -4,6 +4,8 @@ ROS 2 可执行程序 `cgmli_slam_node` 和离线程序共用 `ThreadedSlam`、�
 
 ## 构建和运行
 
+里程计消息没有跟踪质量字段，节点在 `Lost` 时暂停发送该帧里程计。局部地图和匹配调试数据仍可用于检查失锁原因。持续缺少运动约束超过 `estimator_parameters.max_unaided_seconds` 会结束本段。配置正的 `reinitialization_timeout_s` 后可等待静止重启，详见 [流水线说明](../pipeline/README.md#失锁后的分段恢复)。重启后，里程计、地图和匹配标记的世界坐标系名称追加 `_segment_1` 等后缀。节点不发布段间变换，下游应按新坐标系重置累计轨迹。
+
 在已初始化的 ROS 2 Linux 环境中，将仓库放到 colcon 工作区的 `src` 下。需要 Eigen、Boost、OpenCV 4、Ceres 2.2 或更新版本、glog、yaml-cpp、PoseLib 2.0.5 和 DBoW2。先安装 PoseLib 2.0.5 和 DBoW2，并把自定义安装前缀加入 `CMAKE_PREFIX_PATH`。以下以 ROS 2 Jazzy 为例，在工作区根目录执行。
 
 ```bash

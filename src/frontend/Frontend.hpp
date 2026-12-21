@@ -27,6 +27,9 @@ namespace cgmli {
     };
     struct FrontendAssociationReport {
         bool committed = false, trackingAccepted = false, metricPose = false;
+        double inlierRatio=0, angularRmsFraction=1;
+        Eigen::Matrix3d bearingInformation=Eigen::Matrix3d::Zero();
+        double translationConfidence(const Eigen::Vector3d& worldAxis) const;
         bool okvisTracking=false;
         size_t localRefinements=0,absoluteAttempts=0,pixelOutliers=0;
         bool predictionRefined=false, largeErrorRecovery=false;
@@ -90,7 +93,11 @@ namespace cgmli {
         void setPoseSolverOptions(const frontend_pose::Options& options);
         void setAssociationOptions(const frontend_association::Options& options);
 // 仅在联合接受后、控制线程 join 屏障之后调用，包含视觉失效但惯性接受的历元。
-        void observeAcceptedPose(const Time& time,const kinematics::Transformation& pose) {matchingMotion_.observe(time,pose);}
+        void observeAcceptedPose(const Time& time,const kinematics::Transformation& pose,
+            std::optional<Time> supportedScanEnd=std::nullopt) {
+            matchingMotion_.observe(time,pose);
+            supportedScanEnd_=supportedScanEnd && *supportedScanEnd==time ? supportedScanEnd : std::nullopt;
+        }
         const FrontendAssociationReport& lastAssociationReport() const { return lastReport_; }
 /// Metric visual pose tracking has succeeded against finite-range tracks.
 /// This is not an IMU bias/gravity/scale initialization certificate.
@@ -110,6 +117,8 @@ namespace cgmli {
         struct PoseDecision {
             kinematics::Transformation T_WB;
             size_t inliers = 0;
+            double inlierRatio=0, angularRmsFraction=1;
+            Eigen::Matrix3d bearingInformation=Eigen::Matrix3d::Zero();
             bool metric = false;
             bool reducedBudget = false;
             bool predictionRefined=false, strongRecovery=false, largeErrorRecovery=false;
@@ -127,12 +136,15 @@ namespace cgmli {
             frontend_pose::RelativeInput input;
             kinematics::Transformation initial;
             pose_solver::PoseSolverOptions options;
-            pose_solver::PoseSolverResult result;
+            pose_solver::PoseSolverResult result,rotation;
+            size_t draws=0,verified=0,guided=0,relativeCalls=0;
+            size_t translationDraws=0,sixPointDraws=0;
             bool realtimePolicy = false, translationUncertain = false, attempted = false;
+            bool inertialProposals = false, inertialRotation = false;
             std::chrono::steady_clock::time_point deadline{};
             std::set<LandmarkId> triedReliable;
         };
-        bool runRansac3d2d(const Estimator&, const frontend_association::Plan&, PoseDecision&,bool forceFullBudget=false) const;
+        bool runRansac3d2d(const Estimator&, const frontend_association::Plan&, PoseDecision&,bool forceFullBudget=false,bool trustedPrediction=false) const;
         bool runRansac2d2d(const Estimator&, const frontend_association::Plan&, PoseDecision&,
             RelativePoseSolveCache* relativeCache) const;
         class DBoW;
@@ -153,6 +165,7 @@ namespace cgmli {
         std::atomic_bool trackingLost_{ false };
         StateId lastAssociatedState_;
         FrontendAssociationReport lastReport_;
+        std::optional<Time> supportedScanEnd_;
         std::size_t absoluteBudgetEpochs_=0;
         static constexpr unsigned kStableStartupMetricFrames = 12;
         unsigned startupMetricStreak_ = 0;

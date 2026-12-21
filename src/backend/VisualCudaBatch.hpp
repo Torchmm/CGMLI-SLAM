@@ -44,8 +44,10 @@ struct VisualNormalSystem;
 struct VisualSchurStep {
     const double* increment=nullptr; ///< State tangents followed by inverse-range increments.
     double cost=0,predictedReduction=0,trialCost=0,maxIncrement=0;
-    bool trialValid=false;
+    bool trialValid=false,hostCholesky=false;
 };
+// Destructive solve of a row-major upper triangle and a signed RHS.
+bool solveSmallSchur(double* upper,double* rhs,int dimension);
 const char* takeVisualCudaRuntimeError();
 class VisualCudaBatch {
 public:

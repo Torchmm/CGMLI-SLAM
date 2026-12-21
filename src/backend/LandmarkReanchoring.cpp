@@ -180,6 +180,7 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
         coordinate.upper=Eigen::VectorXd::Constant(1,options_.maxInverseDepth);
         graph.blocks.emplace(rho,std::move(coordinate));
         std::vector<std::pair<KeypointIdentifier,FactorRecord>> rebuilt;
+        double maxRetainedNis=0;
         // Mature depths use keyframe anchors. Non-keyframe views still constrain
         // the depth, but cannot become its reference during OLD migration.
         // 按存活视图寻找可评估的新锚；成熟深度迁移只允许关键帧作参考。
@@ -210,12 +211,15 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
             auto replacement=source.metadata;replacement.anchor=view.key;replacement.anchorBearing=view.bearing;
             auto& block=graph.blocks.at(rho);block.owner=StateId(view.key.frameId);block.value[0]=candidate;
             // 对候选新锚重建每条其余存活视图的残差，并在候选 rho 上实际评估。
-            // 若任一视图落入球面奇异几何或无法计算，则尝试下一锚，避免只检查正深度就发布。
-            rebuilt.clear();bool valid=true;
+            // 投影到新锚后深度仍是待优化的初值。记录其白化残差，保留正常的求解及后验门控。
+            rebuilt.clear();bool valid=true;maxRetainedNis=0;
             for(const auto& observer:source.observations)if(!(observer.key==view.key)) {
                 FactorRecord cost;Eigen::VectorXd residual;
                 if(!makeWindowVisualFactor(replacement,view,observer,frames,graph,options_,cost,error)
                     ||!evaluate(cost,graph,rho,candidate,residual)) {valid=false;break;}
+                const double nis=residual.squaredNorm();
+                if(!std::isfinite(nis)) {valid=false;break;}
+                maxRetainedNis=std::max(maxRetainedNis,nis);
                 rebuilt.emplace_back(observer.key,std::move(cost));
             }
             // Projection can move a point onto another camera's center or into
@@ -227,7 +231,8 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
         // 此前对旧坐标的 Schur 已完成，其对分隔状态的历史信息仍在新先验中。
         if(!anchor) {
             graph.blocks.erase(rho);
-            for(auto& detail:report.retirements)if(detail.id==id)detail.reason="vins_no_evaluable_surviving_anchor";
+            for(auto& detail:report.retirements)if(detail.id==id)
+                detail.reason="vins_no_evaluable_surviving_anchor";
             continue;
         }
         auto& point=found->second;
@@ -236,6 +241,7 @@ bool SlidingWindowManager::migrateVinsDepths(const std::vector<LandmarkEstimate>
         event.action="vins_migrate";event.reason="old_depth_eliminated_value_migrated";
         event.previousTransitionFrame=point.lastTransitionFrame;event.survivingViews=source.observations.size();
         event.pointShift=(newWorld-source.pointWorld.value()).norm();
+        event.maxRetainedNis=maxRetainedNis;
         point.anchor=anchor->key;point.anchorBearing=anchor->bearing;point.initialized=true;
         ++point.resetCount;point.lastResetFrame=order_.back().value();point.lastTransitionFrame=point.lastResetFrame;
         event.initializations=point.initializationCount;event.resets=point.resetCount;event.demotions=point.demotionCount;

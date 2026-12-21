@@ -85,6 +85,12 @@ PoseSolverResult RotationPoseSolver::solve(const RelativePoseCorrespondences& co
         const auto stats=poselib::ransac(estimator,ransac,&best);
         return estimator.finish(best,stats,3,false);
     }
+    if(initialT_S1S2 && (budget->inertialProposals || budget->inertialRotation) && !budget->recovery && !budget->expired()) {
+        auto verified=estimator.verifyPrediction(best,3,false,&budget->deadline);
+        if(verified.success()) return verified;
+        const auto stats=detail::runMotionRansac(estimator,ransac,&best,*budget);
+        return estimator.finish(best,stats,3,false);
+    }
     const auto stats=detail::runBudgetedRansac(estimator,ransac,&best,*budget,
         std::max<std::size_t>(3,options_.minInliers),false);
     return estimator.finish(best,stats,3,false);

@@ -10,6 +10,8 @@
 #include <cuda_runtime_api.h>
 #endif
 #include <backend/BackendProblem.hpp>
+#include <backend/IncrementalMotion.hpp>
+#include <pipeline/VisualRecovery.hpp>
 #include <cameras/PinholeCamera.hpp>
 #include <cameras/EucmCamera.hpp>
 #include <visual/MultiFrame.hpp>
@@ -277,6 +279,117 @@ void marginalizationQuadraticAgreement() {
         debug::recordError("conditional_cost_delta_"+std::to_string(delta),error,1e-10);
     }
     require(graph.factors.size()==1 && graph.blocks.size()==2 && !graph.prior,"Computing a prior must not mutate input topology");
+}
+void incrementalMotionShiftsAndInvalidates() {
+    BackendGraph graph;
+    for(uint64_t i=1;i<=3;++i) {
+        StateId id(i);
+        auto p=ParameterBlock::pose(BlockKey::pose(id),kinematics::Transformation(),id);
+        auto v=ParameterBlock::euclidean(BlockKey::speedBias(id),Eigen::VectorXd::Zero(9),id);
+        graph.blocks.emplace(p.key,p); graph.blocks.emplace(v.key,v);
+        p.value[0]=.0001; v.value[0]=v.value[1]=.0002;
+        // Strong differential velocity, weak common velocity. Holding the initial
+        // LM radius fixed wastes the entire budget in the weak direction.
+        Eigen::MatrixXd W=Eigen::MatrixXd::Identity(9,9);
+        W(0,0)=85.; W(0,1)=-85.;
+        for(auto kind:{FactorKind::Visual,FactorKind::Imu,FactorKind::Lidar}) {
+            auto factor=kind==FactorKind::Visual?makeParameterPrior(p,Eigen::MatrixXd::Identity(6,6)):
+                makeParameterPrior(v,W);
+            factor.kind=kind; factor.id=graph.factors.size()+1; factor.lifecycle=FactorLifecycle::Active;
+            graph.factors.emplace(factor.id,std::move(factor));
+        }
+    }
+    // Keep three visual factors on the shared epoch so
+    // loss replacement must downdate the block, not drop all its tracks.
+    for(int i=0;i<2;++i) {
+        auto extra=graph.factors.at(4);
+        extra.id=graph.factors.size()+1;
+        graph.factors.emplace(extra.id,std::move(extra));
+    }
+    std::shared_ptr<const backend::detail::MotionHistory> snapshot;
+    const auto solve=[&](uint64_t current) {
+        backend::detail::SolveWorkspace ws;
+        for(auto& entry:graph.blocks) {
+            const auto id=entry.first.id;
+            if(id!=current && id!=current-1) continue;
+            ws.used.insert(entry.first);
+            backend::detail::addBlock(*ws.problem,entry.second,true);
+        }
+        for(const auto& entry:graph.factors) if(ws.used.count(entry.second.keys.front()))
+            ws.residuals[entry.first]=backend::detail::addFactor(*ws.problem,graph,entry.second);
+        backend::detail::MotionStats stats;
+        ::ceres::Solver::Summary summary;
+        require(backend::detail::solveMotion(graph,ws,StateId(current),snapshot,6,2,1,2.,summary,stats)
+            && summary.final_cost<1e-12 && (stats.historyRows || stats.backsolves>stats.factorizations),
+            "conditional solve must reuse its scaled decomposition and minimize the actual cost");
+        return stats;
+    };
+    solve(2);
+    const auto saved=snapshot;
+    auto shifted=solve(3);
+    require(shifted.historyRows==36,"all unchanged newest-state rows should move to the previous-state block");
+    snapshot=saved;
+    graph.factors.at(4).loss=std::make_shared<::ceres::HuberLoss>(.5);
+    graph.blocks.at(BlockKey::pose(StateId(3))).value[0]=0.;
+    require(solve(3).historyRows==30,"loss replacement must remove only the affected normal contribution");
+}
+void incrementalPriorMatchesCeres() {
+    BackendGraph graph;
+    const auto pose=BlockKey::pose(StateId(1)),vel=BlockKey::speedBias(StateId(1));
+    graph.blocks.emplace(pose,ParameterBlock::pose(pose,kinematics::Transformation(),StateId(1)));
+    graph.blocks.emplace(vel,ParameterBlock::euclidean(vel,Eigen::VectorXd::Zero(9),StateId(1)));
+    // Deliberately reverse prior and system column order. Only 12 directions supported.
+    Eigen::MatrixXd A=Eigen::MatrixXd::Identity(12,15);
+    A(0,1)=0.2; // Non-diagonal velocity block exercises triangular elimination.
+    A.rightCols(6)+=Eigen::MatrixXd::Constant(12,6,0.06);
+    graph.prior=std::make_shared<MarginalizationPrior>(
+        std::vector<ParameterBlock>{graph.blocks.at(vel),graph.blocks.at(pose)},A,
+        Eigen::VectorXd::LinSpaced(12,-0.15,0.4));
+    auto& p=graph.blocks.at(pose);
+    Eigen::Matrix<double,6,1> step; step<<.3,-.14,.09,.02,-.03,.04;
+    const auto old=p.value;
+    require(p.manifold->Plus(old.data(),step.data(),p.value.data()),"move prior pose");
+    graph.blocks.at(vel).value[0]=0.1;
+    Marginalizer m(BackendOptions{});
+    LinearizedSystem cache,direct; std::string error;
+    require(m.linearize(graph,{},true,true,cache,error) && cache.timing.reusedPriorColumns==15,
+        "reuse immutable Schur information in current tangent chart");
+    // Differentiate the actual residual, independently of the chart Jacobian
+    // used for both the direct Ceres and the incrementally assembled prior.
+    Eigen::MatrixXd J(12,6);
+    for(int i=0;i<6;++i) {
+        Eigen::Matrix<double,6,1> d=Eigen::Matrix<double,6,1>::Zero();
+        Eigen::VectorXd plus(7),minus(7),rp(12),rm(12);
+        d[i]=1e-6;
+        require(p.manifold->Plus(p.value.data(),d.data(),plus.data()),"prior plus perturbation");
+        d[i]=-1e-6;
+        require(p.manifold->Plus(p.value.data(),d.data(),minus.data()),"prior minus perturbation");
+        const double* xs[]={graph.blocks.at(vel).value.data(),plus.data()};
+        require(graph.prior->Evaluate(xs,rp.data(),nullptr),"prior plus evaluation");
+        xs[1]=minus.data();
+        require(graph.prior->Evaluate(xs,rm.data(),nullptr),"prior minus evaluation");
+        J.col(i)=(rp-rm)/(2e-6);
+    }
+    const int offset=cache.offsets[cache.keys.front()==pose?0:1];
+    require((cache.H.block(offset,offset,6,6)-J.transpose()*J).norm()<1e-8,
+        "transported pose curvature must agree with finite differences");
+    const auto reduction=m.compute(graph,{vel});
+    require(reduction.success && reduction.linearization.squareRootSchur && reduction.priorRank==3,
+        "one triangular factor must eliminate the velocity and retain only supported pose modes");
+    FactorRecord factor; factor.id=1; factor.keys=graph.prior->keys(); factor.lifecycle=FactorLifecycle::Active;
+    factor.cost=graph.prior; graph.prior.reset(); graph.factors.emplace(1,std::move(factor));
+    require(m.linearize(graph,{1},false,true,direct,error),"reference dense prior");
+    require((cache.H-direct.H).norm()<1e-8 && (cache.b-direct.b).norm()<1e-8 &&
+        std::abs(cache.robustCost-direct.robustCost)<1e-12 &&
+        std::abs(cache.residualSquaredNorm-direct.residualSquaredNorm)<1e-12,
+        "cached chart transport must preserve Hessian, gradient and audit cost");
+    graph.factors.clear();
+    A.col(8).setZero();
+    graph.prior=std::make_shared<MarginalizationPrior>(
+        std::vector<ParameterBlock>{graph.blocks.at(vel),p},A,Eigen::VectorXd::Zero(12));
+    const auto singular=m.compute(graph,{vel});
+    require(singular.success && !singular.linearization.squareRootSchur && singular.priorRank==4,
+        "singular velocity block must retain the existing spectral cutoff");
 }
 void parallelNormalEquationsPreservePrior() {
     BackendGraph graph;
@@ -555,7 +668,16 @@ void visualPoseCacheMatchesUncachedTrials() {
     VisualEvaluationCache cache; const auto cached=cacheWindowVisualCost(*factor.cost,bindings,cache);
     VisualEvaluationCache hostBatch;
     hostBatch.configureBatch(VisualBatchMode::Host);
+    require(bindWindowVisualBatch(*factor.cost,bindings,hostBatch,0x1f),"bind direct visual row without Ceres");
+    const auto removed=cacheWindowVisualCost(*factor.cost,bindings,hostBatch);
     const auto packed=cacheWindowVisualCost(*factor.cost,bindings,hostBatch);
+    hostBatch.PrepareForEvaluation(true,true);
+    require(removed && packed && hostBatch.batchResult(2,nullptr) &&
+        !hostBatch.retainBatchRows({0,1}) && hostBatch.retainBatchRows({0,1,1}) &&
+        !hostBatch.batchResult(1,nullptr) && hostBatch.retainBatchRows({0,1}),"refit invalidates old offsets");
+    hostBatch.PrepareForEvaluation(true,true);
+    require(!hostBatch.batchResult(0,nullptr) && !hostBatch.batchResult(1,nullptr) &&
+        hostBatch.batchResult(2,nullptr),"surviving adapter follows multiple NIS compactions");
 #ifdef CGMLI_ENABLE_CUDA_ORB
     int devices=0;
     VisualEvaluationCache cudaBatch,hybridBatch;
@@ -707,6 +829,46 @@ void cachedVisualGateMatchesReference() {
     debug::recordError("gate_cache_rho",std::abs(a.blocks.at({BlockKind::Landmark,1}).value[0]-b.blocks.at({BlockKind::Landmark,1}).value[0]),1e-8);
     debug::recordError("gate_cache_final_nis",std::abs(ra.postSolveResiduals[0].squaredNorm-rb.postSolveResiduals[0].squaredNorm),1e-8);
     require(rb.visualCachedCameras==2,"Ceres and gate use shared state/camera geometry");
+
+    // Keep only the auxiliary observation variable. The visual costs now see
+    // immutable inputs during a solve, but may change between transactions.
+    auto history=original;
+    const BlockKey range{BlockKind::Landmark,1},aux{BlockKind::Auxiliary,77};
+    history.blocks.at(range).constant=true;
+    for(auto& item:history.factors) if(item.second.kind==FactorKind::Visual)
+        item.second.nisThreshold=std::numeric_limits<double>::infinity();
+    history.blocks.emplace(aux,ParameterBlock::euclidean(aux,Eigen::VectorXd::Zero(1)));
+    struct Range final : ::ceres::SizedCostFunction<1,1> {
+        bool Evaluate(double const* const* x,double* r,double** J) const override {
+            r[0]=x[0][0];
+            if(J && J[0]) J[0][0]=1;
+            return true;
+        }
+    };
+    FactorRecord factor;
+    factor.kind=FactorKind::Lidar;factor.keys={aux};factor.cost=std::make_shared<Range>();
+    factor.id=history.factors.rbegin()->first+1;
+    factor.lifecycle=FactorLifecycle::Active;
+    history.factors.emplace(factor.id,std::move(factor));
+    SolveBudget motion;motion.conditionOnHistory=true;
+    BackendOptimizer incremental(optimized);
+    const auto first=incremental.optimize(history,{},motion);
+    const auto hit=incremental.optimize(history,{},motion);
+    require(first.accepted && hit.accepted && hit.preGateResiduals[0].factors &&
+        first.postSolveResiduals[0].squaredNorm==hit.preGateResiduals[0].squaredNorm,
+        "cached historical energy changed at identical parameters");
+    history.blocks.at(range).value[0]*=1.03;
+    auto fresh=history;
+    const auto changed=incremental.optimize(history,{},motion);
+    const auto cold=BackendOptimizer(optimized).optimize(fresh,{},motion);
+    require(changed.accepted && cold.accepted &&
+        changed.preGateResiduals[0].squaredNorm!=hit.preGateResiduals[0].squaredNorm &&
+        std::abs(changed.preGateResiduals[0].squaredNorm-cold.preGateResiduals[0].squaredNorm)<1e-10,
+        "changed inverse range reused stale visual energy");
+    for(auto& item:history.factors) if(item.second.kind==FactorKind::Visual)
+        item.second.nisThreshold=std::numeric_limits<double>::min();
+    const auto strict=incremental.optimize(history,{},motion);
+    require(strict.accepted && strict.preRejected>0,"cached energies bypassed a tighter gate");
 }
 void rigRotationSolvePreservesTranslationAndPriorCoordinates() {
     const BlockKey rigKey{BlockKind::CameraExtrinsic,0};
@@ -966,6 +1128,41 @@ void reanchorFullCoordinateTransportReference() {
         debug::recordError("nonlinear_chart_second_order_remainder_"+std::to_string(sample),remainder,1e-9);
     }
 }
+void conditionedMotionAndRollback() {
+    Fixture f;BackendOptions options;options.windowSize=3;options.maxSolverTimeSeconds=3;
+    options.linearSolver=BackendLinearSolver::DenseSchur;
+    FixedLagBackend backend(options);initialize(backend,f);
+    for(uint64_t id=1;id<=4;++id) {
+        append(backend,f,id);poseConstraints(backend,StateId(id));
+        auto target=backend.window().graph().blocks.at(BlockKey::speedBias(StateId(id)));
+        target.value[0]=1;
+        auto edge=makeParameterPrior(target,Eigen::Matrix<double,9,9>::Identity());
+        edge.kind=FactorKind::Imu;
+        require(backend.addFactor(std::move(edge)).accepted(),"conditioned motion fixture");
+    }
+    SolveBudget budget;budget.conditionOnHistory=true;
+    const auto reject=[](const BackendGraph&,std::string& reason){reason="force full-window fallback";return false;};
+    auto failed=backend.step(MarginalizationPolicy::MARGIN_OLD,{},reject,{},{},budget);
+    require(!failed.accepted && !backend.snapshot() && backend.window().size()==4,
+        "a rejected motion step cannot retire or publish a state");
+    for(const auto& item:backend.window().graph().blocks) if(item.first.isState())
+        require(!item.second.constant,"motion fallback left a frozen state");
+    auto step=backend.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},{},budget);
+    require(step.accepted && step.marginalization && step.solve.postSolveResiduals[1].factors==4,
+        "motion update must gate the full window before normal retirement");
+    const auto& graph=backend.window().graph();
+    for(uint64_t id=2;id<=4;++id) {
+        const auto& state=graph.blocks.at(BlockKey::speedBias(StateId(id)));
+        require(!state.constant && std::abs(state.value[0]-(id==2?0.0:0.5))<1e-4,
+            "motion step moved a historical state or failed to restore a block");
+    }
+    const auto full=backend.step();
+    require(full.accepted && full.solve.activeLandmarks==0 &&
+        full.solve.linearSolverUsed=="DENSE_NORMAL_CHOLESKY" && full.solve.sparseBackend=="none",
+        "small landmark-free joint problem fell back to sparse factorization");
+    require(full.accepted && backend.window().estimate(StateId(2))->speedBias[0]>.49,
+        "joint solve failed to refine the previously frozen history");
+}
 void windowPoliciesAndRollback() {
     Fixture f; BackendOptions options; options.windowSize=2; options.maxSolverTimeSeconds=3.0;
     options.preserveSchurTrackIds=false;
@@ -1189,6 +1386,73 @@ void parallelNisGateAgreementAndRollback() {
         require(!rejected.accepted && invalid.blocks.at(key).value[0]==0.2,"Invalid parallel residual must restore graph values");
         for(const auto& item:invalid.factors) require(item.second.lifecycle==FactorLifecycle::Active,"Invalid parallel residual must restore all lifecycle changes");
     }
+}
+void gateStatisticsMatchSortedReference() {
+    struct ProbeLoss final : ::ceres::LossFunction {
+        std::atomic<unsigned> residualCalls{0};
+        mutable std::atomic<unsigned> firstGateLossCalls{0};
+        void Evaluate(double s,double* rho) const override {
+            if(residualCalls.load()==1) ++firstGateLossCalls;
+            ::ceres::HuberLoss(2.0).Evaluate(s,rho);
+        }
+    };
+    struct Observation final : ::ceres::SizedCostFunction<1,1> {
+        double value=0;
+        std::shared_ptr<ProbeLoss> probe;
+        bool Evaluate(double const* const*,double* r,double** J) const override {
+            if(probe) ++probe->residualCalls;
+            r[0]=value;
+            if(J && J[0]) J[0][0]=0;
+            return true;
+        }
+    };
+    BackendGraph input;
+    const BlockKey key{BlockKind::Auxiliary,9};
+    input.blocks.emplace(key,ParameterBlock::euclidean(key,Eigen::VectorXd::Zero(1)));
+    const auto probe=std::make_shared<ProbeLoss>();
+    const auto huber=std::make_shared<::ceres::HuberLoss>(2.0);
+    std::vector<double> all,kept;
+    std::vector<FactorId> rejected;
+    // Repeated energies, mixed thresholds (including equality), odd and even
+    // sample sizes. The largest retained sample need not be a small residual.
+    for(FactorId id=1;id<=4095;++id) {
+        auto cost=std::make_shared<Observation>();
+        cost->value=double((id*31)%97)/8;
+        FactorRecord f; f.id=id; f.keys={key}; f.lifecycle=FactorLifecycle::Active;
+        f.kind=FactorKind::Lidar; f.cost=cost; f.loss=huber;
+        if(id==1) { cost->probe=probe; f.loss=probe; }
+        f.nisThreshold=(id%4==0)?49:200;
+        const double s=cost->value*cost->value;
+        all.push_back(s);
+        if(s>f.nisThreshold) rejected.push_back(id); else kept.push_back(s);
+        input.factors.emplace(id,std::move(f));
+    }
+    const auto check=[&](const ResidualStatistics& actual,const std::vector<double>& samples,size_t over) {
+        auto sorted=samples; std::sort(sorted.begin(),sorted.end());
+        double sum=0,robust=0;
+        for(double s:samples) { double rho[3]; huber->Evaluate(s,rho); sum+=s; robust+=0.5*rho[0]; }
+        require(actual.factors==samples.size() && actual.components==samples.size() && actual.overGate==over
+            && actual.squaredNorm==sum && actual.robustCost==robust && actual.maxNis==sorted.back()
+            && actual.medianNis==sorted[sorted.size()/2] && actual.p95Nis==sorted[size_t(std::ceil(0.95*sorted.size()))-1],
+            "gate statistics differ from the ordered robust-cost and sorted quantile reference");
+    };
+    BackendOptions options; options.maxSolverTimeSeconds=10; options.linearSolver=BackendLinearSolver::DenseQr;
+    BackendOptimizer optimizer(options);
+    auto trace=debug::artifactFile("gate_timing.csv");
+    if(trace) trace<<"threads,run,setup_ms,gate_ms,stats_ms,first_gate_loss_calls\n";
+    for(int threads:{1,4}) for(int run=0;run<8;++run) {
+        auto graph=input; SolveBudget budget; budget.numThreads=threads;
+        probe->residualCalls=0; probe->firstGateLossCalls=0;
+        const auto result=optimizer.optimize(graph,{},budget);
+        require(result.accepted && result.lidarPreRejected==rejected && result.lidarPostRejected.empty(),
+            "gate decisions or factor IDs changed");
+        check(result.preGateResiduals[2],all,rejected.size());
+        check(result.preSolveResiduals[2],kept,0);
+        check(result.postSolveResiduals[2],kept,0);
+        if(trace) trace<<threads<<','<<run<<','<<result.gateSetupMs<<','<<result.gatingMs<<','
+            <<result.residualStatisticsMs<<','<<probe->firstGateLossCalls.load()<<'\n';
+    }
+    require(probe->firstGateLossCalls.load()==1,"reuse the same loss value for evaluated and admitted statistics");
 }
 void factorProfilingPreservesEvaluation() {
     auto reference=ParameterBlock::euclidean({BlockKind::Auxiliary,1},Eigen::VectorXd::Ones(1));
@@ -1427,6 +1691,21 @@ void frontendConsensusTransaction() {
     require(backend.addObservation(LandmarkId(1),{2,1,0},error),"frontend transaction current observation");
     require(backend.addLandmark(LandmarkId(2),{2,0,1},f.rho(2,0,1),error),"frontend transaction geometric anchor");
     require(backend.addObservation(LandmarkId(2),{2,1,1},error),"frontend transaction new stereo depth");
+    {
+        auto graph=backend.window().graph();
+        require(pipeline::visualSupport(graph,StateId(2),true,2) &&
+            !pipeline::visualSupport(graph,StateId(2),true,3),"retry counts distinct current landmarks only");
+        graph.blocks.at(BlockKey::pose(StateId(2))).value[0]+=1.;
+        require(!pipeline::visualSupport(graph,StateId(2),true,2) &&
+            pipeline::visualSupport(graph,StateId(2),false,2),"retry must predict pre-NIS removal");
+        for(auto& item:graph.factors) if(item.second.sensorEpoch==StateId(2))
+            item.second.lifecycle=FactorLifecycle::Rejected;
+        require(!pipeline::visualSupport(graph,StateId(2),false,1),"rejected observations cannot certify a retry");
+    }
+    const auto storage=backend.window().landmarks().find(LandmarkId(1));
+    const auto prediction=backend.window().estimate(StateId(2))->T_WB;
+    require(backend.applyFrontendUpdate(StateId(2),prediction,{},error) &&
+        backend.window().landmarks().find(LandmarkId(1))==storage,"a pose-only reseed cannot rebuild landmark storage");
     const auto before=backend.window().estimate(StateId(2))->T_WB;
     const kinematics::Transformation seed(Eigen::Vector3d(0.12,0.01,0),Eigen::Quaterniond::Identity());
     require(!backend.applyFrontendUpdate(StateId(2),seed,{{2,1,0},{2,0,1}},error),"anchor rejection aborts complete consensus transaction");
@@ -1626,6 +1905,49 @@ void vinsMigrationRespectsExplicitDepthConstraints() {
         require(window.valid(error),"constrained migration retirement topology");
     }
 }
+void vinsMigrationReportsRebuiltNis() {
+    // The old graph is consistent. Projecting onto a measured ray moves
+    // the seed before its first refit. A large initial NIS must be visible
+    // without permanently removing that track or changing the solve gate.
+    Fixture f;BackendOptions options;options.windowSize=2;options.vinsLandmarkMigration=true;
+    SlidingWindowManager window(options);std::string error;
+    for(auto block:makeRigCalibration(f.rig,kinematics::Transformation()).parameterBlocks())
+        require(window.addParameter(block,error),"migration calibration");
+    const double x=f.points[0].x(),twoPixels=2.0*f.points[0].z()/300.0;
+    for(uint64_t id=1;id<=3;++id) {
+        f.points[0].x()=x+(id==2?twoPixels:id==3?-twoPixels:0.0);
+        require(window.append(f.prediction(id),*f.frame(id),error),"migration frames");
+    }
+    f.points[0].x()=x;
+    require(window.addFactor(makeParameterPrior(window.graph().blocks.at(BlockKey::pose(StateId(1))),
+        10.0*Eigen::Matrix<double,6,6>::Identity())).accepted(),"pose gauge");
+    for(size_t k=0;k<2;++k) {
+        const LandmarkId id(k+1);
+        require(window.addLandmark(id,{1,0,k},f.rho(1,0,k),error)
+            &&window.addObservation(id,{2,0,k},error)&&window.addObservation(id,{3,0,k},error),
+            "migration tracks");
+    }
+    const auto maxVisualNis=[&]() {
+        double maximum=0;
+        for(const auto& item:window.graph().factors)if(item.second.kind==FactorKind::Visual) {
+            std::vector<const double*> parameters;
+            for(auto key:item.second.keys)parameters.push_back(window.graph().blocks.at(key).value.data());
+            Eigen::Vector2d residual;
+            require(item.second.cost->Evaluate(parameters.data(),residual.data(),nullptr)
+                &&item.second.nisThreshold==options.visualNisThreshold,"visual gate must remain unchanged");
+            maximum=std::max(maximum,residual.squaredNorm());
+        }
+        return maximum;
+    };
+    require(maxVisualNis()<options.visualNisThreshold,"old chart must contain only inliers");
+    const auto result=window.marginalize(MarginalizationPolicy::MARGIN_OLD);
+    require(result.success&&window.graph().prior&&window.valid(error),"migration preserves the Schur prior");
+    const auto event=std::find_if(result.trackTransitions.begin(),result.trackTransitions.end(),
+        [](const auto& entry){return entry.id==LandmarkId(1);});
+    require(window.landmarks().find(LandmarkId(1))&&window.landmarks().find(LandmarkId(2))
+        &&event!=result.trackTransitions.end()&&event->maxRetainedNis>options.visualNisThreshold
+        &&std::abs(maxVisualNis()-event->maxRetainedNis)<1e-8,"report the rebuilt seed NIS before refit");
+}
 void vinsMigrationRejectsSingularAnchorCandidate() {
     auto camera=std::make_shared<cameras::EucmCamera>(640,480,120,120,320,240,.75,1.0);
     const Eigen::Vector3d world(10,.1,0);
@@ -1690,6 +2012,7 @@ void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& c
     cases.push_back({"marginalization","vinsMigrationDefersUnsupportedPromotion",[]() { vinsMigrationDefersUnsupportedPromotion(); }});
     cases.push_back({"marginalization","vinsMigrationRespectsExplicitDepthConstraints",[]() { vinsMigrationRespectsExplicitDepthConstraints(); }});
     cases.push_back({"marginalization","vinsMigrationRejectsSingularAnchorCandidate",[]() { vinsMigrationRejectsSingularAnchorCandidate(); }});
+    cases.push_back({"marginalization","vinsMigrationReportsRebuiltNis",[]() { vinsMigrationReportsRebuiltNis(); }});
     cases.push_back({"jacobian","factorGeometryAndJacobians",[]() { factorGeometryAndJacobians(); }});
     cases.push_back({"jacobian","analyticSphereDerivativeAgreement",[]() { analyticSphereDerivativeAgreement(); }});
     cases.push_back({"backend","cachedVisualGateMatchesReference",[]() { cachedVisualGateMatchesReference(); }});
@@ -1698,6 +2021,7 @@ void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& c
     cases.push_back({"backend","ownershipAndIndices",[]() { ownershipAndIndices(); }});
     cases.push_back({"backend","perStepBudgetAndHistory",[]() { perStepBudgetAndHistory(); }});
     cases.push_back({"backend","parallelNisGateAgreementAndRollback",[]() { parallelNisGateAgreementAndRollback(); }});
+    cases.push_back({"backend","gateStatisticsMatchSortedReference",[]() { gateStatisticsMatchSortedReference(); }});
     cases.push_back({"backend","factorProfilingPreservesEvaluation",[]() { factorProfilingPreservesEvaluation(); }});
     cases.push_back({"backend","realWindowResidualStatisticsContract",[]() { realWindowResidualStatisticsContract(); }});
     cases.push_back({"backend","constraintGradientBalanceIsRobustAndReadOnly",[]() { constraintGradientBalanceIsRobustAndReadOnly(); }});
@@ -1706,11 +2030,14 @@ void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& c
     cases.push_back({"marginalization","budgetLimitedSolvePreservesCleanPrior",[]() { budgetLimitedSolvePreservesCleanPrior(); }});
     cases.push_back({"backend","frontendBatchAtomicity",[]() { frontendBatchAtomicity(); }});
     cases.push_back({"backend","frontendConsensusTransaction",[]() { frontendConsensusTransaction(); }});
+    cases.push_back({"backend","conditionedMotionAndRollback",[]() { conditionedMotionAndRollback(); }});
     cases.push_back({"marginalization","windowPoliciesAndRollback",[]() { windowPoliciesAndRollback(); }});
     cases.push_back({"marginalization","tenFrameWindowUsesOneInsertionSlot",[]() { tenFrameWindowUsesOneInsertionSlot(); }});
     cases.push_back({"marginalization","seedRetirementAndFacade",[]() { seedRetirementAndFacade(); }});
     cases.push_back({"marginalization","priorCoupledRetirement",[]() { priorCoupledRetirement(); }});
     cases.push_back({"marginalization","marginalizationQuadraticAgreement",[]() { marginalizationQuadraticAgreement(); }});
+    cases.push_back({"backend","incrementalMotionShiftsAndInvalidates",[]() { incrementalMotionShiftsAndInvalidates(); }});
+    cases.push_back({"marginalization","incrementalPriorMatchesCeres",[]() { incrementalPriorMatchesCeres(); }});
     cases.push_back({"marginalization","parallelNormalEquationsPreservePrior",[]() { parallelNormalEquationsPreservePrior(); }});
     cases.push_back({"marginalization","untouchedPriorAndDiagonalKernel",[]() { untouchedPriorAndDiagonalKernel(); }});
     cases.push_back({"marginalization","redundantFrameKeepsTracksSparse",[]() { redundantFrameKeepsTracksSparse(); }});
@@ -1724,8 +2051,9 @@ void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& c
 int main() {
     try {
         ownershipAndIndices(); factorGeometryAndJacobians(); analyticSphereDerivativeAgreement(); windowPoliciesAndRollback(); tenFrameWindowUsesOneInsertionSlot(); seedRetirementAndFacade(); priorCoupledRetirement(); perStepBudgetAndHistory(); parallelNisGateAgreementAndRollback(); factorProfilingPreservesEvaluation(); refitRecoveryAndSchurSafety(); budgetLimitedSolvePreservesCleanPrior(); frontendBatchAtomicity(); frontendConsensusTransaction();
+        conditionedMotionAndRollback(); gateStatisticsMatchSortedReference();
         marginalizationQuadraticAgreement(); reanchorInformationAudit(); reanchorFixedBearingChangeIsRejected(); reanchorFullCoordinateTransportReference(); realWindowResidualStatisticsContract();
-        parallelNormalEquationsPreservePrior();
+        incrementalMotionShiftsAndInvalidates(); incrementalPriorMatchesCeres(); parallelNormalEquationsPreservePrior();
         untouchedPriorAndDiagonalKernel(); redundantFrameKeepsTracksSparse();
         oldestFrameRetainsPriorFreeTracks();
         oldestSchurKeepsIdentityWithoutReusingEvidence(); cachedVisualGateMatchesReference(); visualPoseCacheMatchesUncachedTrials();
@@ -1733,6 +2061,7 @@ int main() {
         constraintGradientBalanceIsRobustAndReadOnly();
         rigRotationSolvePreservesTranslationAndPriorCoordinates();
         vinsKeyframeAnchorsAndSecondNew(); vinsDepthMigrationKeepsMatureTrack(); vinsMigrationKeepsSurvivingAnchor(); vinsMigrationRepeatedAndUnsupported(); vinsMigrationSphericalTimingGeometry(); vinsMigrationDefersUnsupportedPromotion(); vinsMigrationRespectsExplicitDepthConstraints(); vinsMigrationRejectsSingularAnchorCandidate();
+        vinsMigrationReportsRebuiltNis();
         std::cout<<"managed backend regression passed\n"; return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

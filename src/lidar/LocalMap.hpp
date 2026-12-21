@@ -9,6 +9,16 @@
 
 namespace cgmli::lidar {
 
+// The translation block uses only whitened world normals. This avoids
+// mixing units or declaring a long rotational lever arm to be an axial cue.
+struct TranslationSupport {
+    Eigen::Vector3d axis=Eigen::Vector3d::Zero();
+    double ratio=0;
+    bool weak() const { return ratio<.05; }
+    double huberScale(const Eigen::Vector3d& normal,double visualConfidence) const;
+};
+TranslationSupport translationSupport(const Eigen::Matrix3d& information);
+
 // 按值保存一次去畸变/关联所用标定；offsetSeconds 满足 IMU 时间=雷达时间+offset。
 struct Calibration {
     kinematics::Transformation T_BL;
@@ -66,6 +76,11 @@ struct BootstrapSupport {
 // prepare 的值类型结果，cloud 在锚点 L 中；cloudCovariance/cloudMotion 与 cloud 严格同索引。
 // matches 固定对应供求解，seed/calibration 记录去畸变线性化点；debug 只供显示而不进入优化。
 struct MapUpdate {
+    // Deskew derivatives in the seed world frame, before the body lever-arm
+    // correction. Only tracked clouds with enough matches retain this cache.
+    using BiasJacobian=Eigen::Matrix<float,3,6>;
+    std::vector<BiasJacobian> cloudBias;
+    int64_t rawBeginNs=0;
     std::vector<Point> cloud;
     std::vector<Eigen::Matrix3f> cloudCovariance;
     struct PointCalibrationMotion {
@@ -80,6 +95,7 @@ struct MapUpdate {
     Calibration calibration;
     backend::StateEstimate seed;
     double maximumRange=0,maximumDt=0,minimumInformation=0;
+    TranslationSupport translation;
     std::optional<ScanDebug> debug;
 };
 
@@ -88,13 +104,17 @@ struct MapUpdate {
 // 退休前的有界几何包：移动拥有点、协方差和一阶标定运动，不再拥有原扫描/IMU/可求值匹配。
 // qualityPassed 是接受状态下的质量快照；factorIds/informationRows 供流水线维护幸存因子质量。
 struct PendingMapCommit {
+    struct Wall { double radius=0, scatter=0; } wall;
+    std::vector<MapUpdate::BiasJacobian> cloudBias;
+    int64_t rawBeginNs=0;
     std::vector<Point> cloud;
     std::vector<Eigen::Matrix3f> covariance;
     std::vector<MapUpdate::PointCalibrationMotion> cloudMotion;
     Calibration calibration;
     backend::StateEstimate seed;
     size_t rank=0,admitted=0,survivors=0;
-    bool bootstrap=false,qualityPassed=false;
+    bool bootstrap=false,qualityPassed=false,visualSupport=false;
+    TranslationSupport translation;
     BootstrapSupport bootstrapSupport;
     double maximumRange=0,maximumDt=0;
     std::vector<backend::FactorId> factorIds;
@@ -110,7 +130,7 @@ public:
 // 使用当前估计和 IMU 去畸变、传播测量噪声并查询地图；失败返回 nullopt。
 // 关联不足仍可返回含 cloud 的 MapUpdate，调用者需检查匹配数和秩，不应将有值等同于跟踪成功。
     std::optional<MapUpdate> prepare(VirtualFrame,const ImuMeasurementDeque&,
-        const backend::StateEstimate&,const Calibration* calibration=nullptr,bool captureDebug=false) const;
+        const backend::StateEstimate&,const Calibration* calibration=nullptr,bool captureDebug=false,bool directional=false) const;
     bool hasMappingSupport(const MapUpdate&) const;
     size_t commit(const MapUpdate&,const backend::StateEstimate&,const Calibration* calibration=nullptr);
 // 在 accepted 状态复评白化残差及信息矩阵后冻结几何，移动消费 MapUpdate 点容器。
