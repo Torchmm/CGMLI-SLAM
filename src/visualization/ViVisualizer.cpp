@@ -43,6 +43,12 @@ cv::Mat colorCopy(const cv::Mat& image) {
   else result=image.clone();
   return result;
 }
+cv::Mat resizedColor(const cv::Mat& image,cv::Size dsize,double fx,double fy,int interpolation) {
+  if(image.empty()) return {};
+  cv::Mat resized; cv::resize(image,resized,dsize,fx,fy,interpolation);
+  if(resized.channels()==3) return resized;
+  return colorCopy(resized);
+}
 // 把多个面板按固定网格排版，并添加标题/图例；不同面板表达不同诊断集合。
 cv::Mat debugBoard(const std::vector<cv::Mat>& panels,const std::string& title,const std::string& legend) {
   if(panels.empty()) return {};
@@ -62,7 +68,7 @@ cv::Mat matchPanel(const FeatureCamera& left,const FeatureCamera& right,
   const auto putImage=[&](const FeatureCamera& camera,int startX,cv::Point& origin,double& scale) {
     scale=camera.image.empty()?1.0:std::min(320.0/camera.image.cols,180.0/camera.image.rows);
     if(camera.image.empty()) { origin={startX,54}; return; }
-    cv::Mat resized; cv::resize(colorCopy(camera.image),resized,cv::Size(),scale,scale,cv::INTER_AREA);
+    cv::Mat resized=resizedColor(camera.image,cv::Size(),scale,scale,cv::INTER_AREA);
     origin={startX+(320-resized.cols)/2,54+(180-resized.rows)/2};
     resized.copyTo(result(cv::Rect(origin.x,origin.y,resized.cols,resized.rows)));
   };
@@ -119,7 +125,7 @@ cv::Mat ViVisualizer::cameraMosaic(const std::vector<cv::Mat>& images,const std:
     cv::Mat panel(420,640,CV_8UC3,cv::Scalar(16,16,16)); debugText(panel,"camera "+std::to_string(c),8,19);
     if(!images[c].empty()) {
       const double scale=std::min(640.0/images[c].cols,392.0/images[c].rows);
-      cv::Mat image; cv::resize(colorCopy(images[c]),image,cv::Size(),scale,scale,cv::INTER_AREA);
+      cv::Mat image=resizedColor(images[c],cv::Size(),scale,scale,cv::INTER_AREA);
       image.copyTo(panel(cv::Rect((640-image.cols)/2,28+(392-image.rows)/2,image.cols,image.rows)));
     }
     panels.push_back(std::move(panel));
@@ -403,7 +409,7 @@ std::vector<cv::Mat> ViVisualizer::drawFeatureTrackImages(const VisualizationDat
       debugText(panel,"No camera image",8,38);
       panels.push_back(std::move(panel)); continue;
     }
-    cv::Mat panel; cv::resize(colorCopy(frame.image(camera)),panel,cv::Size(640,400));
+    cv::Mat panel=resizedColor(frame.image(camera),cv::Size(640,400),0,0,cv::INTER_LINEAR);
     const float sx=640.0f/frame.image(camera).cols,sy=400.0f/frame.image(camera).rows;
     std::vector<std::pair<uint64_t,TrackTrail*>> visible;
     for(size_t k=0;k<frame.numKeypoints(camera);++k) {

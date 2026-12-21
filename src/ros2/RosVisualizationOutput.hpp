@@ -20,6 +20,8 @@ public:
         std::string worldFrame, std::string imuFrame);
     void present(const ViVisualizer::VisualizationData& data) override;
     bool wantsLidar() const override { return bool(lidarMap_) || bool(lidarMatches_); }
+    bool wantsFeatureDebug() const override { return false; }
+    bool wantsVisualObservations() const override { return false; }
 
 private:
     void publishMap(const nav_msgs::msg::Odometry& odometry, const MapPointVector& points);

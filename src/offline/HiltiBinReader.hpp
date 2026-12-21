@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -94,6 +95,11 @@ public:
     ImuSample readImu(size_t record);
     LidarScan readLidar(size_t record,bool decodePoints=true);
 private:
+    struct ParsedMetadata;
+    struct FileMetaCache {
+        std::string json;
+        std::shared_ptr<const ParsedMetadata> meta;
+    };
     struct RawRecord;
     RawRecord load(size_t,bool readPayload=true);
     void index();
@@ -102,8 +108,11 @@ private:
     HiltiTopics topics_;
     ReadLimits limits_;
     std::vector<std::filesystem::path> files_;
+    std::vector<std::vector<char>> fileBuffers_; // Must outlive inputs_ stream buffers.
     std::vector<std::ifstream> inputs_;
-    std::mutex inputMutex_; // Protect seek/read, including legacy combined recordings.
+    std::vector<std::unique_ptr<std::mutex>> fileMutexes_; // Per-file seek/read synchronization.
+    std::vector<uint64_t> filePositions_;
+    std::vector<FileMetaCache> fileMetaCache_;
     std::vector<uint64_t> fileSizes_;
     std::vector<std::string> fileTopics_;
     IndexStatistics statistics_;

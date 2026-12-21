@@ -12,7 +12,8 @@ namespace cgmli { namespace pipeline {
 using StateHistory=AlignedMap<StateId,State>;
 backend::StateEstimate bodyPrediction(const State&,const kinematics::Transformation& T_BS);
 State sensorState(const backend::StateEstimate&,const kinematics::Transformation& T_BS,
-    const ImuMeasurementDeque&,const Eigen::Vector3d& fallbackOmega=Eigen::Vector3d::Zero());
+    const ImuMeasurementDeque&,const Eigen::Vector3d& fallbackOmega=Eigen::Vector3d::Zero(),
+    bool copySamples=true);
 AlignedVector<kinematics::Transformation> cameraExtrinsics(const backend::BackendSnapshot&,
     const cameras::NCameraSystem&,const kinematics::Transformation& T_BS);
 std::shared_ptr<MapPointVector> mapPoints(const backend::BackendSnapshot&);

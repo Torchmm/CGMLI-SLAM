@@ -86,7 +86,14 @@ RecordIndex header(const std::array<uint8_t,32>& bytes,uint64_t offset) {
 }
 }
 
-struct HiltiBinReader::RawRecord { RecordIndex index; YAML::Node metadata; std::vector<uint8_t> payload; };
+struct HiltiBinReader::ParsedMetadata {
+    RecordKind kind{};
+    std::string topic, msgtype, frameId, encoding, format;
+    uint32_t connectionId=0, width=0, height=0, step=0, pointStep=0, rowStep=0;
+    bool isBigEndian=false, bigEndian=false, dense=false;
+    std::vector<CloudField> fields;
+};
+struct HiltiBinReader::RawRecord { RecordIndex index; std::shared_ptr<const ParsedMetadata> meta; std::vector<uint8_t> payload; };
 
 HiltiBinReader::HiltiBinReader(const std::filesystem::path& path,const HiltiTopics& topics,const ReadLimits& limits)
     : path_(path),topics_(topics),limits_(limits) {
@@ -127,10 +134,19 @@ HiltiBinReader::HiltiBinReader(const std::filesystem::path& path,const HiltiTopi
             files_.push_back(target); fileTopics_.push_back(topic);
         }
     } else { files_.push_back(path_); fileTopics_.push_back(""); }
-    for(const auto& file:files_) {
-        inputs_.emplace_back(file,std::ios::binary);
-        if(!inputs_.back()) fail("cannot open "+file.u8string());
-        fileSizes_.push_back(std::filesystem::file_size(file));
+    constexpr size_t readBufferBytes=256*1024;
+    fileBuffers_.resize(files_.size());
+    inputs_.resize(files_.size());
+    fileMutexes_.reserve(files_.size());
+    filePositions_.assign(files_.size(),std::numeric_limits<uint64_t>::max());
+    fileMetaCache_.resize(files_.size());
+    for(size_t i=0;i<files_.size();++i) {
+        fileBuffers_[i].resize(readBufferBytes);
+        inputs_[i].rdbuf()->pubsetbuf(fileBuffers_[i].data(),std::streamsize(fileBuffers_[i].size()));
+        inputs_[i].open(files_[i],std::ios::binary);
+        if(!inputs_[i]) fail("cannot open "+files_[i].u8string());
+        fileSizes_.push_back(std::filesystem::file_size(files_[i]));
+        fileMutexes_.push_back(std::make_unique<std::mutex>());
     }
     index();
     if(directory) for(size_t i=0;i<files_.size();++i) {
@@ -266,43 +282,84 @@ void HiltiBinReader::index() {
 }
 // 按索引 seek 后核对实际头和长度，受互斥保护的 seek/read 不能与另一线程共享文件游标竞争。
 HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
-    const std::lock_guard<std::mutex> lock(inputMutex_);
-    const auto& expected=records_.at(record); auto& input=inputs_.at(expected.fileId); seek(input,expected.offset);
-    std::array<uint8_t,32> bytes; readExact(input,bytes.data(),bytes.size());
-    RawRecord result; result.index=header(bytes,expected.offset);
-    result.index.fileId=expected.fileId;
-    if(result.index.kind!=expected.kind || result.index.sensorNs!=expected.sensorNs || result.index.bagNs!=expected.bagNs
-        || (!expected.deferredHeader && (result.index.metadataBytes!=expected.metadataBytes || result.index.payloadBytes!=expected.payloadBytes))) fail("container changed after indexing");
-    const auto& item=result.index; const auto fileBytes=fileSizes_.at(expected.fileId);
-    if(expected.offset>fileBytes || fileBytes-expected.offset<32) fail("invalid indexed record offset");
-    const uint64_t remaining=fileBytes-expected.offset-32;
-    if(item.metadataBytes>limits_.maximumMetadataBytes || item.payloadBytes>limits_.maximumPayloadBytes
-        || item.metadataBytes>remaining || item.payloadBytes>remaining-item.metadataBytes
-        || (expected.deferredHeader && expected.recordBytes!=32+uint64_t(item.metadataBytes)+item.payloadBytes)) fail("invalid/changed indexed record size");
-    result.index.camera=expected.camera;
-    std::string json(item.metadataBytes,'\0'); readExact(input,json.data(),json.size()); result.metadata=YAML::Load(json);
-    if(!result.metadata.IsMap()) fail("record metadata must be a JSON object");
-    const auto topic=string(result.metadata,"topic"); const auto type=string(result.metadata,"msgtype");
-    string(result.metadata,"frame_id"); integer(result.metadata,"connection_id");
-    if(!fileTopics_[expected.fileId].empty() && topic!=fileTopics_[expected.fileId]) fail("loaded topic disagrees with indexed file");
-    const char* expectedType=item.kind==RecordKind::Image?"sensor_msgs/msg/Image":item.kind==RecordKind::CompressedImage?
-        "sensor_msgs/msg/CompressedImage":item.kind==RecordKind::Imu?"sensor_msgs/msg/Imu":"sensor_msgs/msg/PointCloud2";
-    if(type!=expectedType || (item.kind==RecordKind::Imu && item.payloadBytes!=37*8)) fail("loaded sensor type/size mismatch");
-    if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); readExact(input,result.payload.data(),result.payload.size()); }
+    const auto& expected=records_.at(record);
+    const size_t fileId=expected.fileId;
+    std::string json;
+    RawRecord result;
+    std::shared_ptr<const ParsedMetadata> cachedMeta;
+    {
+        const std::lock_guard<std::mutex> lock(*fileMutexes_.at(fileId));
+        auto& input=inputs_.at(fileId);
+        auto& pos=filePositions_.at(fileId);
+        if(pos!=expected.offset || !input.good()) seek(input,expected.offset);
+        pos=std::numeric_limits<uint64_t>::max();
+        std::array<uint8_t,32> bytes; readExact(input,bytes.data(),bytes.size());
+        result.index=header(bytes,expected.offset);
+        result.index.fileId=fileId;
+        if(result.index.kind!=expected.kind || result.index.sensorNs!=expected.sensorNs || result.index.bagNs!=expected.bagNs
+            || (!expected.deferredHeader && (result.index.metadataBytes!=expected.metadataBytes || result.index.payloadBytes!=expected.payloadBytes))) fail("container changed after indexing");
+        const auto& item=result.index; const auto fileBytes=fileSizes_.at(fileId);
+        if(expected.offset>fileBytes || fileBytes-expected.offset<32) fail("invalid indexed record offset");
+        const uint64_t remaining=fileBytes-expected.offset-32;
+        if(item.metadataBytes>limits_.maximumMetadataBytes || item.payloadBytes>limits_.maximumPayloadBytes
+            || item.metadataBytes>remaining || item.payloadBytes>remaining-item.metadataBytes
+            || (expected.deferredHeader && expected.recordBytes!=32+uint64_t(item.metadataBytes)+item.payloadBytes)) fail("invalid/changed indexed record size");
+        result.index.camera=expected.camera;
+        json.resize(item.metadataBytes); readExact(input,json.data(),json.size());
+        if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); readExact(input,result.payload.data(),result.payload.size()); }
+        pos=expected.offset+32+uint64_t(item.metadataBytes)+(readPayload?item.payloadBytes:0);
+        const auto& cache=fileMetaCache_.at(fileId);
+        if(cache.meta && cache.meta->kind==item.kind && cache.json==json) cachedMeta=cache.meta;
+    }
+    if(!cachedMeta) {
+        const auto& item=result.index;
+        const auto metadata=YAML::Load(json);
+        if(!metadata.IsMap()) fail("record metadata must be a JSON object");
+        auto parsed=std::make_shared<ParsedMetadata>();
+        parsed->kind=item.kind;
+        parsed->topic=string(metadata,"topic"); parsed->msgtype=string(metadata,"msgtype");
+        parsed->frameId=string(metadata,"frame_id"); parsed->connectionId=integer(metadata,"connection_id");
+        if(!fileTopics_[fileId].empty() && parsed->topic!=fileTopics_[fileId]) fail("loaded topic disagrees with indexed file");
+        const char* expectedType=item.kind==RecordKind::Image?"sensor_msgs/msg/Image":item.kind==RecordKind::CompressedImage?
+            "sensor_msgs/msg/CompressedImage":item.kind==RecordKind::Imu?"sensor_msgs/msg/Imu":"sensor_msgs/msg/PointCloud2";
+        if(parsed->msgtype!=expectedType || (item.kind==RecordKind::Imu && item.payloadBytes!=37*8)) fail("loaded sensor type/size mismatch");
+        if(item.kind==RecordKind::CompressedImage) {
+            parsed->format=string(metadata,"format");
+        } else if(item.kind==RecordKind::Image) {
+            parsed->width=integer(metadata,"width"); parsed->height=integer(metadata,"height"); parsed->step=integer(metadata,"step");
+            parsed->encoding=string(metadata,"encoding"); parsed->isBigEndian=boolean(metadata,"is_bigendian");
+        } else if(item.kind==RecordKind::PointCloud2) {
+            parsed->width=integer(metadata,"width"); parsed->height=integer(metadata,"height");
+            parsed->pointStep=integer(metadata,"point_step"); parsed->rowStep=integer(metadata,"row_step");
+            parsed->bigEndian=boolean(metadata,"is_bigendian"); parsed->dense=boolean(metadata,"is_dense");
+            const auto fields=metadata["fields"];
+            if(!fields.IsSequence() || fields.size()>256) fail("invalid PointCloud2 field table");
+            parsed->fields.reserve(fields.size());
+            for(const auto& node:fields)
+                parsed->fields.push_back({string(node,"name"),integer(node,"offset"),integer(node,"datatype"),integer(node,"count")});
+        }
+        cachedMeta=parsed;
+        const std::lock_guard<std::mutex> lock(*fileMutexes_.at(fileId));
+        fileMetaCache_.at(fileId)={std::move(json),cachedMeta};
+    } else {
+        if(!fileTopics_[fileId].empty() && cachedMeta->topic!=fileTopics_[fileId]) fail("loaded topic disagrees with indexed file");
+        if(result.index.kind==RecordKind::Imu && result.index.payloadBytes!=37*8) fail("loaded sensor type/size mismatch");
+    }
+    result.meta=std::move(cachedMeta);
     return result;
 }
 // 按原始/压缩记录类型解码图像并统一支持的通道编码；不缩放、不去畸变、不改相机时间。
 ImageSample HiltiBinReader::readImage(size_t record) {
     auto raw=load(record); if(raw.index.camera<0) fail("record is not a selected image");
+    const auto& meta=*raw.meta;
     ImageSample result; result.timestampNs=raw.index.sensorNs; result.bagNs=raw.index.bagNs;
-    result.camera=size_t(raw.index.camera); result.topic=string(raw.metadata,"topic"); result.frameId=string(raw.metadata,"frame_id");
+    result.camera=size_t(raw.index.camera); result.topic=meta.topic; result.frameId=meta.frameId;
     if(raw.index.kind==RecordKind::CompressedImage) {
-        result.sourceEncoding=string(raw.metadata,"format");
+        result.sourceEncoding=meta.format;
         result.image=cv::imdecode(raw.payload,cv::IMREAD_UNCHANGED);
     } else {
-        const auto width=integer(raw.metadata,"width"),height=integer(raw.metadata,"height"),step=integer(raw.metadata,"step");
-        const auto encoding=string(raw.metadata,"encoding"); result.sourceEncoding=encoding;
-        boolean(raw.metadata,"is_bigendian"); // Every supported raw encoding uses single-byte channels.
+        const auto width=meta.width,height=meta.height,step=meta.step;
+        const auto& encoding=meta.encoding; result.sourceEncoding=encoding;
         if(!width || !height || uint64_t(width)*height>limits_.maximumImagePixels
             || width>uint32_t(std::numeric_limits<int>::max()) || height>uint32_t(std::numeric_limits<int>::max())) fail("invalid image dimensions");
         int channels=1,code=-1;
@@ -327,8 +384,9 @@ ImageSample HiltiBinReader::readImage(size_t record) {
 // 保留原始 IMU 字段，并只抽取 gyro/acceleration 给估计器；测量中的姿态不作为真值先验。
 ImuSample HiltiBinReader::readImu(size_t record) {
     auto raw=load(record); if(raw.index.kind!=RecordKind::Imu || raw.payload.size()!=296) fail("invalid IMU payload");
+    const auto& meta=*raw.meta;
     ImuSample result; result.timestampNs=raw.index.sensorNs; result.bagNs=raw.index.bagNs;
-    result.topic=string(raw.metadata,"topic"); result.frameId=string(raw.metadata,"frame_id");
+    result.topic=meta.topic; result.frameId=meta.frameId;
     for(size_t i=0;i<37;++i) result.original[i]=scalar<double>(raw.payload.data()+8*i,false);
     for(size_t i=0;i<3;++i) {
         result.gyro[i]=result.original[13+i]; result.acceleration[i]=result.original[25+i];
@@ -340,16 +398,14 @@ ImuSample HiltiBinReader::readImu(size_t record) {
 // 读出的点仍在原始 L 系，物理点时间转换由字段解释，去畸变在 LiDAR 模块。
 LidarScan HiltiBinReader::readLidar(size_t record,bool decodePoints) {
     auto raw=load(record,decodePoints); if(raw.index.kind!=RecordKind::PointCloud2) fail("record is not a point cloud");
+    const auto& meta=*raw.meta;
     LidarScan result; result.timestampNs=raw.index.sensorNs; result.bagNs=raw.index.bagNs;
-    result.topic=string(raw.metadata,"topic"); result.frameId=string(raw.metadata,"frame_id");
-    result.width=integer(raw.metadata,"width"); result.height=integer(raw.metadata,"height");
-    result.pointStep=integer(raw.metadata,"point_step"); result.rowStep=integer(raw.metadata,"row_step");
-    result.bigEndian=boolean(raw.metadata,"is_bigendian"); result.dense=boolean(raw.metadata,"is_dense");
+    result.topic=meta.topic; result.frameId=meta.frameId;
+    result.width=meta.width; result.height=meta.height;
+    result.pointStep=meta.pointStep; result.rowStep=meta.rowStep;
+    result.bigEndian=meta.bigEndian; result.dense=meta.dense;
     const lidar::CloudLayout layout{result.width,result.height,result.pointStep,result.rowStep,result.bigEndian};
-    const auto fields=raw.metadata["fields"];
-    if(!fields.IsSequence() || fields.size()>256) fail("invalid PointCloud2 field table");
-    for(const auto& node:fields)
-        result.fields.push_back({string(node,"name"),integer(node,"offset"),integer(node,"datatype"),integer(node,"count")});
+    result.fields=meta.fields;
     try {
         if(!decodePoints) {
             lidar::validateCloudLayout(layout,raw.index.payloadBytes,limits_.maximumScanPoints);

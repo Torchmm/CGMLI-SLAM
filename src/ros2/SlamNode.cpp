@@ -15,6 +15,7 @@
 #include <cv_bridge/cv_bridge.h>
 #endif
 #include <builtin_interfaces/msg/time.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/image.hpp>
@@ -22,14 +23,17 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <vector>
 
 namespace cgmli::ros2 {
 namespace {
@@ -37,8 +41,8 @@ using Image = sensor_msgs::msg::Image;
 using Imu = sensor_msgs::msg::Imu;
 using Synchronizer = ImageSynchronizer<Image::ConstSharedPtr>;
 constexpr uint64_t nsPerSecond = 1000000000ULL;
-constexpr size_t pendingBundleLimit = 2;
 constexpr size_t pendingImuLimit = 5000;
+constexpr size_t maxImuHistory = 400;
 
 std::optional<uint64_t> nanoseconds(const builtin_interfaces::msg::Time& stamp) {
     if (stamp.sec < 0 || stamp.nanosec >= nsPerSecond) return std::nullopt;
@@ -54,20 +58,25 @@ Time projectTime(uint64_t stamp) {
 class SlamNode final : public rclcpp::Node {
 public:
     SlamNode() : rclcpp::Node("cgmli_slam") {
+        pendingImu_.reserve(256);
+        scratchImu_.reserve(256);
         const auto config = declare_parameter<std::string>("estimator_config", "");
         const auto topics = declare_parameter<std::vector<std::string>>("camera_topics", std::vector<std::string>{});
         const auto imuTopic = declare_parameter<std::string>("imu_topic", "/imu/data");
         const auto lidarTopic = declare_parameter<std::string>("lidar_topic", "/rslidar_points");
         const auto odomTopic = declare_parameter<std::string>("odom_topic", "odom");
+        const auto odomImuTopic = declare_parameter<std::string>("odom_imu_topic", "odom_imu");
         const auto mapTopic = declare_parameter<std::string>("map_points_topic", "map_points");
         const auto lidarMapTopic = declare_parameter<std::string>("lidar_map_topic", "");
         const auto lidarMatchesTopic = declare_parameter<std::string>("lidar_matches_topic", "");
         const auto vocabulary = declare_parameter<std::string>("vocabulary_path", "");
-        const auto worldFrame = declare_parameter<std::string>("world_frame", "odom");
-        const auto imuFrame = declare_parameter<std::string>("imu_frame", "imu_link");
+        worldFrame_ = declare_parameter<std::string>("world_frame", "odom");
+        imuFrame_ = declare_parameter<std::string>("imu_frame", "imu_link");
         const auto cameraDepth = declare_parameter<int64_t>("camera_queue_size", 8);
-        if (config.empty() || imuTopic.empty() || odomTopic.empty() || worldFrame.empty() ||
-            imuFrame.empty() || cameraDepth < 1 || cameraDepth > 100)
+        const auto bundleLimit = declare_parameter<int64_t>("pending_bundle_queue_size", 1);
+        pendingBundleLimit_ = static_cast<size_t>(std::clamp<int64_t>(bundleLimit, 1, 16));
+        if (config.empty() || imuTopic.empty() || odomTopic.empty() || worldFrame_.empty() ||
+            imuFrame_.empty() || cameraDepth < 1 || cameraDepth > 100)
             throw std::invalid_argument("Set estimator_config and valid topics, frames and camera_queue_size (1..100)");
 
         ViParametersReader reader(config);
@@ -93,8 +102,16 @@ public:
         parameters_.output.display_lidar = false;
         const bool lidar=usesLidar(parameters_.mode);
         auto visualization = std::make_shared<RosVisualizationOutput>(*this,odomTopic,mapTopic,
-            lidar?lidarMapTopic:"",lidar?lidarMatchesTopic:"",worldFrame,imuFrame);
+            lidar?lidarMapTopic:"",lidar?lidarMatchesTopic:"",worldFrame_,imuFrame_);
+        if (!odomImuTopic.empty()) {
+            odomImu_ = create_publisher<nav_msgs::msg::Odometry>(odomImuTopic, rclcpp::QoS(10));
+            RCLCPP_INFO(get_logger(), "IMU-rate odometry -> %s", odomImu_->get_topic_name());
+        }
         estimator_ = std::make_unique<ThreadedSlam>(parameters_, vocabulary, std::move(visualization));
+        estimator_->setOptimisedGraphCallback([this](const State& state, const TrackingState&,
+            std::shared_ptr<const AlignedMap<StateId, State>>, std::shared_ptr<const MapPointVector>) {
+            onAcceptedState(state);
+        });
         auto imageQos = rclcpp::SensorDataQoS();
         imageQos.keep_last(size_t(cameraDepth));
         for (size_t i = 0; i < cameraIndices_.size(); ++i) {
@@ -103,7 +120,7 @@ public:
             RCLCPP_INFO(get_logger(), "Camera %zu <- %s", cameraIndices_[i], images_.back()->get_topic_name());
         }
         auto imuQos = rclcpp::SensorDataQoS();
-        imuQos.keep_last(1000);
+        imuQos.keep_last(2000);
         imu_ = create_subscription<Imu>(imuTopic, imuQos, [this](Imu::ConstSharedPtr imu) { receiveImu(*imu); });
         if(usesLidar(parameters_.mode)) {
             if(lidarTopic.empty()) throw std::invalid_argument("Active lidar configuration requires lidar_topic");
@@ -142,6 +159,7 @@ private:
         }
         try {
             std::vector<lidar::CloudField> fields;
+            fields.reserve(cloud.fields.size());
             for(const auto& field:cloud.fields) fields.push_back({field.name,field.offset,field.datatype,field.count});
             const lidar::CloudLayout layout{cloud.width,cloud.height,cloud.point_step,cloud.row_step,cloud.is_bigendian};
             size_t invalid=0;
@@ -178,7 +196,7 @@ private:
             const auto before = synchronizer_->discarded();
             synchronizer_->push(camera, *stamp, std::move(image));
             while (auto bundle = synchronizer_->pop()) {
-                if (bundles_.size() == pendingBundleLimit) {
+                if (bundles_.size() == pendingBundleLimit_) {
                     bundles_.pop_front();
                     RCLCPP_WARN_THROTTLE(get_logger(), throttleClock_, 5000, "VIO input backlog; dropped oldest complete image bundle");
                 }
@@ -211,27 +229,132 @@ private:
             }
             latestImu_ = *stamp;
             if (pendingImu_.size() == pendingImuLimit) {
-                pendingImu_.pop_front();
+                pendingImu_.erase(pendingImu_.begin());
                 RCLCPP_WARN_THROTTLE(get_logger(), throttleClock_, 5000, "VIO IMU backlog; dropped oldest sample");
             }
             pendingImu_.push_back({*stamp, acceleration, gyro});
             dirty_ = true;
         }
         wake_.notify_one();
+        nav_msgs::msg::Odometry odomMsg;
+        bool shouldPublish = false;
+        {
+            std::lock_guard<std::mutex> lock(odomImuMutex_);
+            const bool hadPrev = !imuHistory_.empty();
+            ImuSample prevCopy{};
+            if (hadPrev) prevCopy = imuHistory_.back();
+            imuHistory_.push_back({*stamp, acceleration, gyro});
+            while (imuHistory_.size() > maxImuHistory) imuHistory_.pop_front();
+            if (hasAcceptedBase_ && hadPrev && *stamp > propagated_.timestamp.toNSec() && *stamp > prevCopy.stamp) {
+                const uint64_t t0 = std::max(propagated_.timestamp.toNSec(), prevCopy.stamp);
+                const double dt = double(*stamp - t0) * 1e-9;
+                propagateStepLocked(prevCopy, imuHistory_.back(), dt);
+                propagated_.timestamp = projectTime(*stamp);
+                if (odomImu_ && (odomImu_->get_subscription_count() > 0 || odomImu_->get_intra_process_subscription_count() > 0)) {
+                    fillOdometryMsg(propagated_, gyro - propagated_.b_g, odomMsg);
+                    shouldPublish = true;
+                }
+            }
+        }
+        if (shouldPublish) odomImu_->publish(odomMsg);
+    }
+
+    void onAcceptedState(const State& state) {
+        std::lock_guard<std::mutex> lock(odomImuMutex_);
+        propagated_ = state;
+        if (propagated_.gravityDirection.squaredNorm() < 0.5)
+            propagated_.gravityDirection = Eigen::Vector3d::UnitZ();
+        hasAcceptedBase_ = true;
+        const uint64_t baseNs = state.timestamp.toNSec();
+        while (imuHistory_.size() > 1 && imuHistory_[1].stamp < baseNs) imuHistory_.pop_front();
+        for (size_t i = 0; i < imuHistory_.size(); ++i) {
+            if (imuHistory_[i].stamp <= baseNs) continue;
+            const auto& curr = imuHistory_[i];
+            const auto& prev = i > 0 ? imuHistory_[i - 1] : curr;
+            const uint64_t t0 = std::max(baseNs, prev.stamp);
+            if (curr.stamp > t0) {
+                propagateStepLocked(prev, curr, double(curr.stamp - t0) * 1e-9);
+                propagated_.timestamp = projectTime(curr.stamp);
+            }
+        }
+    }
+
+    void propagateStepLocked(const ImuSample& a, const ImuSample& b, double dt) {
+        if (!(dt > 0.0) || dt > 0.2) return;
+        const Eigen::Vector3d omega = 0.5 * (a.gyro + b.gyro) - propagated_.b_g;
+        const Eigen::Vector3d acc = 0.5 * (a.acceleration + b.acceleration) - propagated_.b_a;
+        const Eigen::Quaterniond q0 = propagated_.T_WS.q();
+        const Eigen::Vector3d p0 = propagated_.T_WS.r();
+        const double angle = omega.norm() * dt;
+        Eigen::Quaterniond dq;
+        if (angle > 1e-12) dq = Eigen::Quaterniond(Eigen::AngleAxisd(angle, omega / omega.norm()));
+        else dq = Eigen::Quaterniond(1.0, 0.5 * omega.x() * dt, 0.5 * omega.y() * dt, 0.5 * omega.z() * dt).normalized();
+        const Eigen::Quaterniond q1 = (q0 * dq).normalized();
+        const Eigen::Matrix3d R0 = q0.toRotationMatrix();
+        const Eigen::Matrix3d R1 = q1.toRotationMatrix();
+        const Eigen::Vector3d gVec = parameters_.imu.g * propagated_.gravityDirection;
+        const Eigen::Vector3d aW = 0.5 * (R0 + R1) * acc - gVec;
+        const Eigen::Vector3d p1 = p0 + propagated_.v_W * dt + 0.5 * aW * dt * dt;
+        propagated_.v_W += aW * dt;
+        propagated_.T_WS.set(p1, q1);
+        propagated_.omega_S = omega;
+    }
+
+    void fillOdometryMsg(const State& state, const Eigen::Vector3d& omegaS, nav_msgs::msg::Odometry& msg) const {
+        const uint64_t stamp = state.timestamp.toNSec();
+        msg.header.stamp.sec = int32_t(stamp / nsPerSecond);
+        msg.header.stamp.nanosec = uint32_t(stamp % nsPerSecond);
+        msg.header.frame_id = worldFrame_;
+        msg.child_frame_id = imuFrame_;
+        const auto& p = state.T_WS.r();
+        const auto q = state.T_WS.q();
+        msg.pose.pose.position.x = p.x();
+        msg.pose.pose.position.y = p.y();
+        msg.pose.pose.position.z = p.z();
+        msg.pose.pose.orientation.x = q.x();
+        msg.pose.pose.orientation.y = q.y();
+        msg.pose.pose.orientation.z = q.z();
+        msg.pose.pose.orientation.w = q.w();
+        const Eigen::Vector3d velocity = q.conjugate() * state.v_W;
+        msg.twist.twist.linear.x = velocity.x();
+        msg.twist.twist.linear.y = velocity.y();
+        msg.twist.twist.linear.z = velocity.z();
+        msg.twist.twist.angular.x = omegaS.x();
+        msg.twist.twist.angular.y = omegaS.y();
+        msg.twist.twist.angular.z = omegaS.z();
     }
 
     // 同步器返回均值参考时间及各相机原始时间，两者一起交给带时间戳的图像入口。
     void submit(const Synchronizer::Bundle& bundle) {
         // Keep ROS image storage alive until ThreadedSlam has copied the Mats.
-        std::vector<cv_bridge::CvImageConstPtr> decoded;
+        const size_t n = bundle.observations.size();
+        std::vector<cv_bridge::CvImageConstPtr> decoded(n);
+        std::vector<std::exception_ptr> errors(n);
+        const bool allMono8 = std::all_of(bundle.observations.begin(), bundle.observations.end(),
+            [](const auto& e) { return e.image->encoding == sensor_msgs::image_encodings::MONO8; });
+        const auto convertOne = [&](size_t i) {
+            try {
+                decoded[i] = cv_bridge::toCvShare(bundle.observations[i].image, sensor_msgs::image_encodings::MONO8);
+            } catch (...) {
+                errors[i] = std::current_exception();
+            }
+        };
+        if (allMono8 || n <= 1) {
+            for (size_t i = 0; i < n; ++i) convertOne(i);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n - 1);
+            for (size_t i = 1; i < n; ++i) workers.emplace_back(convertOne, i);
+            convertOne(0);
+            for (auto& w : workers) w.join();
+        }
         std::map<size_t, cv::Mat> images;
         std::map<size_t, Time> stamps;
         try {
-            for (size_t i = 0; i < bundle.observations.size(); ++i) {
-                const auto& entry = bundle.observations[i];
-                decoded.push_back(cv_bridge::toCvShare(entry.image, sensor_msgs::image_encodings::MONO8));
-                images.emplace(cameraIndices_[i], decoded.back()->image);
-                stamps.emplace(cameraIndices_[i], projectTime(entry.stamp));
+            for (size_t i = 0; i < n; ++i) {
+                if (errors[i]) std::rethrow_exception(errors[i]);
+                images.emplace(cameraIndices_[i], decoded[i]->image);
+                stamps.emplace(cameraIndices_[i], projectTime(bundle.observations[i].stamp));
             }
         } catch (const std::exception& error) {
             RCLCPP_WARN_THROTTLE(get_logger(), throttleClock_, 5000, "Image conversion failed: %s", error.what());
@@ -246,20 +369,20 @@ private:
         try {
             bool advanced = false;
             for (;;) {
-                std::deque<ImuSample> samples;
+                scratchImu_.clear();
                 std::optional<Synchronizer::Bundle> bundle;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
                     if (!advanced) wake_.wait(lock, [this] { return dirty_ || stopping_; });
                     if (stopping_) break;
                     dirty_ = false;
-                    samples.swap(pendingImu_);
+                    scratchImu_.swap(pendingImu_);
                     if (!bundles_.empty() && !estimator_->hasPendingImages()) {
                         bundle = std::move(bundles_.front());
                         bundles_.pop_front();
                     }
                 }
-                for (const auto& sample : samples)
+                for (const auto& sample : scratchImu_)
                     estimator_->addImuMeasurement(projectTime(sample.stamp), sample.acceleration, sample.gyro);
                 if (bundle) submit(*bundle);
                 advanced = estimator_->processFrame() || (bundle && !estimator_->hasPendingImages());
@@ -274,16 +397,23 @@ private:
     }
 
     ViParameters parameters_;
+    std::string worldFrame_, imuFrame_;
+    size_t pendingBundleLimit_ = 1;
     std::vector<size_t> cameraIndices_;
     std::optional<Synchronizer> synchronizer_;
     rclcpp::Clock throttleClock_{RCL_STEADY_TIME};
     rclcpp::Subscription<Imu>::SharedPtr imu_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
     std::vector<rclcpp::Subscription<Image>::SharedPtr> images_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odomImu_;
+    std::mutex odomImuMutex_;
+    std::deque<ImuSample> imuHistory_;
+    State propagated_{};
+    bool hasAcceptedBase_ = false;
     std::mutex mutex_;
     std::condition_variable wake_;
     std::deque<Synchronizer::Bundle> bundles_;
-    std::deque<ImuSample> pendingImu_;
+    std::vector<ImuSample> pendingImu_, scratchImu_;
     std::optional<uint64_t> latestImu_;
     bool dirty_ = false, stopping_ = false, failed_ = false;
     std::unique_ptr<ThreadedSlam> estimator_;

@@ -17,6 +17,7 @@ public:
     bool wantsLidarPointClouds() const override { return showLidar_; }
     bool wantsFeatureDebug() const override { return false; }
     bool wantsTrajectory() const override { return showTrajectory_; }
+    bool wantsVisualObservations() const override { return false; }
     void present(const ViVisualizer::VisualizationData& data) override;
 
     // The desktop SDK owns the main thread. The visualization worker calls present().

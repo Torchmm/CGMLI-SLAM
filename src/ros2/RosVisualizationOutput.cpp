@@ -150,6 +150,8 @@ void RosVisualizationOutput::publishLidar(const nav_msgs::msg::Odometry& odometr
         marker.scale.x=i==2?0.06:0.025;
         marker.scale.y=marker.scale.x;
         marker.color.a=1;
+        marker.points.reserve(i==2?data.matches.size():data.matches.size()*2);
+        marker.colors.reserve(i==2?data.matches.size():data.matches.size()*2);
     }
     const auto point=[](const Eigen::Vector3d& p) {
         geometry_msgs::msg::Point out; out.x=p.x(); out.y=p.y(); out.z=p.z(); return out;

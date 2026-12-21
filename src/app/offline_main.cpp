@@ -198,6 +198,7 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
         datasetReader.startStreaming(); int progress=-1,idleAtEof=0;
         auto lastProgress=std::chrono::steady_clock::now();
         const int drainLimit=2*(parameters.estimator.backend_max_retries+1)+4;
+        int idleSpins=0;
         while(datasetReader.isStreaming() || estimator.hasPendingWork()) {
             if(stop && stop->load()) { cancelled=true; break; }
             datasetReader.rethrowIfFailed();
@@ -219,7 +220,10 @@ int runHilti(const fs::path& config,const fs::path& dataset,const fs::path& outp
             if(!datasetReader.isStreaming() && estimator.hasPendingWork() && !processed) {
                 if(++idleAtEof>drainLimit) throw std::runtime_error("Final frame did not commit: "+estimator.lastError());
             } else idleAtEof=0;
-            if(!processed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(!processed) {
+                if(++idleSpins<=32) std::this_thread::yield();
+                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else idleSpins=0;
         }
     } catch(...) {
         // Release blocking input callbacks before joining the dataset worker.

@@ -125,6 +125,7 @@ class ViVisualizer {
     virtual bool wantsLidarPointClouds() const { return false; }
     virtual bool wantsFeatureDebug() const { return true; }
     virtual bool wantsTrajectory() const { return false; }
+    virtual bool wantsVisualObservations() const { return true; }
   };
   /// Render immutable accepted values on the visualization worker, never in Ceres.
   static cv::Mat drawTrajectory(const VisualizationData& data);

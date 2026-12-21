@@ -61,7 +61,16 @@ cv::Mat readImage(const std::filesystem::path& path) {
     // decodes owned bytes instead of opening a narrow, code-page-dependent path.
     std::ifstream input(path,std::ios::binary);
     if(!input) throw std::runtime_error("Cannot open camera image: "+path.u8string());
-    const std::vector<uchar> bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    std::error_code ec;
+    const auto size=std::filesystem::file_size(path,ec);
+    std::vector<uchar> bytes;
+    if(!ec && size>0) {
+        bytes.resize(size_t(size));
+        input.read(reinterpret_cast<char*>(bytes.data()),std::streamsize(size));
+        if(input.gcount()!=std::streamsize(size)) bytes.clear();
+    } else if(ec) {
+        bytes.assign((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    }
     if(input.bad() || bytes.empty()) throw std::runtime_error("Cannot read camera image: "+path.u8string());
     return cv::imdecode(bytes,cv::IMREAD_UNCHANGED);
 }
