@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include "OrderedPrefetch.hpp"
+#include <memory>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -95,6 +97,11 @@ public:
     ImuSample readImu(size_t record);
     LidarScan readLidar(size_t record,bool decodePoints=true);
 private:
+    friend class HiltiDatasetReader;
+    // Only the streaming reader requests sequential look-ahead. Random access
+    // API users continue to read the requested record only.
+    bool streamingReadAhead_=false;
+    void stopReadAhead();
     struct RawRecord;
     RawRecord load(size_t,bool readPayload=true);
     void index();
@@ -106,6 +113,11 @@ private:
     std::vector<std::ifstream> inputs_;
     struct Cursor {
         std::mutex mutex;
+        // Only sequential payload reads in per-topic files share this buffer.
+        using Pages=OrderedPrefetch<std::unique_ptr<char[]>>;
+        std::unique_ptr<Pages> pages;
+        std::unique_ptr<char[]> buffer;
+        size_t page=0,position=0,available=0;
         uint64_t nextOffset=0; // No record starts before the 12-byte file header.
     };
     std::deque<Cursor> cursors_; // One cursor per physical input, including combined recordings.

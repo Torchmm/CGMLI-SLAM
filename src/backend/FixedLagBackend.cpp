@@ -6,6 +6,7 @@
  * 它使用独立 DenseQR 局部求解和显式像素外点处理，不等同于后端窗口优化或两帧轻量求解。
  */
 #include "FixedLagBackend.hpp"
+#include "WindowJournal.hpp"
 #include "GravityDirection.hpp"
 #include "BackendFactors.hpp"
 #include "WindowVisualFactor.hpp"
@@ -14,6 +15,8 @@
 #include <cmath>
 #include <exception>
 #include <future>
+#include <common/TaskPool.hpp>
+#include <functional>
 #include <stdexcept>
 #include <algorithm>
 #include <chrono>
@@ -25,6 +28,12 @@
 
 namespace cgmli { namespace backend {
 namespace {
+// Solve can change only these fields before structural edits are journaled.
+struct FactorUndo {
+    FactorLifecycle lifecycle;
+    std::shared_ptr<::ceres::CostFunction> cost;
+    std::string reason;
+};
 // A short IMU edge can join two otherwise floating poses after a stored gap.
 // Follow only pose-to-pose dependencies. Shared calibration, gravity and a
 // velocity-only prior cannot attach an inertial segment to a world position.
@@ -98,7 +107,7 @@ SolveReport FixedLagBackend::refineFrontendState(StateId id,int iterations,int t
 }
 bool FixedLagBackend::append(const StateEstimate& prediction,const MultiFrame& frame,
     const ImuMeasurementDeque& imu,std::string& error) {
-    return window_.appendMeasurements(prediction,frame,&imu,error);
+    return mutableWindow().appendMeasurements(prediction,frame,&imu,error);
 }
 bool FixedLagBackend::initializeCalibration(const std::vector<ParameterBlock>& blocks, std::string& error) {
     if (window_.size()) { error="calibration must be initialized before any FusionEpoch"; return false; }
@@ -127,6 +136,7 @@ bool FixedLagBackend::initializeGravityDirection(const Eigen::Vector3d& directio
 }
 bool FixedLagBackend::applyFrontendUpdate(StateId id,const std::optional<kinematics::Transformation>& T_WB,
     const std::vector<KeypointIdentifier>& rejected,std::string& error) {
+    checkedBefore_=0;
     if(window_.order_.empty() || window_.order_.back()!=id) {
         error="frontend consensus may only update the newest active epoch"; return false;
     }
@@ -158,6 +168,11 @@ bool FixedLagBackend::applyFrontendUpdate(StateId id,const std::optional<kinemat
 }
 bool FixedLagBackend::applyFrontendBatch(StateId id,const VisualUpdateBatch& batch,
     const std::optional<kinematics::Transformation>& T_WB,SensorHealth visual,bool keyframe,std::string& error) {
+    return applyFrontendBatchImpl(id,batch,T_WB,visual,keyframe,error,false);
+}
+bool FixedLagBackend::applyFrontendBatchImpl(StateId id,const VisualUpdateBatch& batch,
+    const std::optional<kinematics::Transformation>& T_WB,SensorHealth visual,bool keyframe,std::string& error,bool disposable) {
+    checkedBefore_=0;
     if(window_.order_.empty() || window_.order_.back()!=id) {
         error="frontend batch requires the newest active epoch"; return false;
     }
@@ -205,7 +220,9 @@ bool FixedLagBackend::applyFrontendBatch(StateId id,const VisualUpdateBatch& bat
     }
     if(T_WB && !ParameterBlock::pose(BlockKey::pose(id),*T_WB,id).valid(&error)) return false;
     const auto copyStarted=std::chrono::steady_clock::now();
-    auto staged=window_;
+    std::optional<SlidingWindowManager> isolated;
+    if(!disposable) isolated.emplace(window_);
+    auto& staged=isolated?*isolated:window_;
     const auto applyStarted=std::chrono::steady_clock::now();
     if(T_WB) staged.graph_.blocks.at(BlockKey::pose(id)).value=ParameterBlock::pose(BlockKey::pose(id),*T_WB,id).value;
     const auto lidar=staged.epochs().at(id).lidar;
@@ -227,8 +244,9 @@ bool FixedLagBackend::applyFrontendBatch(StateId id,const VisualUpdateBatch& bat
             <<" apply_ms="<<ms(applyStarted,validationStarted)<<" validate_ms="<<ms(validationStarted,complete)
             <<" landmarks="<<staged.landmarks().size()<<" observations="<<staged.landmarks().observations().size()
             <<" promoted="<<batch.initializations.size()<<" rematured="<<rematured
-            <<" seed_anchor_updates="<<batch.seedAnchors.size()<<" transaction=accepted";
-    window_=std::move(staged);
+            <<" seed_anchor_updates="<<batch.seedAnchors.size()<<" outer_checkpoint="<<disposable<<" transaction=accepted";
+    if(isolated) window_=std::move(*isolated);
+    else checkedBefore_=window_.nextFactorId_;
     if(VLOG_IS_ON(1)) {
       const auto logPromotion=[&](LandmarkId landmarkId) {
         const auto& point=*window_.landmarks().find(landmarkId);
@@ -300,26 +318,69 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
     const auto inputValidationStarted=std::chrono::steady_clock::now();
     // Validation and checkpoint construction both read the same immutable
     // window. Join before any mutation (including calibration permissions).
-    std::future<bool> validation;
-    if(budget.allowOnlineSchur && budget.numThreads.value_or(options_.numThreads)>1 &&
-       window_.graph_.factors.size()>=512) {
+    std::optional<ComputeBudget> validationQuota;
+    JoinedTask<bool> validation;
+    const bool parallelWindow=budget.allowOnlineSchur && budget.numThreads.value_or(options_.numThreads)>1 &&
+        window_.graph_.factors.size()>=512;
+    // Each accepted frontend batch already checked every reverse index
+    // and old dependency. Recheck values, the prior and newly appended rows
+    // once. Recovery, external calls and topology edits use the full audit.
+    const auto firstUnchecked=std::exchange(checkedBefore_,FactorId{});
+    out.incrementalValidation=firstUnchecked && budget.allowOnlineSchur && !reanchor;
+    if(out.incrementalValidation) {
+        if(!window_.graph_.validFrom(firstUnchecked,&out.message)) return out;
+    } else if(parallelWindow) {
         try {
-            validation=std::async(std::launch::async,[this,&out]{return window_.valid(out.message);});
+            validationQuota.emplace(2);
+            if(validationQuota->threads()>1) validation=numericWorkers().submit([this,&out]{return window_.valid(out.message);});
         } catch(const std::system_error&) {} // resource pressure: validate inline
     }
-    if(!validation.valid() && !window_.valid(out.message)) return out;
+    if(!out.incrementalValidation && !validation.valid() && !window_.valid(out.message)) return out;
     const auto checkpointStarted=std::chrono::steady_clock::now();
     // 检查点包括前端已经提交的帧/预测/测量；这里失败只撤销本次后端尝试，
     // 不会把输入提交倒退掉，调用者可修复或补充测量后重试同一 epoch。
-    auto checkpoint=window_;
+    // Keep immutable dependencies, sensor measurements and observation
+    // indexes in-place. Only the private online path can guarantee that no
+    // other writer or reanchor callback edits the graph during this step.
+    WindowJournal journal;
+    out.journaled=budget.allowOnlineSchur && !reanchor && window_.nextFactorId_ &&
+        !options_.autoReanchorLandmarks && !options_.vinsLandmarkMigration;
+    auto* log=out.journaled?&journal:nullptr;
+    std::vector<FactorUndo> undo;
+    const auto& input=window_.graph_;
+    if(log) {
+        log->firstNew=window_.nextFactorId_;
+        log->audit=(revision_+1)%64==0;
+        undo.reserve(input.factors.size());
+        for(const auto& [id,f]:input.factors) undo.push_back({f.lifecycle,f.cost,f.reason});
+    }
+    BackendGraph savedGraph=log?BackendGraph{input.blocks,{},input.prior}:input;
+    SlidingWindowManager checkpoint(window_,std::move(savedGraph),LandmarkStore{},FrameStore(window_.frames_));
     out.checkpointMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-checkpointStarted).count();
     if(validation.valid() && !validation.get()) return out;
+    validationQuota.reset();
     // Charge only non-overlapping validation time to the step breakdown.
     out.inputValidationMs=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-inputValidationStarted).count()-out.checkpointMs;
+    bool landmarksSaved=false;
+    std::optional<ComputeBudget> backupQuota;
+    JoinedTask<LandmarkStore> savedLandmarks;
     // The checkpoint includes already-staged measurements/predictions. Failure rolls
     // back this attempt, not input submission; the caller can repair/retry the same epoch.
     const auto rollback=[&](const std::string& text) {
+        if(savedLandmarks.valid()) savedLandmarks.wait();
+        if(log) {
+            log->restore(window_.graph_,window_.landmarks_);
+            auto saved=undo.begin();
+            for(auto& [id,f]:window_.graph_.factors) {
+                f.lifecycle=saved->lifecycle;
+                f.cost=std::move(saved->cost);
+                f.reason.swap(saved->reason);
+                ++saved;
+            }
+            checkpoint.graph_.factors.swap(window_.graph_.factors);
+        }
+        if(!landmarksSaved) checkpoint.landmarks_=std::move(window_.landmarks_);
         window_=std::move(checkpoint); out.message=text; out.solve.accepted=false;
         out.solve.termination=SolveTermination::Failure; out.solve.unrefittedOutliers=0; out.mapCandidate.reset();
         out.retiredState.reset(); out.retiredVisualPoints.clear(); out.optimizedVisualHistory.clear(); out.rejectedVisualObservations.clear(); return out;
@@ -578,9 +639,22 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
         }
         const double refreshMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-refreshStarted).count();
         const auto* visualObservations=budget.collectCameraLandmarkCounts?&window_.landmarks():nullptr;
+        if(budget.conditionOnHistory && order.size()<3)
+            return rollback("conditional motion update requires an inertial history");
+        const auto saveStarted=std::chrono::steady_clock::now();
+        if(!log && parallelWindow && window_.landmarks_.size()>=128) {
+            try {
+                backupQuota.emplace(2);
+                if(backupQuota->threads()>1) savedLandmarks=numericWorkers().submit([this]{ return window_.landmarks_; });
+            } catch(const std::system_error&) {}
+        }
+        if(!log && !savedLandmarks.valid()) {
+            checkpoint.landmarks_=window_.landmarks_;
+            landmarksSaved=true;
+        }
+        out.checkpointMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-saveStarted).count();
         if(scoped) out.solve=optimizer_.optimizeLatestTwo(window_.graph_,budget,visualObservations,penultimate,newest.id);
         else if(budget.conditionOnHistory) {
-            if(order.size()<3) return rollback("conditional motion update requires an inertial history");
             // Condition on previously optimized structure and trajectory. The new
             // scan belongs to the previous epoch, so both terminal states move.
             // Restore every constant flag before forming the full marginal prior.
@@ -597,6 +671,15 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
             out.solve=optimizer_.optimizeImpl(window_.graph_,validateConnected,budget,false,visualObservations,newest.id);
             for(auto* block:frozen) block->constant=false;
         } else out.solve=optimizer_.optimizeImpl(window_.graph_,validateConnected,budget,false,visualObservations,newest.id);
+        // Join before any topology edit. The rollback path also waits if
+        // a callback throws while the read-only copy is in flight.
+        if(savedLandmarks.valid()) {
+            const auto joinStarted=std::chrono::steady_clock::now();
+            checkpoint.landmarks_=savedLandmarks.get();
+            landmarksSaved=true;
+            out.checkpointMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-joinStarted).count();
+        }
+        backupQuota.reset();
         out.solve.refreshedImuFactors=refreshed;
         out.solve.imuRefreshMs=refreshMs;
         if (!out.solve.accepted) return rollback(out.solve.message);
@@ -617,8 +700,8 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
         if(scoped && !validateConnected(window_.graph_,out.message)) return rollback(out.message);
         if(!scoped) imuDiagnostics("post_solve");
         const auto maintenanceStarted=std::chrono::steady_clock::now();
-        window_.collectTerminalFactors(&out.rejectedVisualObservations);
-        // Eviction performs the final full domain validation on its private
+        window_.collectTerminalFactors(&out.rejectedVisualObservations,log);
+        // Eviction performs the final dependency validation on its private
         // candidate. Without eviction this is the publication boundary check.
         if(!window_.needsMarginalization() && !window_.valid(out.message)) return rollback(out.message);
         if(options_.exportVisualHistory) for(const auto& item:window_.landmarks().landmarks()) {
@@ -647,7 +730,9 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
             out.outgoingMs=std::chrono::duration<double,std::milli>(marginalizationStarted-outgoingStarted).count();
             // 边缘化仍在本次求解事务内：失败必须回滚已优化数值与拓扑，
             // 仅在成功后才有资格生成退休状态/地图候选并发布新快照。
-            out.marginalization=window_.marginalizeImpl(selected,reanchor,true);
+            out.marginalization=window_.marginalizeImpl(selected,reanchor,true,log);
+            out.journalFactors=journal.factors.size()+journal.replacements.size();
+            out.journalViews=journal.removed.size()+journal.views.size();
             out.marginalizationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-marginalizationStarted).count();
             if (!out.marginalization->success) return rollback("marginalization failed: "+out.marginalization->message);
             if(checkInertialTail && (out.marginalization->suppressedImuFactors || out.marginalization->imuMode=="prior_bridge")
@@ -685,6 +770,19 @@ StepReport FixedLagBackend::step(std::optional<MarginalizationPolicy> policy,
         // Release/acquire shared_ptr publication makes the fully built immutable value
         // visible to readers without allowing them to traverse the mutable window graph.
         std::atomic_store_explicit(&snapshot_,std::move(published),std::memory_order_release);
+        // Retirement is outside the commit boundary. Bound memory even if
+        // the allocator is stalled, and never roll back a published revision.
+        if(parallelWindow && !log) {
+            try {
+                if(!checkpointRetirement_.valid() ||
+                    checkpointRetirement_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                    static TaskPool retirement(1);
+                    checkpointRetirement_=retirement.submit([saved=std::move(checkpoint)]() mutable {
+                        auto release=std::move(saved); // release here even if the future keeps its callable
+                    }).shareOwned();
+                }
+            } catch(...) {} // thread/allocation failure just retires inline
+        }
         return out;
     } catch (const std::exception& e) {
         return rollback(std::string("backend transaction failed: ")+e.what());

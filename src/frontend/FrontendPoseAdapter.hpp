@@ -83,6 +83,18 @@ RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
     const Extrinsics& firstExtrinsics,const Extrinsics& secondExtrinsics);
 RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
     const Extrinsics& firstExtrinsics,const Extrinsics& secondExtrinsics,bool rankDescriptors);
+// Proposal-local index. The current frame and extrinsics must stay
+// unchanged while comparing historical candidates.
+class RelativeRayIndex {
+public:
+    RelativeRayIndex(const MultiFrame&,const Extrinsics&);
+    RelativeInput match(const MultiFrame& reference,const Extrinsics&,bool rankDescriptors) const;
+private:
+    using Ray=std::pair<KeypointIdentifier,pose_solver::GeneralizedRay>;
+    using Groups=std::map<LandmarkId,std::vector<Ray>>;
+    const MultiFrame& current_;
+    Groups rays_;
+};
 int relativeDescriptorDistance(const MultiFrame& first,const MultiFrame& second,const RelativeObservation&);
 /// Compose T_WB2 = T_WB1*T_B1B2 only for a metric full-pose result. Otherwise keep
 /// the predicted world position and use the estimated rotation; unit central-camera

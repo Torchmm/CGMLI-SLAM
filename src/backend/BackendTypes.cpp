@@ -79,12 +79,17 @@ kinematics::Transformation blockPose(const ParameterBlock& p) {
 }
 // 跨层契约检查：验证每个块、因子参数尺寸与依赖键以及已有先验引用，防止进入 Ceres 后才发现悬空逻辑依赖。
 bool BackendGraph::valid(std::string* why) const {
+    return validFrom(0,why);
+}
+bool BackendGraph::validFrom(FactorId firstUnchecked,std::string* why) const {
     // Check shared invariants independently of a particular window selection. Pending
     // factors may lack buffers; active factors must have every ordered dependency.
     for (const auto& item : blocks) {
         if (item.first != item.second.key || !item.second.valid(why)) return fail(why,"invalid graph parameter block");
     }
-    for (const auto& item : factors) {
+    auto current=firstUnchecked?factors.lower_bound(firstUnchecked):factors.begin();
+    for(;current!=factors.end();++current) {
+        const auto& item=*current;
         const auto& f=item.second;
         if (!f.id || item.first!=f.id || !f.cost || f.cost->num_residuals()<=0
             || f.keys.size()!=f.cost->parameter_block_sizes().size()

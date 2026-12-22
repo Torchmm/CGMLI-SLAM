@@ -68,7 +68,7 @@ namespace cgmli {
         bool applyFrontendBatch(StateId id,const backend::VisualUpdateBatch& batch,
             const std::optional<kinematics::Transformation>& T_WB,backend::SensorHealth visual,
             bool keyframe,std::string& error) {
-            return backend_.applyFrontendBatch(id,batch,T_WB,visual,keyframe,error);
+            return backend_.applyFrontendBatchImpl(id,batch,T_WB,visual,keyframe,error,disposableFrontend_);
         }
         bool addObservation(LandmarkId id, StateId frame, size_t camera, size_t keypoint, std::string& error,
             const backend::ObservationOptions& options = {});
@@ -116,6 +116,8 @@ namespace cgmli {
         std::shared_ptr<const backend::BackendSnapshot> snapshot() const { return backend_.snapshot(); }
 
     private:
+        friend class ThreadedSlam;
+        bool disposableFrontend_=false; // Only while staging a private, unpublished candidate.
         backend::FixedLagBackend backend_;
         std::vector<kinematics::Transformation> rigBaselines_; // Immutable geometry only, never optimized T_BR.
         std::vector<std::shared_ptr<const cameras::CameraBase>> cameraModels_;

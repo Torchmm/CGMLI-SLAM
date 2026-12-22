@@ -6,6 +6,7 @@
  * 避免把局部 Schur 先验和位姿图里程计再次当成独立测量叠加。
  */
 #include "GlobalSlamGraph.hpp"
+#include <common/TaskPool.hpp>
 #include "BackendFactors.hpp"
 #include "FrameStore.hpp"
 #include "GravityDirection.hpp"
@@ -254,7 +255,8 @@ bool GlobalSlamGraph::optimizePoseGraph(std::string& error) {
             poses.at(edge.first).data(),poses.at(edge.second).data());
     }
     ::ceres::Solver::Options options; options.max_num_iterations=parameters_.estimator.full_graph_iterations;
-    options.num_threads=parameters_.estimator.full_graph_num_threads; selectLinearSolver(options,false);
+    ComputeBudget cpu(parameters_.estimator.full_graph_num_threads);
+    options.num_threads=cpu.threads(); selectLinearSolver(options,false);
     ::ceres::Solver::Summary summary; ::ceres::Solve(options,&problem,&summary);
     if(!summary.IsSolutionUsable() || !std::isfinite(summary.final_cost) || summary.final_cost>summary.initial_cost+1e-8*std::max(1.0,summary.initial_cost)) {
         error="Global pose graph rejected: "+summary.BriefReport(); return false;
@@ -467,7 +469,8 @@ bool GlobalSlamGraph::bundleAdjust(int iterations,int threads,double sigmaTransl
         Eigen::Matrix<double,4,6> S=Eigen::Matrix<double,4,6>::Zero(); S.topLeftCorner<3,3>()=Eigen::Matrix3d::Identity()*1e4; S(3,5)=1e4;
         const auto prior=makeParameterPrior(ref,S); costs.push_back(prior.cost); problem.AddResidualBlock(prior.cost.get(),nullptr,poses.begin()->second.data());
     } else problem.SetParameterBlockConstant(poses.begin()->second.data());
-    ::ceres::Solver::Options options; options.max_num_iterations=iterations; options.num_threads=threads;
+    ComputeBudget cpu(threads);
+    ::ceres::Solver::Options options; options.max_num_iterations=iterations; options.num_threads=cpu.threads();
     selectLinearSolver(options,true);
     options.linear_solver_ordering=std::make_shared<::ceres::ParameterBlockOrdering>();
     for(auto& point:points) options.linear_solver_ordering->AddElementToGroup(point.second.data(),0);

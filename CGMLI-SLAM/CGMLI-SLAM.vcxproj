@@ -180,6 +180,7 @@
     <ClInclude Include="..\src\common\Measurements.hpp" />
     <ClInclude Include="..\src\common\Parameters.hpp" />
     <ClInclude Include="..\src\common\ViFrontendInterface.hpp" />
+    <ClInclude Include="..\src\common\TaskPool.hpp" />
     <ClInclude Include="..\src\common\ViInterface.hpp" />
     <ClInclude Include="..\src\common\ViParametersReader.hpp" />
     <ClInclude Include="..\src\frontend\Frontend.hpp" />
@@ -212,7 +213,9 @@
     <ClCompile Include="..\src\backend\BackendFactors.cpp" />
     <ClInclude Include="..\src\backend\BackendFactors.hpp" />
     <ClCompile Include="..\src\backend\BackendOptimizer.cpp" />
+    <ClCompile Include="..\src\backend\MixedSchur.cpp" />
     <ClInclude Include="..\src\backend\BackendOptimizer.hpp" />
+    <ClInclude Include="..\src\backend\MixedSchur.hpp" />
     <ClInclude Include="..\src\backend\BackendProblem.hpp" />
     <ClInclude Include="..\src\backend\IncrementalMotion.hpp" />
     <ClCompile Include="..\src\backend\BackendTypes.cpp" />
@@ -238,6 +241,8 @@
     <ClInclude Include="..\src\backend\FrameStore.hpp" />
     <ClCompile Include="..\src\backend\LandmarkReanchoring.cpp" />
     <ClCompile Include="..\src\backend\LandmarkStore.cpp" />
+    <ClInclude Include="..\src\backend\WindowJournal.hpp" />
+    <ClInclude Include="..\src\backend\WindowTable.hpp" />
     <ClInclude Include="..\src\backend\LandmarkStore.hpp" />
     <ClCompile Include="..\src\backend\SlidingWindowData.cpp" />
     <ClCompile Include="..\src\backend\ViSlamBackend.cpp" />
@@ -357,6 +362,7 @@
     <ClInclude Include="..\src\offline\HiltiBinReader.hpp" />
     <ClCompile Include="..\src\offline\HiltiDatasetReader.cpp" />
     <ClInclude Include="..\src\offline\HiltiDatasetReader.hpp" />
+    <ClInclude Include="..\src\offline\OrderedPrefetch.hpp" />
     <ClCompile Include="..\src\app\offline_main.cpp" />
     <None Include="..\src\offline\tests\HiltiOfflineRegression.cpp" />
     <None Include="..\src\offline\README.md" />

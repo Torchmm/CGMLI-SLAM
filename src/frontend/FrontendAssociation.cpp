@@ -7,6 +7,7 @@
  * Options 的 stagedMatching 是提案内部的选择性任务扩展，区别于 Frontend 当前显式调用的 MatureMap/SeedMap/MotionStereo 三阶段。
  */
 #include "FrontendAssociation.hpp"
+#include <common/TaskPool.hpp>
 #include <backend/FrameStore.hpp>
 #include <backend/WindowVisualFactor.hpp>
 #include <glog/logging.h>
@@ -401,21 +402,7 @@ namespace cgmli {
                 candidates.insert(candidates.end(), result.matches.begin(), result.matches.end());
                 };
             const auto parallelFor = [&](size_t count, const auto& operation) {
-                const int workers=static_cast<int>(std::min(options.matchingThreads,count));
-                if(workers<=1) {
-                    for(size_t i=0;i<count;++i) operation(i);
-                    return;
-                }
-                // Reuse OpenCV workers across the map, temporal and stereo
-                // stages. Each worker drains the same queue of private slots.
-                std::atomic<size_t> next{0};
-                cv::parallel_for_(cv::Range(0,workers),[&](const cv::Range&) {
-                    for(;;) {
-                        const auto i=next.fetch_add(1,std::memory_order_relaxed);
-                        if(i>=count) break;
-                        operation(i);
-                    }
-                },workers);
+                parallelSlots(count,int(std::min(options.matchingThreads,count)),operation);
             };
 // 成熟地图通道按 landmark 收集多个历史代表，再针对每个目标相机选视角和距离较近的代表。
 // 同身份代表共享组号，ratio 的次近邻仍须来自另一地图点。
@@ -1234,7 +1221,12 @@ namespace cgmli {
 // A retained anchor alone is insufficient: a fresh outgoing view
 // would attach a live factor and make OLD consume this new rho.
 // Keep the ID and raw views as a seed until that view has left.
-                    ++plan.deferredPromotions; ++plan.deferredEvictionSupport; continue;
+                    ++plan.deferredPromotions;
+                    // Distinguish a departing seed reference (even if a
+                    // replacement was found) from an otherwise stable seed
+                    // deferred solely by a departing supporting measurement.
+                    if(!victim || item.second.frameId!=victim->value()) ++plan.deferredEvictionSupport;
+                    continue;
                 }
 // Without accepted metric temporal motion, promote only a track whose
 // complete support is one capture's known rig baseline. Historical stereo
@@ -1309,7 +1301,7 @@ namespace cgmli {
                 promotions.push_back({item.first,1.0/bestDepth,bestParallax,size_t(z*8+azimuth)});
             }
 // 只有已有至少 60 个有限点且允许米制 temporal 时，健康跟踪预算才限制新 rho 数。
-// 当前 Frontend 把两个成熟点预算设为 0，代表关闭这些限制，种子数量预算仍可独立生效。
+// 初始化、失锁、非米制或回退时会临时停用晋升预算；已有成熟点和历史因子不被裁掉。
             size_t limit=promotions.size(),active=0;
             for(const auto& entry:estimator.window().landmarks().landmarks()) if(entry.second.initialized) ++active;
 // Bootstrap/recovery retains its original support. Only bound new rho

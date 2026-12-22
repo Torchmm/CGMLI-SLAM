@@ -19,7 +19,8 @@ def percentile(samples, fraction):
 def stage_peaks(path):
     """Read explicit durations even in old, second-resolution Windows logs."""
     fields = {
-        "Input": ("image_read_ms", "image_wait_ms", "imu_read_ms", "lidar_read_ms", "submit_block_ms"),
+        "Input": ("image_read_ms", "image_wait_ms", "imu_read_ms", "lidar_read_ms",
+                  "imu_wait_ms", "lidar_wait_ms", "prefetch_wait_ms", "submit_block_ms"),
         "Pipeline": ("wait_backend_ms", "stage_ms", "process_call_ms"),
         "ExtractWall": ("wall_ms",),
         "Frontend": ("match_ms", "pose_ms", "commit_ms"),
@@ -66,8 +67,23 @@ def summarize(path, first_frame, target_hz):
     retry = collections.Counter()
     refit_fallback = 0
     window_timing = collections.defaultdict(list)
+    validation = collections.Counter()
+    transactions = collections.Counter()
+    selection = collections.Counter()
+    landmark_counts = collections.defaultdict(lambda: collections.defaultdict(list))
+    by_peak = collections.defaultdict(lambda: collections.defaultdict(list))
+    edits = collections.defaultdict(list)
+    overrun = {"adjacent_pairs": 0, "longest_run": 0}
+    last_overrun = None
+    run_length = 0
+    previous_mode = None
+    evictions = collections.defaultdict(lambda: collections.defaultdict(list))
     plane_totals = collections.Counter()
     pose_samples = []
+    slowest_pose = {}
+    joint_linearizations, joint_wait, periodic_copy = [], [], []
+    joint_totals = collections.Counter()
+    gradient_updates = refresh_rejected = 0
     draws = collections.Counter()
     incremental = collections.Counter()
     step_by_mode = collections.defaultdict(list)
@@ -99,14 +115,77 @@ def summarize(path, first_frame, target_hz):
                 if stamps and interval:
                     measured.append(float(interval[1]))
                 stamps.append((frame, time))
+                predecessor = previous_mode if len(stamps) > 1 and stamps[-2][0] + 1 == frame else None
+                previous_mode = None
                 if " solve_mode=" in line:
                     fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
                     mode = fields["solve_mode"]
+                    previous_mode = mode
+                    # Counts come from the free inverse-depth blocks of the
+                    # actual solve. landmarks_before also contains tracking seeds.
+                    for key in ("active_landmarks", "peak_landmarks", "residual_blocks"):
+                        if key in fields:
+                            landmark_counts[mode][key].append(int(fields[key]))
+                    if all(key in fields for key in ("peak_landmarks", "step_ms", "solve_ms")):
+                        start = int(fields["peak_landmarks"]) // 100 * 100
+                        by_peak[mode][start].append((float(fields["step_ms"]), float(fields["solve_ms"])))
+                    # Older logs have reanchored but lack split ownership or load counters.
+                    if "reserved_rays" in fields and "cpu_limit" in fields:
+                        selection["windows"] += 1
+                        for key in ("reanchored", "reserved_rays", "pruned_rays"):
+                            selection[key] += int(fields.get(key, 0))
+                        for key, counter in (("reserved_rays", "reanchor_windows"), ("pruned_rays", "screened_windows"),
+                                             ("prior_landmarks", "prior_depth_windows"), ("cpu_limit", "pressure_windows"),
+                                             ("host_match", "host_match_windows")):
+                            selection[counter] += int(fields.get(key, 0)) > 0
+                    if "journal" in fields:
+                        recorded = fields["journal"] == "1"
+                        transactions["journal" if recorded else "copy"] += 1
+                        transactions["delta"] += int(fields.get("eviction_delta", 0))
+                        if "recycled" in fields:
+                            transactions["recycled"] += int(fields["recycled"])
+                        if "eviction_audit" in fields:
+                            transactions["audit"] += int(fields["eviction_audit"])
+                        if recorded:
+                            for key in ("checked_tracks", "journal_factors", "journal_views"):
+                                if key in fields:
+                                    edits[key].append(int(fields[key]))
+                    if "incremental_validation" in fields:
+                        validation["incremental" if fields["incremental_validation"] == "1" else "full"] += 1
+                    if predecessor:
+                        for key in ("backend_wait", "processing"):
+                            if key + "_ms" in fields:
+                                value = float(fields[key + "_ms"])
+                                window_timing[f"after_{predecessor}_{key}"].append(value)
+                                window_timing[f"{predecessor}_to_{mode}_{key}"].append(value)
                     if mode == "motion":
                         motion_frames.add(frame)
-                    for source, suffix in (("step_ms", "step"), ("solve_ms", "solve")):
-                        if source in fields:
-                            window_timing[f"{mode}_{suffix}"].append(float(fields[source]))
+                    for suffix in ("step", "solve", "marginalize", "marginalize_validate",
+                                   "marginalize_schur", "window_checkpoint", "input_validation",
+                                   "stage", "backend_wait", "candidate", "processing"):
+                        if suffix + "_ms" in fields:
+                            window_timing[f"{mode}_{suffix}"].append(float(fields[suffix + "_ms"]))
+                    if "marginalize_ms" in fields and float(fields.get("step_ms", 0)) > 0:
+                        # Keep the numerator and denominator paired within each window.
+                        sample = (float(fields["marginalize_ms"]), float(fields["step_ms"]))
+                        evictions[mode]["all"].append(sample)
+                        if fields.get("policy") in ("MARGIN_OLD", "MARGIN_SECOND_NEW"):
+                            evictions[mode][fields["policy"]].append(sample)
+                    if "processing_ms" in fields:
+                        duration = float(fields["processing_ms"])
+                        window_timing["all_processing"].append(duration)
+                        if duration > 1000 / target_hz:
+                            if last_overrun == frame - 1:
+                                run_length += 1
+                                overrun["adjacent_pairs"] += 1
+                            else:
+                                run_length = 1
+                            last_overrun = frame
+                            if run_length > overrun["longest_run"]:
+                                overrun.update(longest_run=run_length, first_frame=frame-run_length+1,
+                                               last_frame=frame)
+                    if "step_ms" in fields and "solve_ms" in fields:
+                        window_timing[f"{mode}_non_solve"].append(float(fields["step_ms"]) - float(fields["solve_ms"]))
             elif "[VisualRetry]" in line:
                 fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
                 if int(fields.get("frame", -1)) < first_frame:
@@ -168,6 +247,11 @@ def summarize(path, first_frame, target_hz):
                     reuse["reused_priors"] += int(columns > 0)
                     reuse["reused_columns"] += columns
                     reuse["triangular"] += int(fields.get("marginalize_sqrt_schur", 0))
+            elif "[Timing][FrontendCommit]" in line:
+                fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+                frame = int(fields.get("frame", -1))
+                if frame >= first_frame and frame % 30 == 0 and "copy_ms" in fields:
+                    periodic_copy.append(float(fields["copy_ms"]))
             elif "[Timing][Frontend]" in line or "[Timing][Pose]" in line:
                 fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
                 if int(fields.get("frame", -1)) < first_frame:
@@ -182,6 +266,13 @@ def summarize(path, first_frame, target_hz):
                             association[key] += int(fields[key])
                 if "pose_ms" in fields:
                     pose_samples.append(float(fields["pose_ms"]))
+                    if pose_samples[-1] > slowest_pose.get("pose_ms", -1):
+                        slowest_pose = {"frame": int(fields["frame"])}
+                        for key in ("pose_ms", "absolute_ms", "reference_ms", "rotation_ms", "generalized_ms",
+                                    "pose_other_ms", "pose_span_ms", "span_thread_cpu_ms", "retry_prepare_ms",
+                                    "references", "reference_timeouts", "relative_calls", "pose_fallback"):
+                            if key in fields:
+                                slowest_pose[key] = float(fields[key])
                     for key in ("gyro_draws", "six_point_draws"):
                         if key in fields:
                             draws[key] += int(fields[key])
@@ -207,6 +298,16 @@ def summarize(path, first_frame, target_hz):
                         refit_fallback += 1
                 elif fields.get("accepted") == "1" and "host_cholesky" in fields:
                     solver_samples += 1
+                    if int(fields.get("direct_planes", 0)) and "linearizations" in fields:
+                        joint_linearizations.append(int(fields["linearizations"]))
+                        if "gpu_step_wait_ms" in fields:
+                            joint_wait.append(float(fields["gpu_step_wait_ms"]))
+                        for key in ("host_downloads", "factor_builds", "factor_reuse",
+                                    "resident", "status_waits", "paired_steps"):
+                            if key in fields:
+                                joint_totals[key] += int(fields[key])
+                        gradient_updates += int(fields.get("gradient_updates", 0))
+                        refresh_rejected += int(fields.get("refresh_rejected", 0))
                     host_steps += int(fields["host_cholesky"])
                     if "history_plane_rows" in fields:
                         for key in ("direct_planes", "history_plane_rows", "reused_plane_rows", "rebuilt_plane_rows"):
@@ -233,8 +334,14 @@ def summarize(path, first_frame, target_hz):
             "count": len(samples),
             "p50_ms": round(percentile(samples, .5), 2),
             "p95_ms": round(percentile(samples, .95), 2),
+            "p99_ms": round(percentile(samples, .99), 2),
             "max_ms": round(samples[-1], 2),
         }
+
+    def count_summary(values):
+        samples = sorted(values)
+        return {"count": len(samples), "min": samples[0], "p50": percentile(samples, .5),
+                "p95": round(percentile(samples, .95), 2), "max": samples[-1]}
 
     # Attribute the interval to the arriving accepted window. Rejected motion
     # attempts followed by a full solve belong to the full-update distribution.
@@ -267,13 +374,33 @@ def summarize(path, first_frame, target_hz):
         "intervals_by_update": {mode: times(values) for mode, values in by_mode.items()},
         "map_insert": times(insertions),
         "sampled_motion_visual_reuse": {"count": len(hits), "median": statistics.median(hits) if hits else None},
+        "validation": dict(validation),
+        "window_landmarks": {
+            mode: {**{key: count_summary(v) for key, v in counts.items()},
+                   "by_peak": {f"{k}-{k+99}": {"step": times([x for x, _ in rows]),
+                                               "solve": times([y for _, y in rows])}
+                               for k, rows in sorted(by_peak[mode].items())}}
+            for mode, counts in landmark_counts.items()},
+        "selection_and_load": dict(selection),
+        "transactions": {**transactions, **{"median_" + k: statistics.median(v) for k, v in edits.items()}},
+        "processing_overruns": overrun if window_timing.get("all_processing") else {},
+        "window_marginalization": {
+            mode: {policy: {**times([ms for ms, _ in rows]),
+                            "median_step_percent": round(statistics.median(100 * ms / step for ms, step in rows), 2)}
+                   for policy, rows in policies.items()}
+            for mode, policies in evictions.items()},
         "window_timing": {k: {**times(v), "over_period": sum(x > 1000 / target_hz for x in v)}
                           for k, v in window_timing.items()},
         # The retry timer excludes an earlier failed solve. The arriving window
         # includes the whole inter-publication interval, including that failure.
         "visual_retry": {**retry, "step": times(retry_ms),
                          "window": times([ms for ms, frame in arrivals if frame in recovered_frames])},
+        "periodic_frontend_copy": times(periodic_copy),
         "sampled_schur": {"accepted": solver_samples, "host_cholesky": host_steps,
+                          "joint_step_wait": times(joint_wait), **joint_totals,
+                          "joint_samples": len(joint_linearizations),
+                          "joint_linearizations_median": statistics.median(joint_linearizations) if joint_linearizations else None,
+                          "gradient_updates": gradient_updates, "refresh_rejected": refresh_rejected,
                           "refit": times(refit_ms), "refit_fallback": refit_fallback, **plane_totals},
         # Slow frames are oversampled. Do not infer all-frame percentiles from these rows.
         "sampled_association": {"count": len(match_samples), "max_ms": max(match_samples, default=None),
@@ -286,7 +413,7 @@ def summarize(path, first_frame, target_hz):
         "sampled_backend_step": {key: times(values) for key, values in step_by_mode.items()},
         "sampled_backend_stages": {mode: {k: times(v) for k, v in rows.items()}
                                    for mode, rows in stages.items()},
-        "sampled_pose": {**draws, "count": len(pose_samples), "max_ms": max(pose_samples, default=None),
+        "sampled_pose": {**draws, "slowest": slowest_pose, "count": len(pose_samples), "max_ms": max(pose_samples, default=None),
                          "over_40ms": sum(ms > 40 for ms in pose_samples),
                          "over_70ms": sum(ms > 70 for ms in pose_samples)},
         "sampled_absolute": {"count": len(absolute_samples), "verified": sum(absolute_samples)},

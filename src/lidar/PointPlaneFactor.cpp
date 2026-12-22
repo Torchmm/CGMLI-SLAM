@@ -144,12 +144,14 @@ bool detail::PointPlaneNormals::addToPrior(double& cost,Eigen::MatrixXd& H,Eigen
 
 template<class Dense>
 bool detail::PointPlaneNormals::reduce(double& cost,Dense* H,Eigen::VectorXd* g,double* squaredNorm) const {
-    if(bool(H)!=bool(g) || (H && (H->rows()!=H->cols() || H->rows()!=g->size()))) return false;
+    const bool gradientOnly=!H && g;
+    if(gradientOnly && (!incremental_ || !history_)) return false;
+    if(H && (!g || H->rows()!=H->cols() || H->rows()!=g->size())) return false;
     const auto next=incremental_ && H && !squaredNorm ? std::make_shared<PlaneLinearization>() : nullptr;
     for(const auto& item:groups_) {
         const auto& group=item.second;
         const int p=group.pose.column,s=group.speed.column;
-        if(H && (p+6>H->rows() || s+9>H->rows())) return false;
+        if(g && (p+6>g->size() || s+9>g->size())) return false;
         const Eigen::Map<const Eigen::Quaterniond> q(group.pose.values+3);
         if(!q.coeffs().allFinite() || std::abs(q.squaredNorm()-1.0)>=1e-6) return false;
         const Eigen::Map<const Eigen::Vector3d> translation(group.pose.values),velocity(group.speed.values);
@@ -158,10 +160,18 @@ bool detail::PointPlaneNormals::reduce(double& cost,Dense* H,Eigen::VectorXd* g,
         using Normal=Eigen::Matrix<double,15,15>;
         Normal normal;
         Vector gradient;
-        if(H) { normal.setZero(); gradient.setZero(); }
+        if(H) normal.setZero();
+        if(g) gradient.setZero();
         std::shared_ptr<const PlaneLinearization::Anchor> cached;
         std::shared_ptr<PlaneLinearization::Anchor> fresh;
-        if(next) {
+        if(gradientOnly) {
+            // Exactly one chord step within the current solve. Keep the
+            // original model, including the normal's robust weights.
+            const auto anchor=history_->anchors.find(group.rows.front().factor->keys.front().id);
+            if(anchor==history_->anchors.end() || anchor->second->samples.size()!=group.rows.size()) return false;
+            cached=anchor->second;
+            reused_+=group.rows.size();
+        } else if(next) {
             const auto id=group.rows.front().factor->keys.front().id;
             if(history_) {
                 const auto it=history_->anchors.find(id);
@@ -202,11 +212,13 @@ bool detail::PointPlaneNormals::reduce(double& cost,Dense* H,Eigen::VectorXd* g,
             if(row.loss) row.loss->Evaluate(r*r,rho);
             cost+=0.5*rho[0];
             if(squaredNorm) *squaredNorm+=rho[1]*(r*r);
-            if(!H) continue;
+            if(!g) continue;
             if(cached) {
                 const auto& sample=cached->samples[index++];
+                if(gradientOnly && (sample.id!=row.factor->id || sample.cost!=row.factor->cost ||
+                    sample.loss!=row.factor->loss)) return false;
                 gradient.noalias()+=(rho[1]*r)*sample.jacobian;
-                if(rho[1]!=sample.weight)
+                if(H && rho[1]!=sample.weight)
                     normal.selfadjointView<Eigen::Lower>().rankUpdate(sample.jacobian,rho[1]-sample.weight);
                 continue;
             }
@@ -221,11 +233,14 @@ bool detail::PointPlaneNormals::reduce(double& cost,Dense* H,Eigen::VectorXd* g,
             normal.selfadjointView<Eigen::Lower>().rankUpdate(j,rho[1]);
             if(fresh) fresh->samples.push_back({row.factor->id,row.factor->cost,row.factor->loss,j,rho[1]});
         }
-        if(H) {
-            if(!gradient.allFinite() || !normal.allFinite()) return false;
-            if(fresh) fresh->normal=normal;
+        if(g) {
+            if(!gradient.allFinite()) return false;
             (*g).segment<6>(p)+=gradient.head<6>();
             (*g).segment<9>(s)+=gradient.tail<9>();
+        }
+        if(H) {
+            if(!normal.allFinite()) return false;
+            if(fresh) fresh->normal=normal;
             const Normal full=normal.selfadjointView<Eigen::Lower>();
             H->template block<6,6>(p,p)+=full.topLeftCorner<6,6>();
             H->template block<9,9>(s,s)+=full.bottomRightCorner<9,9>();

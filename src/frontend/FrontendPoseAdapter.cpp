@@ -116,19 +116,35 @@ int relativeDescriptorDistance(const MultiFrame& first,const MultiFrame& second,
 }
 RelativeInput relativeInput(const MultiFrame& first,const MultiFrame& second,
     const Extrinsics& firstExtrinsics,const Extrinsics& secondExtrinsics,bool rankDescriptors) {
-    if(first.id()==second.id()) return {};
-    using Ray=std::pair<KeypointIdentifier,pose_solver::GeneralizedRay>;
-    using Groups=std::map<LandmarkId,std::vector<Ray>>;
-    const auto groups=[](const MultiFrame& frame,const Extrinsics& extrinsics) {
-        Groups result;
-        for(size_t camera=0;camera<frame.numFrames();++camera) for(size_t keypoint=0;keypoint<frame.numKeypoints(camera);++keypoint) {
-            const LandmarkId id(frame.landmarkId(camera,keypoint)); if(!id.isInitialised()) continue;
-            const KeypointIdentifier key(frame.id(),camera,keypoint); pose_solver::GeneralizedRay ray;
-            if(makeRay(frame,key,extrinsics,ray)) result[id].emplace_back(key,ray);
+    return RelativeRayIndex(second,secondExtrinsics).match(first,firstExtrinsics,rankDescriptors);
+}
+RelativeRayIndex::RelativeRayIndex(const MultiFrame& frame,const Extrinsics& extrinsics):current_(frame) {
+    for(size_t camera=0;camera<frame.numFrames();++camera) {
+        for(size_t k=0;k<frame.numKeypoints(camera);++k) {
+            const LandmarkId id(frame.landmarkId(camera,k));
+            if(!id.isInitialised()) continue;
+            const KeypointIdentifier key(frame.id(),camera,k);
+            pose_solver::GeneralizedRay ray;
+            if(makeRay(frame,key,extrinsics,ray)) rays_[id].emplace_back(key,ray);
         }
-        return result;
-    };
-    const auto a=groups(first,firstExtrinsics),b=groups(second,secondExtrinsics);
+    }
+}
+RelativeInput RelativeRayIndex::match(const MultiFrame& first,const Extrinsics& extrinsics,bool rankDescriptors) const {
+    const auto& second=current_;
+    if(first.id()==second.id() || rays_.empty()) return {};
+    // Only backproject intersecting landmarks. Preserve the ascending ID
+    // order because camera-pair balancing depends on earlier choices.
+    Groups a;
+    const auto& b=rays_;
+    for(size_t camera=0;camera<first.numFrames();++camera) {
+        for(size_t k=0;k<first.numKeypoints(camera);++k) {
+            const LandmarkId id(first.landmarkId(camera,k));
+            if(!id.isInitialised() || !b.count(id)) continue;
+            const KeypointIdentifier key(first.id(),camera,k);
+            pose_solver::GeneralizedRay ray;
+            if(makeRay(first,key,extrinsics,ray)) a[id].emplace_back(key,ray);
+        }
+    }
     std::map<std::pair<size_t,size_t>,size_t> used;
     RelativeInput output;
     for(const auto& item:a) {

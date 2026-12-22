@@ -10,6 +10,9 @@ int main(int argc,char** argv) {
     cgmli::debug::registerPoseCases(cases);
     cgmli::debug::registerPipelineCases(cases);
     const std::set<std::string> selected{
+        "timedOldestSchurAndRollback","degradedScanKeepsStereoInliers","fixedPoolBudgetRecovery",
+        "reanchorInformationAudit","priorCoupledRetirement","promotionSurvivesImpendingEviction",
+        "copyOnWriteObservationIndexes","rollbackJournalEdits","persistentWorkerLifetime","sharedComputeBudget","contiguousWindowTables","parallelWindowRollback","redundantFrameKeepsTracksSparse",
         "vinsKeyframeAnchorsAndSecondNew","vinsDepthMigrationKeepsMatureTrack",
         "vinsMigrationKeepsSurvivingAnchor","vinsMigrationRepeatedAndUnsupported",
         "vinsMigrationSphericalTimingGeometry","vinsMigrationDefersUnsupportedPromotion",
@@ -17,11 +20,11 @@ int main(int argc,char** argv) {
         "appendRejectsPreviousImage","vinsFrontendKeyframePromotion","optimizedDepthKeepsFrontendDomain",
         "runtimeImuOnlyStationarity","runtimeStationarityAndMotionGuards",
         "runtimeZuptCorrectsDriftAndSurvivesEviction","runtimeZuptRetainsImuHistory",
-        "absoluteAnalyticRecoveryAndBudgetGuard","pooledRelativeAndLoopFrames","centralScaleAndRotationFallback",
+        "absoluteAnalyticRecoveryAndBudgetGuard","pooledRelativeAndLoopFrames","schurGradientRefresh","centralScaleAndRotationFallback",
         "cRecoveryEvidenceAndExpiredBudget","cachedVisualGateMatchesReference",
         "cAbsoluteRecoveryRespectsImuGate","cHealthyPredictionUsesVisualConsensus",
         "cRejectsInconsistentImuRecovery","cNonKeyframeRecoveryKeepsSeedsAndFailureMarksLost",
-        "failedCommitIsTerminal","unaidedTimeoutStopsPropagation","stationaryReinitializationAfterLoss","stationaryLidarReinitializationAfterLoss",
+        "frontendBatchAtomicity","failedSolveRollbackPreservesNextFrame","failedCommitIsTerminal","unaidedTimeoutStopsPropagation","stationaryReinitializationAfterLoss","stationaryLidarReinitializationAfterLoss",
         "stagedMapMatchingAndCoverageFallback","incrementalMotionShiftsAndInvalidates","incrementalPriorMatchesCeres","conditionedMotionAndRollback","gateStatisticsMatchSortedReference","guidedBucketsMatchDenseMask","vinsMigrationReportsRebuiltNis",
         "automaticEvictionKeepsImuChain","disconnectedImuTailRequiresAnchor","windowImuMedianRejectsBeforeCommit",
         "okvisProjectionSearchIncludesImageBorder","okvisNewestStateRefinementIsPrivate",

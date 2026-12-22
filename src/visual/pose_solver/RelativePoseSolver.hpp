@@ -11,6 +11,8 @@ namespace cgmli {
 /// PoseLib generalized six-point + generic LO-RANSAC + spherical LM refinement.
         class RelativePoseSolver {
         public:
+            // Initialize the parallel polynomial path before the first timed frame.
+            static void prepareGeneralized();
             explicit RelativePoseSolver(const PoseSolverOptions& options = {}) : options_(options) {}
             PoseSolverResult solve(const RelativePoseCorrespondences& correspondences,
                 const kinematics::Transformation* initialT_S1S2 = nullptr) const;

@@ -139,6 +139,8 @@ namespace cgmli {
             pose_solver::PoseSolverResult result,rotation;
             size_t draws=0,verified=0,guided=0,relativeCalls=0;
             size_t translationDraws=0,sixPointDraws=0;
+            double referenceMs=0,rotationMs=0,generalizedMs=0;
+            size_t references=0,referenceTimeouts=0;
             bool realtimePolicy = false, translationUncertain = false, attempted = false;
             bool inertialProposals = false, inertialRotation = false;
             std::chrono::steady_clock::time_point deadline{};

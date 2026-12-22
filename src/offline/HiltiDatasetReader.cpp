@@ -1,7 +1,7 @@
 /**
  * 【中文阅读导航】
  * 数据生产线程：将索引记录按图像组/虚拟 LiDAR 时刻组织并经回调送入流水线。
- * 首先裁去无 IMU 覆盖的边界帧；处理时预送足够 IMU，并预取下一组图像以重叠 I/O。
+ * 首先裁去无 IMU 覆盖的边界帧；每个传感器按序预取，回调只在交付线程执行。
  * 本线程不执行优化，也不直接访问后端图；异常经 failure_ 交回控制线程。
  */
 #include "HiltiDatasetReader.hpp"
@@ -12,7 +12,8 @@
 #include <stdexcept>
 #include <utility>
 #include <chrono>
-#include <future>
+#include "OrderedPrefetch.hpp"
+#include <memory>
 
 namespace cgmli { namespace offline {
 namespace {
@@ -99,11 +100,13 @@ void HiltiDatasetReader::startStreaming() {
         throw std::logic_error("Connect image, IMU and LiDAR consumers before streaming");
     LOG(INFO) << "[Dataset] Starting sensor stream";
     started_=true; streaming_=true;
+    binary_.streamingReadAhead_=true;
     try { worker_=std::thread(&HiltiDatasetReader::processing,this); }
     catch(...) { streaming_=false; throw; }
 }
 void HiltiDatasetReader::stopStreaming() {
     requestStop(); if(worker_.joinable()) worker_.join();
+    binary_.stopReadAhead();
 }
 double HiltiDatasetReader::completion() const { return double(delivered_.load())/double(end_-first_); }
 // 只有工作线程结束后读取已保存异常；输入正常结束和工作线程错误必须由应用区分。
@@ -124,19 +127,45 @@ void HiltiDatasetReader::processing() {
         const int64_t lidarOffsetNs=options_.decodeLidarPoints && parameters_.lidar
             ? std::llround(parameters_.lidar->td_lidar_s*1e9) : 0;
         const auto milliseconds=[](const auto& beginning) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-beginning).count(); };
+        size_t lidarEnd=lidar.size();
+        if(parameters_.mode==SlamMode::Lio) {
+            const auto start=records[lidar.front()].sensorNs+lidarOffsetNs-options_.startupPrerollNs;
+            while(imuCursor_+1<imu.size() && records[imu[imuCursor_+1]].sensorNs<start) ++imuCursor_;
+            while(lidarCursor<lidarEnd && records[lidar[lidarCursor]].sensorNs+lidarOffsetNs-20000000<records[imu.front()].sensorNs)
+                ++lidarCursor;
+            while(lidarEnd>lidarCursor && records[lidar[lidarEnd-1]].sensorNs+lidarOffsetNs+20000000>records[imu.back()].sensorNs)
+                --lidarEnd;
+            delivered_=lidarCursor;
+        }
+        // File cursors are synchronized per input file by HiltiBinReader.
+        // Workers own decoded samples, never the delivery cursors or callbacks.
+        OrderedPrefetch<ImuSample> samples(imuCursor_,imu.size(),128,[&](size_t i) {
+            return binary_.readImu(imu[i]);
+        });
+        OrderedPrefetch<LidarScan> scans(lidarCursor,lidarEnd,4,[&](size_t i) {
+            return binary_.readLidar(lidar[i],options_.decodeLidarPoints);
+        });
+        double lidarWaitMs=0,imuWaitMs=0,lidarSubmitMs=0;
         const auto emitLidar=[&]() {
             const auto beginning=std::chrono::steady_clock::now();
-            auto scan=binary_.readLidar(lidar[lidarCursor++],options_.decodeLidarPoints);
-            lidarReadMs+=milliseconds(beginning);
+            auto item=scans.take(lidarCursor++);
+            lidarWaitMs+=milliseconds(beginning);
+            lidarReadMs+=item.readMs;
+            auto& scan=item.value;
             if(stop_) return;
             const auto points=scan.points.size(),invalidPoints=scan.invalidPoints;
+            const auto submit=std::chrono::steady_clock::now();
             if(!lidarCallback_(std::move(scan)) && !stop_) throw std::runtime_error("LiDAR consumer rejected scan");
+            lidarSubmitMs+=milliseconds(submit);
             ++stats_.lidarScans; stats_.lidarPoints+=points; stats_.invalidLidarPoints+=invalidPoints;
         };
         const auto emitImu=[&](double& readMs,double& submitMs) {
             const auto imuStarted=std::chrono::steady_clock::now();
-            const auto sample=binary_.readImu(imu[imuCursor_++]);
-            readMs+=milliseconds(imuStarted);
+            auto item=samples.take(imuCursor_++);
+            imuWaitMs+=milliseconds(imuStarted);
+            readMs+=item.readMs;
+            if(stop_) return;
+            const auto& sample=item.value;
             if(lastImu>=0 && double(sample.timestampNs-lastImu)*1e-9>parameters_.imu.max_sample_gap+1e-9)
                 throw std::runtime_error("Physical IMU gap exceeds configured max_sample_gap");
             const Eigen::Vector3d acceleration(sample.acceleration[0],sample.acceleration[1],sample.acceleration[2]);
@@ -150,14 +179,8 @@ void HiltiDatasetReader::processing() {
             lastImu=sample.timestampNs; ++stats_.imuSamples;
         };
         if(parameters_.mode==SlamMode::Lio) {
-            const auto firstImu=records[imu.front()].sensorNs;
-            const auto lastSample=records[imu.back()].sensorNs;
-            const auto firstScan=records[lidar.front()].sensorNs+lidarOffsetNs;
-            const auto start=firstScan-options_.startupPrerollNs;
-            while(imuCursor_+1<imu.size() && records[imu[imuCursor_+1]].sensorNs<start) ++imuCursor_;
-            for(; lidarCursor<lidar.size() && !stop_;) {
+            for(; lidarCursor<lidarEnd && !stop_;) {
                 const auto scan=records[lidar[lidarCursor]].sensorNs+lidarOffsetNs;
-                if(scan-20000000<firstImu || scan+20000000>lastSample) { ++lidarCursor; ++delivered_; continue; }
                 // Send the epoch first so the control thread can drain the IMU
                 // queue even when the reader has a large prehistory to deliver.
                 emitLidar();
@@ -165,44 +188,44 @@ void HiltiDatasetReader::processing() {
                 while(!stop_ && lastImu<scan+20000000 && imuCursor_<imu.size()) emitImu(readMs,submitMs);
                 ++delivered_;
             }
+            if(!stop_) delivered_=lidar.size();
             LOG(INFO)<<"[Dataset] LIO input ended; lidar_scans="<<stats_.lidarScans
                 <<" imu="<<stats_.imuSamples<<" lidar_points="<<stats_.lidarPoints;
             streaming_=false;
             return;
         }
-        struct DecodedImages {
-            std::map<size_t,cv::Mat> images;
-            std::map<size_t,Time> originalTimes;
-            double readMs=0;
-        };
-        const auto readImages=[&](size_t p) {
-            const auto started=std::chrono::steady_clock::now();
-            DecodedImages decoded;
-            for(const auto record:packets_[p].records) {
-                if(stop_) break;
-                auto image=binary_.readImage(record); const auto camera=parameters_.nCameraSystem.cameraGeometry(image.camera);
-                if(image.image.cols!=int(camera->imageWidth()) || image.image.rows!=int(camera->imageHeight()))
-                    throw std::runtime_error("Image dimensions differ from calibration: "+image.topic);
-                decoded.images.emplace(image.camera,std::move(image.image));
-                decoded.originalTimes.emplace(image.camera,projectTime(image.timestampNs));
-            }
-            decoded.readMs=milliseconds(started);
-            return decoded;
-        };
-        // One packet of look-ahead overlaps image decode with queue backpressure.
-        // The future joins its reader on error/stop before the binary is closed.
-        // 只预取下一组，限制解码内存并把 I/O 与估计器反压重叠。
-        // image_read_ms 是预取任务自身耗时，image_wait_ms 是本轮等待剩余部分，不能相加解释总 I/O。
-        auto nextImages=std::async(std::launch::async,readImages,first_);
+        // Separate sequential camera lanes allow parallel stereo decode.
+        // Limit look-ahead to four frames and budget 32 MiB across cameras
+        // assuming four bytes per pixel (at least one complete bundle).
+        using CameraQueue=OrderedPrefetch<ImageSample>;
+        std::vector<std::unique_ptr<CameraQueue>> cameras;
+        const size_t count=binary_.cameraCount();
+        for(size_t c=0;c<count;++c) {
+            const auto model=parameters_.nCameraSystem.cameraGeometry(c);
+            const size_t bytes=4*size_t(model->imageWidth())*size_t(model->imageHeight());
+            const size_t depth=std::clamp<size_t>((32u<<20)/count/std::max<size_t>(1,bytes),1,4);
+            cameras.emplace_back(std::make_unique<CameraQueue>(first_,end_,depth,[this,c,model](size_t p) {
+                auto image=binary_.readImage(packets_[p].records.at(c));
+                if(image.camera!=c || image.image.cols!=int(model->imageWidth()) || image.image.rows!=int(model->imageHeight()))
+                    throw std::runtime_error("Camera or image dimensions differ from calibration: "+image.topic);
+                return image;
+            }));
+        }
         for(size_t p=first_;p<end_ && !stop_;++p) {
             const auto packetStarted=std::chrono::steady_clock::now();
-            lidarReadMs=0; double imuReadMs=0,imuSubmitMs=0;
+            lidarReadMs=lidarWaitMs=imuWaitMs=lidarSubmitMs=0;
+            double imuReadMs=0,imuSubmitMs=0,imageReadMs=0;
             const auto& packet=packets_[p];
-            auto decoded=nextImages.get();
+            std::map<size_t,cv::Mat> images;
+            std::map<size_t,Time> originalTimes;
+            for(size_t c=0;c<count && !stop_;++c) {
+                auto item=cameras[c]->take(p);
+                imageReadMs=std::max(imageReadMs,item.readMs);
+                images.emplace(c,std::move(item.value.image));
+                originalTimes.emplace(c,projectTime(item.value.timestampNs));
+            }
             const double imageWaitMs=milliseconds(packetStarted);
             if(stop_) break;
-            if(p+1<end_) nextImages=std::async(std::launch::async,readImages,p+1);
-            const double imageReadMs=decoded.readMs;
             if(parameters_.mode==SlamMode::Lvio) {
                 const auto reference=int64_t(corrected(packet).toNSec())-lidarOffsetNs;
                 // A scan can cover this epoch even when its last point is later.
@@ -210,13 +233,14 @@ void HiltiDatasetReader::processing() {
                 while(!stop_ && lidarCursor<lidar.size() && (lidarCursor==0 || records[lidar[lidarCursor-1]].sensorNs<reference)
                     && records[lidar[lidarCursor]].sensorNs<=reference+150000000) emitLidar();
             }
+            if(stop_) break;
             const auto submitStarted=std::chrono::steady_clock::now();
             // Submit the image before its future IMU support. With bounded input
             // queues the control thread must be able to consume this interval.
-            if(decoded.images.size()!=binary_.cameraCount() || decoded.originalTimes.size()!=binary_.cameraCount()) throw std::runtime_error("Incomplete configured-camera bundle");
+            if(images.size()!=binary_.cameraCount() || originalTimes.size()!=binary_.cameraCount()) throw std::runtime_error("Incomplete configured-camera bundle");
             // 先送当前图像 epoch，再供应其所需未来 IMU，控制线程才有机会消费有界队列。
             // 反过来一次塞满 IMU 并等待，会与尚无图像可处理的控制线程形成阻塞环。
-            if(!imagesCallback_(projectTime(packet.timestampNs),decoded.images,decoded.originalTimes)) {
+            if(!imagesCallback_(projectTime(packet.timestampNs),images,originalTimes)) {
                 if(stop_) break;
                 throw std::runtime_error("Estimator rejected image input");
             }
@@ -233,10 +257,12 @@ void HiltiDatasetReader::processing() {
             if(!stop_) {
                 ++stats_.imagePackets; stats_.imageObservations+=packet.records.size(); ++delivered_;
                 const double ioMs=imageReadMs+imuReadMs+lidarReadMs;
-                if(VLOG_IS_ON(1) || stats_.imagePackets==1 || stats_.imagePackets%30==0 || ioMs>200 || imageSubmitMs+imuSubmitMs>200)
+                if(VLOG_IS_ON(1) || stats_.imagePackets==1 || stats_.imagePackets%30==0 || ioMs>200 || imageWaitMs+imuWaitMs+lidarWaitMs>40 || imageSubmitMs+imuSubmitMs+lidarSubmitMs>200)
                     LOG(INFO)<<"[Timing][Input] epoch="<<stats_.imagePackets<<" image_read_ms="<<imageReadMs
                         <<" image_wait_ms="<<imageWaitMs<<" imu_read_ms="<<imuReadMs<<" lidar_read_ms="<<lidarReadMs
-                        <<" submit_block_ms="<<imageSubmitMs+imuSubmitMs<<" total_ms="<<milliseconds(packetStarted)
+                        <<" imu_wait_ms="<<imuWaitMs<<" lidar_wait_ms="<<lidarWaitMs
+                        <<" prefetch_wait_ms="<<imageWaitMs+imuWaitMs+lidarWaitMs
+                        <<" submit_block_ms="<<imageSubmitMs+imuSubmitMs+lidarSubmitMs<<" total_ms="<<milliseconds(packetStarted)
                         <<" lidar_decode="<<options_.decodeLidarPoints;
                 VLOG(2) << "[Dataset] epoch=" << stats_.imagePackets << " image_t_ns=" << packet.timestampNs
                     << " cameras=" << packet.records.size() << " bundle_span_ns=" << packet.lastImageNs-packet.firstImageNs

@@ -64,6 +64,8 @@ public:
         Eigen::MatrixXd& solution, std::string& error) const;
 private:
     friend class BackendOptimizer;
+    bool linearizeValidated(BackendGraph&, const std::vector<FactorId>&, bool includePrior, bool applyLoss,
+        LinearizedSystem&, std::string&) const;
     BackendOptions options_;
     // Lives across per-frame optimization threads and transactional copies.
     std::shared_ptr<::ceres::Context> context_;

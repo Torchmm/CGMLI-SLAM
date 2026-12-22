@@ -2,6 +2,7 @@
 // Link reader sources, project camera/time support, yaml-cpp, Eigen and OpenCV.
 #include <offline/HiltiBinReader.hpp>
 #include <offline/HiltiDatasetReader.hpp>
+#include <offline/OrderedPrefetch.hpp>
 #include <cameras/PinholeCamera.hpp>
 #include <cameras/NoDistortion.hpp>
 #include <yaml-cpp/yaml.h>
@@ -212,6 +213,61 @@ void streamingCallbacks(const std::filesystem::path& directory) {
     gap.setLidarCallback([](const LidarScan&){return true;});
     gap.startStreaming(); waitForReader(gap); rejects([&]{gap.rethrowIfFailed();});
 }
+void orderedPrefetch() {
+    // The first two values must arrive before the worker error, even if it
+    // occurred while the consumer was blocked. Destruction joins a full queue.
+    std::promise<void> reached;
+    auto ready=reached.get_future();
+    OrderedPrefetch<int> input(5,15,3,[&](size_t i) {
+        if(i==7) { reached.set_value(); throw std::runtime_error("read failed"); }
+        return int(i);
+    });
+    require(ready.wait_for(std::chrono::seconds(5))==std::future_status::ready,"reader did not run ahead");
+    require(input.take(5).value==5 && input.take(6).value==6,"prefetch delivery order");
+    rejects([&]{input.take(7);});
+    std::promise<void> full;
+    auto written=full.get_future();
+    std::atomic<int> calls{0};
+    {
+        OrderedPrefetch<int> early(0,1000,2,[&](size_t i) {
+            if(++calls==2) full.set_value();
+            return int(i);
+        });
+        require(written.wait_for(std::chrono::seconds(5))==std::future_status::ready,"queue fill");
+    }
+    require(calls==2,"read-ahead must be bounded even when the consumer stops");
+}
+void orderedSensorStreams(const std::filesystem::path& path) {
+    std::vector<std::array<int64_t,4>> bundles;
+    for(int i=0;i<12;++i) {
+        const auto t=epoch+i*5000000LL;
+        bundles.push_back({t,t+100000,t+200000,t+300000});
+    }
+    write(path,fixture(false,false,bundles));
+    for(auto mode:{cgmli::SlamMode::Lvio,cgmli::SlamMode::Lio}) {
+        auto parameters=readerParameters();
+        parameters.mode=mode;
+        parameters.lidar.emplace();
+        parameters.lidar->td_lidar_s=0.;
+        HiltiReaderOptions options; options.bundleToleranceNs=1000000;
+        HiltiDatasetReader reader(path,parameters,options);
+        std::string events;
+        size_t packet=0;
+        reader.setLidarCallback([&](const LidarScan& scan) {
+            events+='L'; return scan.timestampNs==epoch && scan.points.size()==2;
+        });
+        reader.setImagesCallback([&](const cgmli::Time& time,const auto& frames,const auto& original) {
+            events+='C';
+            require(frames.size()==4 && time.toNSec()==uint64_t(bundles.at(packet)[0]+150000),"image sequence");
+            for(size_t c=0;c<4;++c) require(original.at(c).toNSec()==uint64_t(bundles.at(packet)[c]),"camera order");
+            ++packet; return true;
+        });
+        reader.setImuCallback([&](const auto&,const auto&,const auto&){events+='I';return true;});
+        reader.startStreaming(); waitForReader(reader); reader.rethrowIfFailed();
+        require(reader.completion()==1. && events==(mode==cgmli::SlamMode::Lio?"LII":"LCII"+std::string(11,'C')),
+            "prefetch must preserve scan, image and IMU callback order through queue wraparound");
+    }
+}
 void stopBlockedCallback(const std::filesystem::path& directory) {
     HiltiDatasetReader reader(directory,readerParameters());
     std::mutex mutex; std::condition_variable changed; bool entered=false,released=false;
@@ -291,10 +347,28 @@ int main() {
             rejects([&]{makeImagePackets(reader,-1);});
         }
         meanTimeBundles(path);
+        orderedSensorStreams(path);
         write(path,fixture(false,true));
         { HiltiBinReader reader(path); require(reader.readLidar(reader.lidar()[0]).points[1].ring==128,"Big-endian cloud failed"); }
         const auto directory=root/"per_topic"; splitFixture(directory,fixture(false,true));
-        streamingCallbacks(directory); stopBlockedCallback(directory);
+        orderedPrefetch(); streamingCallbacks(directory); stopBlockedCallback(directory);
+        // Force the first consumed IMU payload across a 128 KiB page. The
+        // fixture records IMU in reverse time order, so the next read seeks.
+        {
+            auto bytes=fixture();
+            for(size_t i=12;i<bytes.size();) {
+                const auto meta=size_t(little(bytes,i+4,4));
+                if(little(bytes,i,4)==4 && little(bytes,i+8,8)==uint64_t(epoch-500000000)) {
+                    const size_t padded=(128u<<10)-32-16;
+                    bytes.insert(bytes.begin()+i+32+meta,padded-meta,' ');
+                    put(bytes,i+4,uint32_t(padded));
+                    break;
+                }
+                i+=32+meta+size_t(little(bytes,i+24,8));
+            }
+            splitFixture(root/"pages",bytes);
+            streamingCallbacks(root/"pages");
+        }
         {
             HiltiBinReader reader(directory);
             require(reader.records().size()==7 && reader.readImu(reader.imu()[0]).timestampNs==epoch-500000000,"Cross-file indexing/order failed");

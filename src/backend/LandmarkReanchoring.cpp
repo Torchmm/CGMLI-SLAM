@@ -154,6 +154,20 @@ bool checkReanchorInformation(const WindowLandmark& oldLandmark,const WindowObse
                 /std::max(1.0,transportedH.block(oi,oj,si,sj).norm()));
         }
     }
+    // A strong image term can mask a corrupted prior even inside the
+    // same block. Independently audit the historical quadratic when the
+    // caller supplies a replacement prior. Keep the full-system test above.
+    if(before.prior!=after.prior) {
+        LinearizedSystem previous,current;
+        if(!marginalizer.linearize(oldGraph,{},true,true,previous,error) ||
+           !marginalizer.linearize(newGraph,{},true,true,current,error)) return false;
+        Eigen::MatrixXd H0,H1; Eigen::VectorXd b0,b1;
+        embed(previous,H0,b0); embed(current,H1,b1);
+        H0=(report.oldFromNew.transpose()*H0*report.oldFromNew).eval();
+        b0=(report.oldFromNew.transpose()*b0).eval();
+        report.informationError=std::max(report.informationError,(H0-H1).norm()/std::max(1.,H0.norm()));
+        report.gradientError=std::max(report.gradientError,(b0-b1).norm()/std::max(1.,b0.norm()));
+    }
     report.equivalent=report.oldFromNew.allFinite() && std::abs(report.oldFromNew(depthColumn,depthColumn))>1e-10
         && report.pointError<=1e-8 && report.pointDerivativeError<=1e-6
         && report.informationError<=1e-6 && report.gradientError<=1e-6;

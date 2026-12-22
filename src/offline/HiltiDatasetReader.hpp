@@ -26,7 +26,8 @@ struct HiltiReaderStatistics {
 };
 
 // Dataset producer, following the callback-based synchronous OKVIS app pattern.
-// Only this worker reads binary payloads. The application owns processFrame,
+// Bounded workers read payloads. One delivery thread orders all callbacks.
+// The application owns processFrame,
 // display, estimator shutdown and output; the reader never calls the estimator.
 class HiltiDatasetReader {
 public:

@@ -9,8 +9,10 @@
 #include "BackendOptimizer.hpp"
 #include "SlidingWindowManager.hpp"
 #include <atomic>
+#include <future>
 
 namespace cgmli {
+    class ViSlamBackend;
     namespace backend {
         /// Application-provided evidence required before emitting a marginalized map candidate.
         /// Defaults deny publication. A true result authorizes a candidate, not map mutation;
@@ -44,7 +46,7 @@ namespace cgmli {
             /// Persistent global S2 state; owned by no epoch and retained by Schur.
             bool initializeGravityDirection(const Eigen::Vector3d& direction,double sigmaRad,std::string& error);
             /// Forward staging operations without implicitly solving or publishing predictions.
-            bool append(const StateEstimate& prediction, std::string& error) { return window_.append(prediction, error); }
+            bool append(const StateEstimate& prediction, std::string& error) { return mutableWindow().append(prediction, error); }
             bool append(const StateEstimate& prediction, const MultiFrame& frame, const ImuMeasurementDeque& imu, std::string& error);
             /// Atomically reseed the newest unpublished pose and reject its live
             /// observations after geometric consensus. Does not solve or publish.
@@ -61,29 +63,38 @@ namespace cgmli {
             bool applyFrontendBatch(StateId id,const VisualUpdateBatch& batch,
                 const std::optional<kinematics::Transformation>& T_WB,SensorHealth visual,
                 bool keyframe,std::string& error);
-            bool attachFrame(const MultiFrame& frame, std::string& error) { return window_.attachFrame(frame, error); }
-            bool attachImu(StateId id, const ImuMeasurementDeque& imu, std::string& error) { return window_.attachImu(id, imu, error); }
+            bool attachFrame(const MultiFrame& frame, std::string& error) { return mutableWindow().attachFrame(frame, error); }
+            bool attachImu(StateId id, const ImuMeasurementDeque& imu, std::string& error) { return mutableWindow().attachImu(id, imu, error); }
             bool addLandmark(LandmarkId id, const KeypointIdentifier& anchor, std::optional<double> rho,
                 std::string& error, const ObservationOptions& options = {}) {
-                return window_.addLandmark(id, anchor, rho, error, options);
+                return mutableWindow().addLandmark(id, anchor, rho, error, options);
             }
-            bool initializeLandmark(LandmarkId id, double rho, std::string& error) { return window_.initializeLandmark(id, rho, error); }
-            bool applyVisualUpdates(const VisualUpdateBatch& batch, std::string& error) { return window_.applyVisualUpdates(batch, error); }
+            bool initializeLandmark(LandmarkId id, double rho, std::string& error) { return mutableWindow().initializeLandmark(id, rho, error); }
+            bool applyVisualUpdates(const VisualUpdateBatch& batch, std::string& error) { return mutableWindow().applyVisualUpdates(batch, error); }
             bool addObservation(LandmarkId id, const KeypointIdentifier& key, std::string& error,
                 const ObservationOptions& options = {}) {
-                return window_.addObservation(id, key, error, options);
+                return mutableWindow().addObservation(id, key, error, options);
             }
-            bool removeObservation(const KeypointIdentifier& key, std::string& error) { return window_.removeObservation(key, error); }
-            bool retireLandmark(LandmarkId id, std::string& error) { return window_.retireLandmark(id, error); }
-            bool setLandmarkQuality(LandmarkId id, double quality, int classification) { return window_.setLandmarkQuality(id, quality, classification); }
-            bool addParameter(ParameterBlock block, std::string& error) { return window_.addParameter(std::move(block), error); }
+            bool removeObservation(const KeypointIdentifier& key, std::string& error) { return mutableWindow().removeObservation(key, error); }
+            bool retireLandmark(LandmarkId id, std::string& error) { return mutableWindow().retireLandmark(id, error); }
+            bool setLandmarkQuality(LandmarkId id, double quality, int classification) { return mutableWindow().setLandmarkQuality(id, quality, classification); }
+            bool addParameter(ParameterBlock block, std::string& error) { return mutableWindow().addParameter(std::move(block), error); }
             bool configureParameter(BlockKey key, bool constant, const Eigen::VectorXd& lower,
                 const Eigen::VectorXd& upper, std::string& error) {
-                return window_.configureParameter(key, constant, lower, upper, error);
+                return mutableWindow().configureParameter(key, constant, lower, upper, error);
             }
-            FactorSubmission addFactor(FactorRecord factor) { return window_.addFactor(std::move(factor)); }
-            bool rejectFactor(FactorId id, const std::string& reason) { return window_.rejectFactor(id, reason); }
-            bool setHealth(StateId id, SensorHealth v, SensorHealth l) { return window_.setHealth(id, v, l); }
+            FactorSubmission addFactor(FactorRecord factor) {
+                if(factor.kind==FactorKind::Visual) checkedBefore_=0;
+                return window_.addFactor(std::move(factor));
+            }
+            bool rejectFactor(FactorId id, const std::string& reason) { return mutableWindow().rejectFactor(id, reason); }
+            bool setHealth(StateId id, SensorHealth v, SensorHealth l) {
+                const auto it=window_.epochs().find(id);
+                if(it!=window_.epochs().end() &&
+                   ((v==SensorHealth::Invalid && it->second.visual!=v) ||
+                    (l==SensorHealth::Invalid && it->second.lidar!=l))) checkedBefore_=0;
+                return window_.setHealth(id, v, l);
+            }
             bool setKeyframe(StateId id, bool value) { return window_.setKeyframe(id, value); }
             // Atomic solve + marginalization + snapshot publication; on failure retain inserted measurements for retry.
             // nullopt chooses from the penultimate keyframe flag. Empty calibration freezes
@@ -102,12 +113,25 @@ namespace cgmli {
                 return std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
             }
         private:
+            friend class ::cgmli::ViSlamBackend;
+            friend struct WindowTransactionRegression;
+            // Only a disposable pipeline candidate may bypass the local copy.
+            bool applyFrontendBatchImpl(StateId,const VisualUpdateBatch&,
+                const std::optional<kinematics::Transformation>&,SensorHealth,bool,std::string&,bool disposable);
             std::shared_ptr<const BackendSnapshot> makeSnapshot(uint64_t revision) const;
+            // A single-use prefix validated by the private frontend batch.
+            // Appending nonvisual factors preserves old dependencies. All
+            // edits to observations, parameters or factor bindings revoke it.
+            FactorId checkedBefore_=0;
+            SlidingWindowManager& mutableWindow() { checkedBefore_=0; return window_; }
             BackendOptions options_;
             SlidingWindowManager window_;
             BackendOptimizer optimizer_;
             uint64_t revision_ = 0;
             std::shared_ptr<const BackendSnapshot> snapshot_;
+            // At most one previous rollback image may be retiring. Copies
+            // share the completion token, never the mutable rollback image.
+            std::shared_future<void> checkpointRetirement_;
         };
     }
 }

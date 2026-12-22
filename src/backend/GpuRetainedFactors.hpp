@@ -39,7 +39,18 @@ struct GpuPriorFactor {
     int firstBlock=0,blockCount=0,firstRow=0,rows=0,columns=0;
     int matrix=0,residual=0,chartOffset=0;
 };
+// Fixed calibration/gravity point-to-plane rows. normal includes whitening,
+// point subtracts the reference bias, constant includes deskew gravity.
+struct GpuPlane {
+    double normal[3],point[3],bias[18],dt,constant,huber;
+};
+struct GpuPlaneTile {
+    int pose,speed,poseColumn,speedColumn,first,count;
+};
 struct GpuRetainedFactors {
+    std::vector<GpuPlane> planes;
+    std::vector<GpuPlaneTile> tiles;
+    int clockColumn=-1;
     std::vector<GpuImuFactor> imu;
     std::vector<GpuPriorFactor> priors;
     std::vector<GpuPriorBlock> priorBlocks;

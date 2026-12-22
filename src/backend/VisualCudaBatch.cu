@@ -5,6 +5,7 @@
  * 主机读取、错误标志和维度检查是求解事务边界的一部分；失败由上层处理，设备候选不能直接等同于已接受后端状态。
  */
 #include "VisualSphereBatchMath.hpp"
+#include "MixedSchur.hpp"
 #include "GpuRetainedFactorMath.hpp"
 #include <common/CudaArray.hpp>
 #include <cusolverDn.h>
@@ -14,6 +15,15 @@
 
 namespace cgmli::backend::detail {
 namespace {
+// The next frame needs the previous accepted state. Give queued Schur
+// kernels priority over independent ORB work, without a device-wide fence.
+// On devices with just one priority this is a normal nonblocking stream.
+cudaError_t createSolverStream(cudaStream_t* stream) {
+    int low=0,high=0;
+    const auto status=cudaDeviceGetStreamPriorityRange(&low,&high);
+    if(status!=cudaSuccess) return status;
+    return cudaStreamCreateWithPriority(stream,cudaStreamNonBlocking,high);
+}
 __global__ void evaluateVisual(const VisualBatchInput* inputs,int count,const double* values,
     VisualBatchResidual* residuals,double* jacobians) {
     const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
@@ -111,6 +121,39 @@ __global__ void accumulateVisualPairs(const int* rows,const int* columns,const d
     }
 }
 
+// One warp per measurement, using the same column layout as the full normal.
+__global__ void refreshVisualGradient(const int* rows,const int* columns,const double* tangent,
+    double* white,const VisualBatchResidual* residuals,const DirectVisualLayout* layout,
+    int count,double* gradient) {
+    const int factor=int(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(factor>=count) return;
+    const int row=2*factor,begin=rows[row],width=rows[row+1]-begin;
+    const auto& r=residuals[factor];
+    const double x=r.value[0],y=r.value[1];
+    const double weight=sphere_batch::gradientScale(layout[factor].huberScale,
+        white[row]*white[row]+white[row+1]*white[row+1],x*x+y*y);
+    // Keep the residual-norm diagnostic in readNormal at the new point.
+    __syncwarp();
+    if(threadIdx.x%32==0) {
+        const double scale=layout[factor].huberScale;
+        const double w=scale>0 && x*x+y*y>scale*scale?sqrt(scale/sqrt(x*x+y*y)):1.;
+        white[row]=w*x;
+        white[row+1]=w*y;
+    }
+    for(int j=int(threadIdx.x)%32;j<width;j+=32) {
+        const int k=begin+j;
+        atomicAdd(gradient+columns[k],weight*(tangent[k]*x+tangent[k+width]*y));
+    }
+}
+
+__global__ void refreshRetainedGradient(const double* J,const double* r,int rows,int n,double* gradient) {
+    const int col=int(blockIdx.x*blockDim.x+threadIdx.x);
+    if(col>=n) return;
+    double g=0;
+    for(int k=0;k<rows;++k) g+=J[k*n+col]*r[k];
+    gradient[col]+=g;
+}
+
 __global__ void reduceSchur(const double* pose,const double* cross,const double* diagonal,const double* g,
     int nr,int ne,double* outputH,double* outputG) {
     const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
@@ -151,6 +194,23 @@ __global__ void visualCost(const VisualBatchResidual* residuals,const DirectVisu
     sumBlock(contribution,cost);
 }
 
+// One contiguous transfer for mixed host solves. Chord updates need only
+// the prefix (cost, validity, gradient). Never copy an nr*ne dense cross block.
+__global__ void packMixed(const double* metric,const int* invalid,const double* gradient,
+    const double* pose,const double* diag,const double* cross,const int* offsets,const int* support,
+    int nr,int ne,bool fresh,double* packed) {
+    const int i=int(blockIdx.x*blockDim.x+threadIdx.x),n=nr+ne;
+    if(i==0) { packed[0]=metric[0]; packed[1]=double(invalid[0]); }
+    if(i<n) packed[2+i]=gradient[i];
+    if(!fresh) return;
+    double* h=packed+2+n;
+    if(i<nr*nr) h[i]=pose[i];
+    if(i<ne) h[nr*nr+i]=diag[i];
+    const int point=i/32;
+    if(point<ne) for(int j=offsets[point]+i%32;j<offsets[point+1];j+=32)
+        h[nr*nr+ne+j]=cross[point*nr+support[j]];
+}
+
 __global__ void initializeReduced(const double* pose,const double* gradient,int n,double* out) {
     const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
     if(i<n*n) out[i]=pose[i];
@@ -176,10 +236,32 @@ __global__ void subtractPointSchur(const double* cross,const double* diagonal,co
     }
 }
 
+// A chord reuses the damped factor in reduced[0..n*n). Only the RHS changes.
+__global__ void chordRhs(const double* cross,const double* diagonal,const double* g,
+    const int* offsets,const int* support,int n,double lambda,double* rhs) {
+    const int p=int(blockIdx.x),i=offsets[p]+int(threadIdx.x);
+    const double v=g[n+p]/dampedPoint(diagonal[p],lambda);
+    for(int k=i;k<offsets[p+1];k+=int(blockDim.x)) {
+        const int col=support[k];
+        atomicAdd(rhs+col,-cross[p*n+col]*v);
+    }
+}
+
+struct TrialStatus {
+    double cost,prediction,trial,maximum,clock;
+    int failed,invalid;
+};
+__global__ void gatherTrial(const double* metrics,const int* invalid,const int* info,
+    const double* step,int clockColumn,TrialStatus* status) {
+    *status={metrics[0],metrics[1],metrics[2],metrics[3],clockColumn<0?0.:step[clockColumn],
+        invalid[0] || info[0] || info[1],invalid[1]};
+}
+
 __global__ void prepareStateSolve(const double* retainedH,const double* retainedG,int n,double lambda,
-    double* reduced,double* delta) {
+    double* reduced,double* delta,bool rhsOnly) {
     const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
     if(i<n*n) {
+        if(rhsOnly) return;
         reduced[i]+=retainedH[i];
         if(i%(n+1)==0) reduced[i]+=lambda*fmax(reduced[n*(n+1)+i/(n+1)]+retainedH[i],1e-6);
     } else if(i<n*(n+1)) {
@@ -282,6 +364,72 @@ __global__ void evaluatePriorRows(const GpuPriorFactor* factors,const GpuPriorBl
             }
         }
     }
+}
+
+// One tile contains up to 32 returns from a single anchor. Each of the
+// 120 upper-triangle entries is reduced locally before one global add.
+// Trial evaluation keeps the previous J and saves rho'(r^2)*r for a chord.
+template<bool Derivatives>
+__global__ void planeRows(const GpuPlaneTile* tiles,const GpuPlane* planes,const double* values,
+    int n,double* J,double* weighted,double* norm,double* H,double* g,double* cost,int* invalid) {
+    using V=retained_math::V3;
+    const auto& tile=tiles[blockIdx.x];
+    const int t=int(threadIdx.x);
+    __shared__ double panel[17][33];
+    double contribution=0;
+    if(t<tile.count) {
+        const int id=tile.first+t;
+        const auto& p=planes[id];
+        const double* x=values+tile.pose;
+        const double* v=values+tile.speed;
+        const Eigen::Map<const Eigen::Quaterniond> q(x+3);
+        const Eigen::Map<const V> normal(p.normal);
+        const Eigen::Map<const Eigen::Matrix<double,3,6>> bias(p.bias);
+        const V body=Eigen::Map<const V>(p.point)+bias*Eigen::Map<const Eigen::Matrix<double,6,1>>(v+3);
+        const V point=q*body+Eigen::Map<const V>(x);
+        const double r=normal.dot(point+p.dt*Eigen::Map<const V>(v))+p.constant;
+        const bool robust=p.huber>0 && fabs(r)>p.huber;
+        const double w=robust?p.huber/fabs(r):1.;
+        contribution=robust?p.huber*(fabs(r)-.5*p.huber):.5*r*r;
+        if(!isfinite(contribution)) atomicExch(invalid,1);
+        weighted[id]=w*r;
+        norm[id]=sqrt(w)*r;
+        if(Derivatives) {
+            const V rotation=point.cross(normal),local=q.conjugate()*normal;
+            for(int k=0;k<3;++k) {
+                panel[k][t]=normal[k];
+                panel[k+3][t]=rotation[k];
+                panel[k+6][t]=p.dt*normal[k];
+            }
+            for(int k=0;k<6;++k) panel[k+9][t]=bias.col(k).dot(local);
+            for(int k=0;k<15;++k) J[id*15+k]=panel[k][t];
+            panel[15][t]=w; panel[16][t]=w*r;
+        }
+    }
+    sumBlock(contribution,cost);
+    if(!Derivatives) return;
+    if(t<15) {
+        double sum=0;
+        for(int k=0;k<tile.count;++k) sum+=panel[t][k]*panel[16][k];
+        atomicAdd(g+(t<6?tile.poseColumn+t:tile.speedColumn+t-6),sum);
+    }
+    if(t<120) {
+        const int j=int((sqrt(8.*t+1.)-1.)*.5),i=t-j*(j+1)/2;
+        double sum=0;
+        for(int k=0;k<tile.count;++k) sum+=panel[i][k]*panel[j][k]*panel[15][k];
+        const int a=i<6?tile.poseColumn+i:tile.speedColumn+i-6;
+        const int b=j<6?tile.poseColumn+j:tile.speedColumn+j-6;
+        atomicAdd(H+min(a,b)*n+max(a,b),sum);
+    }
+}
+
+__global__ void planeGradient(const GpuPlaneTile* tiles,const double* J,const double* weighted,double* gradient) {
+    const auto& tile=tiles[blockIdx.x];
+    const int i=int(threadIdx.x);
+    if(i>=15) return;
+    double g=0;
+    for(int k=tile.first;k<tile.first+tile.count;++k) g+=J[k*15+i]*weighted[k];
+    atomicAdd(gradient+(i<6?tile.poseColumn+i:tile.speedColumn+i-6),g);
 }
 
 __global__ void retainedCost(const double* residual,int rows,double* cost,int* invalid) {
@@ -387,6 +535,13 @@ struct VisualCudaBatch::Impl {
     cuda::Array<int> rows,columns,offsets,support,invalid;
     cuda::Array<double> lifts,tangent,whiteResiduals,pose,cross,diagonal,gradient,reduced,metric;
     cuda::Array<double> retainedH,retainedG,lower,upper,step,solverWork;
+    cuda::Array<GpuPlane> planes;
+    cuda::Array<GpuPlane,true> hostPlanes;
+    cuda::Array<GpuPlaneTile> tiles;
+    cuda::Array<GpuPlaneTile,true> hostTiles;
+    cuda::Array<double> planeJ,planeWeighted,planeNorm;
+    int tileCount=0,planeCount=0,clockColumn=-1;
+    double factoredLambda=0;
     cuda::Array<GpuImuFactor> imuFactors;
     cuda::Array<GpuPriorFactor> priorFactors;
     cuda::Array<GpuPriorBlock> priorBlocks;
@@ -397,17 +552,25 @@ struct VisualCudaBatch::Impl {
     cuda::Array<double,true> hostPriorData;
     cuda::Array<GpuVariable> variables;
     cuda::Array<GpuVariable,true> hostVariables;
-    cuda::Array<double> candidate,absoluteLower,absoluteUpper;
+    cuda::Array<double> candidate,correction,absoluteLower,absoluteUpper;
+    bool paired=false;
+    bool launchGradient(const double* values);
     cuda::Array<int> solverInfo;
+    cuda::Array<TrialStatus> status;
+    cuda::Array<TrialStatus,true> hostStatus;
     cuda::Array<VisualBatchInput,true> hostInputs;
     cuda::Array<DirectVisualLayout,true> hostLayout;
     cuda::Array<int,true> hostRows,hostColumns,hostOffsets,hostSupport;
     cuda::Array<double,true> hostLifts,hostRetainedH,hostRetainedG,hostLower,hostUpper,hostStep,hostMetrics;
     cuda::Array<int,true> hostInvalid;
+    MixedSchur mixed;
+    cuda::Array<double> packed;
+    cuda::Array<double,true> hostPacked;
+    bool packedQueued=false,packedCurrent=false,packedCurvature=false;
     int retained=0,eliminated=0,visualRows=0,solverWorkSize=0,solverDimension=0;
     int imuCount=0,priorCount=0,priorBlockCount=0,retainedRows=0,residentCount=0;
     std::size_t parameterSize=0;
-    bool pending=false;
+    bool pending=false,trialReady=false,chordModel=false;
     bool finishPending() {
         if(!pending) return true;
         pending=false;
@@ -416,7 +579,7 @@ struct VisualCudaBatch::Impl {
     bool evaluateRetained(const double* values,bool derivatives,int metricIndex,int invalidIndex);
     bool launchVisualLinearization();
     bool launchTrial(const double* values,int metricIndex);
-    Impl() { cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking); }
+    Impl() { createSolverStream(&stream); }
     ~Impl() {
         if(stream) {
             cudaStreamSynchronize(stream);
@@ -485,7 +648,8 @@ bool VisualCudaBatch::linearizeSchur(const std::vector<VisualBatchInput>& factor
     // 拓扑缓存是一次工作区布局约定；换因子集/参数列时必须重建。
     // pointColumns 去重后用于深度 Schur 的稀疏交叉更新，避免每个点扫描全部 retained 列。
     if(newTopology) {
-        s.residentCount=0;
+        s.residentCount=s.tileCount=s.planeCount=0;
+        s.clockColumn=-1;
         rows.push_back(0); offsets.push_back(0);
         std::vector<std::vector<int>> pointColumns(ne);
         std::vector<int> factorColumns;
@@ -552,6 +716,9 @@ bool VisualCudaBatch::linearizeSchur(const std::vector<VisualBatchInput>& factor
 // 设备流水线：清零累加器→球面环境导数→局部 lift/鲁棒化→H/g 归并→原始代价与非法值检查。
 // 这些累加器属于当前线性化点，LM 改阻尼可复用，接受新点后需重新线性化。
 bool VisualCudaBatch::Impl::launchVisualLinearization() {
+    trialReady=false;
+    chordModel=false; paired=false; factoredLambda=0;
+    packedQueued=packedCurrent=packedCurvature=false;
     const auto zero=[&](auto& buffer,std::size_t size) {
         return !size || cudaMemsetAsync(buffer.data(),0,size*sizeof(*buffer.data()),stream)==cudaSuccess;
     };
@@ -569,29 +736,91 @@ bool VisualCudaBatch::Impl::launchVisualLinearization() {
 }
 
 // 在设备视觉正规方程与可选主机 retained 因子 H/g 汇合后，按阻尼构造 Schur 系统并回代深度。
+bool VisualCudaBatch::prepareMixedSolve() {
+    auto& s=*impl_;
+    const int nr=s.retained,ne=s.eliminated,n=nr+ne;
+    if(s.residentCount || nr>192 || s.packedQueued || s.packedCurrent) return true;
+    if(nr<=0 || !s.hostOffsets.data()) return false;
+    const bool fresh=!s.packedCurvature;
+    const int count=2+n+(fresh?nr*nr+ne+s.hostOffsets.data()[ne]:0);
+    int capacity=1;
+    while(capacity<count) capacity*=2;
+    if(!s.packed.reserve(capacity) || !s.hostPacked.reserve(capacity) || !s.hostStep.reserve(n)) return false;
+    const int threads=fresh?std::max(n,std::max(nr*nr,32*ne)):n;
+    s.pending=true;
+    packMixed<<<(threads+127)/128,128,0,s.stream>>>(s.metric.data(),s.invalid.data(),s.gradient.data(),
+        s.pose.data(),s.diagonal.data(),s.cross.data(),s.offsets.data(),s.support.data(),nr,ne,fresh,s.packed.data());
+    if(cudaGetLastError()!=cudaSuccess || cudaMemcpyAsync(s.hostPacked.data(),s.packed.data(),
+        count*sizeof(double),cudaMemcpyDeviceToHost,s.stream)!=cudaSuccess) {
+        s.finishPending(); return false;
+    }
+    s.packedQueued=true;
+    return true;
+}
+
 // 步长受参数界限制；是否接受由候选代价比较决定，此函数得到的步本身不提交后端图。
 bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const double* retainedG,
-    const std::vector<double>& lower,const std::vector<double>& upper,bool newPoint,VisualSchurStep& out) {
+    const std::vector<double>& lower,const std::vector<double>& upper,bool newPoint,VisualSchurStep& out,bool prepareChord) {
     out={};
     auto& s=*impl_;
+    s.trialReady=false;
     const int nr=s.retained,ne=s.eliminated,n=nr+ne,size=nr*(nr+2);
     if(nr<=0 || !std::isfinite(lambda) || lambda<=0 || lower.size()!=std::size_t(n) || upper.size()!=lower.size()) return false;
+    const auto readStatus=[&](int index) {
+        const auto& result=s.hostStatus.data()[index];
+        out.cost=result.cost; out.predictedReduction=result.prediction;
+        out.maxIncrement=result.maximum; out.trialCost=result.trial; out.clockIncrement=result.clock;
+        out.trialValid=!result.invalid && std::isfinite(out.trialCost);
+        return !result.failed;
+    };
+    if(s.paired) {
+        // A rejected first step invalidates the speculative gradient. The
+        // caller must rebuild at the unchanged accepted point before retry.
+        if(!s.chordModel || s.factoredLambda!=lambda || retainedH || retainedG) return false;
+        s.paired=false;
+        s.candidate.swap(s.correction);
+        out.reusedFactor=out.fromPair=true;
+        return readStatus(1);
+    }
     // A mixed window already needs its increments on the host. For small
     // separators, one packed download and a host LLT avoid a sequence of tiny
     // factorizations/triangular kernels. Resident windows stay on the device.
     const bool hostSolve=retainedH && !s.residentCount && nr<=192;
-    if(!hostSolve && !s.solver) {
+    if(hostSolve) {
+        if(!retainedG || !prepareMixedSolve()) return false;
+        if(s.packedQueued) {
+            s.packedQueued=false;
+            if(!s.finishPending()) return false;
+            s.packedCurrent=true;
+            out.hostDownloads=1;
+        }
+        const double* data=s.hostPacked.data();
+        if(!s.packedCurrent || data[1]!=0 || !std::isfinite(data[0])) return false;
+        const double* g=data+2;
+        const double* pose=g+n;
+        const double* diagonal=pose+nr*nr;
+        if(!s.mixed.solve(nr,ne,s.hostOffsets.data(),s.hostSupport.data(),pose,diagonal+ne,diagonal,g,
+            retainedH,retainedG,lambda,lower.data(),upper.data(),!s.packedCurvature,s.hostStep.data(),
+            out.predictedReduction,out.reusedFactor)) return false;
+        s.packedCurvature=true;
+        out.cost=data[0]; out.hostCholesky=true; out.increment=s.hostStep.data();
+        return true;
+    }
+    if(!s.solver) {
         if(cusolverDnCreate(&s.solver)!=CUSOLVER_STATUS_SUCCESS) return false;
         if(cusolverDnSetStream(s.solver,s.stream)!=CUSOLVER_STATUS_SUCCESS) {
             cusolverDnDestroy(s.solver); s.solver=nullptr; return false;
         }
     }
-    if(!hostSolve && s.solverDimension!=nr) {
+    if(s.solverDimension!=nr) {
         int work=0;
         if(cusolverDnDpotrf_bufferSize(s.solver,CUBLAS_FILL_MODE_LOWER,nr,s.reduced.data(),nr,&work)!=CUSOLVER_STATUS_SUCCESS ||
             work<1 || !s.solverWork.reserve(work)) return false;
         s.solverDimension=nr; s.solverWorkSize=work;
     }
+    const bool pair=prepareChord && s.residentCount && !s.chordModel && !retainedH && !retainedG;
+    if(s.residentCount && (!s.status.reserve(2) || !s.hostStatus.reserve(2) ||
+        (pair && !s.correction.reserve(s.parameterSize)))) return false;
     if(!s.retainedH.reserve(nr*nr) || !s.retainedG.reserve(nr) || !s.lower.reserve(n) || !s.upper.reserve(n) ||
         !s.step.reserve(n) || !s.solverInfo.reserve(2) || !s.hostRetainedH.reserve(nr*(nr+1)) ||
         !s.hostRetainedG.reserve(nr) || !s.hostLower.reserve(n) || !s.hostUpper.reserve(n) ||
@@ -608,64 +837,79 @@ bool VisualCudaBatch::solveOnline(double lambda,const double* retainedH,const do
         (!s.residentCount && (!upload(s.lower,s.hostLower,lower.data(),n) || !upload(s.upper,s.hostUpper,upper.data(),n))))) {
         s.finishPending(); return false;
     }
-    // 先复制 retained 视觉块，再逐点减去带阻尼的深度 Schur 项，最后加主机/设备保留因子和状态阻尼。
-    // 阻尼只属于当前 LM 步，不是边缘化先验里保留的永久信息。
-    initializeReduced<<<(size+127)/128,128,0,s.stream>>>(s.pose.data(),s.gradient.data(),nr,s.reduced.data());
-    if(ne) subtractPointSchur<<<ne,128,0,s.stream>>>(s.cross.data(),s.diagonal.data(),s.gradient.data(),
-        s.offsets.data(),s.support.data(),nr,lambda,s.reduced.data());
-    prepareStateSolve<<<(nr*(nr+1)+127)/128,128,0,s.stream>>>(s.retainedH.data(),s.retainedG.data(),nr,lambda,
-        s.reduced.data(),s.step.data());
-    if(cudaGetLastError()!=cudaSuccess) { s.finishPending(); return false; }
-    if(hostSolve) {
-        // Previous uploads from this pinned buffer precede the download on s.stream.
-        double* A=s.hostRetainedH.data();
-        double* rhs=A+nr*nr;
-        if(cudaMemcpyAsync(A,s.reduced.data(),nr*(nr+1)*sizeof(double),cudaMemcpyDeviceToHost,s.stream)!=cudaSuccess ||
-            cudaStreamSynchronize(s.stream)!=cudaSuccess || !solveSmallSchur(A,rhs,nr) ||
-            cudaMemcpyAsync(s.step.data(),rhs,nr*sizeof(double),cudaMemcpyHostToDevice,s.stream)!=cudaSuccess) {
-            s.finishPending(); return false;
-        }
-        out.hostCholesky=true;
-    // Row-major upper triangle is the column-major lower triangle expected by cuSOLVER.
-    } else if(
-        cusolverDnDpotrf(s.solver,CUBLAS_FILL_MODE_LOWER,nr,s.reduced.data(),nr,s.solverWork.data(),
-            s.solverWorkSize,s.solverInfo.data())!=CUSOLVER_STATUS_SUCCESS ||
-        cusolverDnDpotrs(s.solver,CUBLAS_FILL_MODE_LOWER,nr,1,s.reduced.data(),nr,s.step.data(),nr,
-            s.solverInfo.data()+1)!=CUSOLVER_STATUS_SUCCESS) { s.finishPending(); return false; }
-    if(cudaMemsetAsync(s.metric.data()+1,0,sizeof(double),s.stream)!=cudaSuccess) { s.finishPending(); return false; }
-    // 保留步求出后先施加边界，再用该实际步回代 rho 并计算预测下降量。
-    // 有界截断后的步与无界线性解可能不同，验收必须使用实际候选的代价和预测量。
-    clampStateStep<<<(nr+127)/128,128,0,s.stream>>>(s.step.data(),nr,s.lower.data(),s.upper.data());
-    statePrediction<<<(nr+127)/128,128,0,s.stream>>>(s.pose.data(),s.gradient.data(),s.retainedH.data(),
-        s.retainedG.data(),s.step.data(),nr,s.metric.data()+1);
-    if(ne) backSubstitute<<<(ne+127)/128,128,0,s.stream>>>(s.cross.data(),s.diagonal.data(),s.gradient.data(),
-        s.offsets.data(),s.support.data(),nr,ne,lambda,s.lower.data(),s.upper.data(),s.step.data(),s.metric.data()+1);
     const auto download=[&](auto* host,const auto* device,std::size_t count) {
         return cudaMemcpyAsync(host,device,count*sizeof(*device),cudaMemcpyDeviceToHost,s.stream)==cudaSuccess;
     };
-    bool ok=cudaGetLastError()==cudaSuccess;
-    // 常驻模式直接在设备复制当前参数为 candidate，按各自图表 Plus 写候选并评估真实联合代价。
-    // 仅返回标量指标和非法标志；acceptResident 才交换两缓冲区，避免每次试探下载完整状态。
-    if(ok && s.residentCount) {
+    const auto enqueue=[&](int index,bool reuse) {
+        // 先复制 retained 视觉块，再逐点减去带阻尼的深度 Schur 项，最后加主机/设备保留因子和状态阻尼。
+        // 阻尼只属于当前 LM 步，不是边缘化先验里保留的永久信息。
+        if(reuse) {
+            auto* rhs=s.reduced.data()+nr*nr;
+            if(cudaMemcpyAsync(rhs,s.gradient.data(),nr*sizeof(double),cudaMemcpyDeviceToDevice,s.stream)!=cudaSuccess) {
+                s.finishPending(); return false;
+            }
+            if(ne) chordRhs<<<ne,64,0,s.stream>>>(s.cross.data(),s.diagonal.data(),s.gradient.data(),
+                s.offsets.data(),s.support.data(),nr,lambda,rhs);
+        } else {
+            initializeReduced<<<(size+127)/128,128,0,s.stream>>>(s.pose.data(),s.gradient.data(),nr,s.reduced.data());
+            if(ne) subtractPointSchur<<<ne,128,0,s.stream>>>(s.cross.data(),s.diagonal.data(),s.gradient.data(),
+                s.offsets.data(),s.support.data(),nr,lambda,s.reduced.data());
+        }
+        prepareStateSolve<<<(nr*(nr+1)+127)/128,128,0,s.stream>>>(s.retainedH.data(),s.retainedG.data(),nr,lambda,
+            s.reduced.data(),s.step.data(),reuse);
+        if(cudaGetLastError()!=cudaSuccess) { s.finishPending(); return false; }
+        // Row-major upper triangle is the column-major lower triangle expected by cuSOLVER.
+        if((!reuse && cusolverDnDpotrf(s.solver,CUBLAS_FILL_MODE_LOWER,nr,s.reduced.data(),nr,s.solverWork.data(),
+                s.solverWorkSize,s.solverInfo.data())!=CUSOLVER_STATUS_SUCCESS) ||
+            cusolverDnDpotrs(s.solver,CUBLAS_FILL_MODE_LOWER,nr,1,s.reduced.data(),nr,s.step.data(),nr,
+                s.solverInfo.data()+1)!=CUSOLVER_STATUS_SUCCESS) { s.finishPending(); return false; }
+        if(cudaMemsetAsync(s.metric.data()+1,0,sizeof(double),s.stream)!=cudaSuccess) { s.finishPending(); return false; }
+        // 保留步求出后先施加边界，再用该实际步回代 rho 并计算预测下降量。
+        // 有界截断后的步与无界线性解可能不同，验收必须使用实际候选的代价和预测量。
+        clampStateStep<<<(nr+127)/128,128,0,s.stream>>>(s.step.data(),nr,s.lower.data(),s.upper.data());
+        statePrediction<<<(nr+127)/128,128,0,s.stream>>>(s.pose.data(),s.gradient.data(),s.retainedH.data(),
+            s.retainedG.data(),s.step.data(),nr,s.metric.data()+1);
+        if(ne) backSubstitute<<<(ne+127)/128,128,0,s.stream>>>(s.cross.data(),s.diagonal.data(),s.gradient.data(),
+            s.offsets.data(),s.support.data(),nr,ne,lambda,s.lower.data(),s.upper.data(),s.step.data(),s.metric.data()+1);
+        bool ok=cudaGetLastError()==cudaSuccess;
+        // 常驻模式直接在设备复制当前参数为 candidate，按各自图表 Plus 写候选并评估真实联合代价。
+        // 仅返回标量指标和非法标志；acceptResident 才交换两缓冲区，避免每次试探下载完整状态。
+        if(!ok || !s.residentCount) return ok;
+        const double* base=index?s.candidate.data():s.parameters.data();
+        double* dest=index?s.correction.data():s.candidate.data();
         ok=cudaMemsetAsync(s.metric.data()+3,0,sizeof(double),s.stream)==cudaSuccess &&
             cudaMemsetAsync(s.invalid.data()+1,0,sizeof(int),s.stream)==cudaSuccess &&
-            cudaMemcpyAsync(s.candidate.data(),s.parameters.data(),s.parameterSize*sizeof(double),cudaMemcpyDeviceToDevice,s.stream)==cudaSuccess;
+            cudaMemcpyAsync(dest,base,s.parameterSize*sizeof(double),cudaMemcpyDeviceToDevice,s.stream)==cudaSuccess;
         if(ok) {
-            residentTrial<<<(s.residentCount+127)/128,128,0,s.stream>>>(s.variables.data(),s.residentCount,s.parameters.data(),
-                s.step.data(),s.absoluteLower.data(),s.absoluteUpper.data(),s.candidate.data(),s.metric.data()+3,s.invalid.data()+1);
-            ok=s.launchTrial(s.candidate.data(),2);
+            residentTrial<<<(s.residentCount+127)/128,128,0,s.stream>>>(s.variables.data(),s.residentCount,base,
+                s.step.data(),s.absoluteLower.data(),s.absoluteUpper.data(),dest,s.metric.data()+3,s.invalid.data()+1);
+            ok=s.launchTrial(dest,2);
         }
-    } else if(ok) ok=download(s.hostStep.data(),s.step.data(),n);
-    ok=ok && download(s.hostMetrics.data(),s.metric.data(),s.residentCount?4:2) &&
-        download(s.hostInvalid.data(),s.invalid.data(),s.residentCount?2:1) &&
-        (hostSolve || download(s.hostInvalid.data()+2,s.solverInfo.data(),2));
-    if(!s.finishPending() || !ok || s.hostInvalid.data()[0] ||
-        (!hostSolve && (s.hostInvalid.data()[2] || s.hostInvalid.data()[3]))) return false;
-    out.cost=s.hostMetrics.data()[0]; out.predictedReduction=s.hostMetrics.data()[1];
+        if(ok) {
+            gatherTrial<<<1,1,0,s.stream>>>(s.metric.data(),s.invalid.data(),s.solverInfo.data(),
+                s.step.data(),s.clockColumn,s.status.data()+index);
+            ok=cudaGetLastError()==cudaSuccess;
+        }
+        return ok;
+    };
+    out.reusedFactor=s.residentCount && s.chordModel && s.factoredLambda==lambda && !retainedH && !retainedG;
+    bool ok=enqueue(0,out.reusedFactor);
     if(s.residentCount) {
-        out.maxIncrement=s.hostMetrics.data()[3]; out.trialCost=s.hostMetrics.data()[2];
-        out.trialValid=!s.hostInvalid.data()[1] && std::isfinite(out.trialCost);
-    } else out.increment=s.hostStep.data();
+        // Queue both trials before the single status transfer. A/B use
+        // separate buffers. Host LM gates still accept each independently.
+        if(pair) ok=ok && s.launchGradient(s.candidate.data()) && enqueue(1,true);
+        ok=ok && download(s.hostStatus.data(),s.status.data(),pair?2:1);
+        if(!s.finishPending() || !ok || !readStatus(0)) return false;
+        s.factoredLambda=(!retainedH && !retainedG)?lambda:0.;
+        out.paired=s.paired=pair;
+    } else {
+        ok=ok && download(s.hostStep.data(),s.step.data(),n) && download(s.hostMetrics.data(),s.metric.data(),2) &&
+            download(s.hostInvalid.data(),s.invalid.data(),1) && download(s.hostInvalid.data()+2,s.solverInfo.data(),2);
+        if(!s.finishPending() || !ok || s.hostInvalid.data()[0] ||
+            s.hostInvalid.data()[2] || s.hostInvalid.data()[3]) return false;
+        out.cost=s.hostMetrics.data()[0]; out.predictedReduction=s.hostMetrics.data()[1];
+        out.increment=s.hostStep.data();
+    }
     return true;
 }
 
@@ -679,6 +923,23 @@ bool VisualCudaBatch::configureRetained(const GpuRetainedFactors& problem) {
         std::copy(data.begin(),data.end(),host.data());
         return cudaMemcpyAsync(device.data(),host.data(),data.size()*sizeof(data[0]),cudaMemcpyHostToDevice,s.stream)==cudaSuccess;
     };
+    s.planeCount=int(problem.planes.size());
+    s.tileCount=int(problem.tiles.size());
+    s.clockColumn=problem.clockColumn;
+    int next=0;
+    for(const auto& t:problem.tiles) {
+        if(t.first!=next || t.count<1 || t.count>32 || t.pose<0 || t.speed<0 ||
+           size_t(t.pose)+7>s.parameterSize || size_t(t.speed)+9>s.parameterSize ||
+           t.poseColumn<0 || t.speedColumn<0 || t.poseColumn>s.retained-6 || t.speedColumn>s.retained-9) return false;
+        next+=t.count;
+    }
+    if(next!=s.planeCount || s.clockColumn>=s.retained) return false;
+    if(s.planeCount) {
+        s.pending=true;
+        if(!s.planeJ.reserve(15*s.planeCount) || !s.planeWeighted.reserve(s.planeCount) ||
+           !s.planeNorm.reserve(s.planeCount) || !upload(s.planes,s.hostPlanes,problem.planes) ||
+           !upload(s.tiles,s.hostTiles,problem.tiles)) { s.finishPending(); return false; }
+    }
     if(!problem.rows) return true;
     if(!s.retainedResidual.reserve(problem.rows) || !s.retainedJacobian.reserve(std::size_t(problem.rows)*s.retained) ||
         !s.chart.reserve(problem.chartSize) || !s.chartDerivative.reserve(9*problem.chartSize)) return false;
@@ -690,6 +951,13 @@ bool VisualCudaBatch::configureRetained(const GpuRetainedFactors& problem) {
 }
 
 bool VisualCudaBatch::Impl::evaluateRetained(const double* values,bool derivatives,int metricIndex,int invalidIndex) {
+    if(tileCount) {
+        if(derivatives) planeRows<true><<<tileCount,128,0,stream>>>(tiles.data(),planes.data(),values,retained,
+            planeJ.data(),planeWeighted.data(),planeNorm.data(),pose.data(),gradient.data(),metric.data()+metricIndex,invalid.data()+invalidIndex);
+        else planeRows<false><<<tileCount,128,0,stream>>>(tiles.data(),planes.data(),values,retained,
+            nullptr,planeWeighted.data(),planeNorm.data(),nullptr,nullptr,metric.data()+metricIndex,invalid.data()+invalidIndex);
+        if(cudaGetLastError()!=cudaSuccess) return false;
+    }
     if(!retainedRows) return true;
     auto* J=derivatives?retainedJacobian.data():nullptr;
     if(J && cudaMemsetAsync(J,0,std::size_t(retainedRows)*retained*sizeof(double),stream)!=cudaSuccess) return false;
@@ -726,6 +994,8 @@ bool VisualCudaBatch::readNormal(double* H,double* g,double& cost,double& residu
         s.visualRows,s.metric.data()+1,s.invalid.data());
     if(ok && s.retainedRows) retainedCost<<<(s.retainedRows+127)/128,128,0,s.stream>>>(s.retainedResidual.data(),
         s.retainedRows,s.metric.data()+1,s.invalid.data());
+    if(ok && s.planeCount) retainedCost<<<(s.planeCount+127)/128,128,0,s.stream>>>(s.planeNorm.data(),
+        s.planeCount,s.metric.data()+1,s.invalid.data());
     double metrics[2]{};
     int invalid=1;
     const auto download=[&](auto* target,const auto* source,std::size_t count) {
@@ -769,7 +1039,10 @@ bool VisualCudaBatch::linearizeResident() {
     return cudaGetLastError()==cudaSuccess && s.launchVisualLinearization() && linearizeRetained();
 }
 
-void VisualCudaBatch::acceptResident() { impl_->parameters.swap(impl_->candidate); }
+void VisualCudaBatch::acceptResident() {
+    impl_->parameters.swap(impl_->candidate);
+    impl_->trialReady=true;
+}
 
 bool VisualCudaBatch::readResident(std::vector<double>& values) {
     auto& s=*impl_;
@@ -792,7 +1065,9 @@ bool VisualCudaBatch::Impl::launchTrial(const double* values,int metricIndex) {
 
 bool VisualCudaBatch::trialCost(const std::vector<double>& values,double& cost) {
     auto& s=*impl_;
-    if(!s.finishPending() || s.visualRows<=0 || !s.parameters.reserve(values.size()) ||
+    s.trialReady=false;
+    if(!s.finishPending() || s.visualRows<=0 || values.size()!=s.parameterSize ||
+        !s.hostMetrics.reserve(4) || !s.parameters.reserve(values.size()) ||
         !s.hostParameters.reserve(values.size())) return false;
     std::copy(values.begin(),values.end(),s.hostParameters.data());
     s.pending=true;
@@ -807,7 +1082,42 @@ bool VisualCudaBatch::trialCost(const std::vector<double>& values,double& cost) 
     }
     if(!s.finishPending() || !ok || *s.hostInvalid.data()) return false;
     cost=s.hostMetrics.data()[1];
-    return std::isfinite(cost);
+    s.trialReady=std::isfinite(cost);
+    return s.trialReady;
+}
+
+bool VisualCudaBatch::refreshAcceptedGradient() {
+    auto& s=*impl_;
+    const int count=s.visualRows/2,n=s.retained;
+    if(!s.trialReady || s.chordModel || s.pending || !count || !n) return false;
+    s.chordModel=true;
+    s.packedQueued=s.packedCurrent=false;
+    s.trialReady=false;
+    if(s.paired) return true;
+    return s.launchGradient(s.parameters.data());
+}
+
+bool VisualCudaBatch::Impl::launchGradient(const double* values) {
+    auto& s=*this;
+    const int count=s.visualRows/2,n=s.retained;
+    s.pending=true;
+    // Trial evaluation overwrites residuals, never the saved derivatives.
+    // Copy the accepted cost before solveOnline reuses metric[1] for prediction.
+    if(cudaMemcpyAsync(s.metric.data(),s.metric.data()+(s.residentCount?2:1),sizeof(double),cudaMemcpyDeviceToDevice,s.stream)!=cudaSuccess ||
+        cudaMemsetAsync(s.gradient.data(),0,(n+s.eliminated)*sizeof(double),s.stream)!=cudaSuccess) {
+        s.finishPending(); return false;
+    }
+    if(s.residentCount) prepareResidentVariables<<<(s.residentCount+127)/128,128,0,s.stream>>>(
+        s.variables.data(),s.residentCount,values,s.absoluteLower.data(),s.absoluteUpper.data(),
+        s.lower.data(),s.upper.data(),s.lifts.data());
+    if(s.tileCount) planeGradient<<<s.tileCount,32,0,s.stream>>>(s.tiles.data(),s.planeJ.data(),
+        s.planeWeighted.data(),s.gradient.data());
+    refreshVisualGradient<<<(count+3)/4,128,0,s.stream>>>(s.rows.data(),s.columns.data(),s.tangent.data(),
+        s.whiteResiduals.data(),s.residuals.data(),s.layout.data(),count,s.gradient.data());
+    if(s.retainedRows) refreshRetainedGradient<<<(n+127)/128,128,0,s.stream>>>(s.retainedJacobian.data(),
+        s.retainedResidual.data(),s.retainedRows,n,s.gradient.data());
+    if(cudaGetLastError()!=cudaSuccess) { s.finishPending(); return false; }
+    return true;
 }
 
 namespace {
@@ -937,7 +1247,7 @@ struct MarginalCudaWorkspace::Impl {
     cuda::Array<int> status;
     bool ready=false;
     Impl() {
-        ready=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)==cudaSuccess &&
+        ready=createSolverStream(&stream)==cudaSuccess &&
             cusolverDnCreate(&eigen)==CUSOLVER_STATUS_SUCCESS && cusolverDnSetStream(eigen,stream)==CUSOLVER_STATUS_SUCCESS &&
             cublasCreate(&blas)==CUBLAS_STATUS_SUCCESS && cublasSetStream(blas,stream)==CUBLAS_STATUS_SUCCESS;
     }

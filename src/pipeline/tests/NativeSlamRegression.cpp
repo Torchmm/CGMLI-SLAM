@@ -27,6 +27,31 @@
 
 namespace cgmli {
 struct ThreadedSlamRegressionAccess {
+    static bool visualizeAcceptedSnapshot(const MultiFrame& input) {
+        auto raw=backend::FrameStore::copyMeasurements(input,true);
+        raw->setLandmarkId(0,1,999); // A stale prediction was rejected.
+        auto snapshot=std::make_shared<backend::BackendSnapshot>();
+        auto& point=snapshot->landmarks.emplace_back();
+        point.metadata.id=LandmarkId(42);
+        point.metadata.initialized=true;
+        point.pointWorld=Eigen::Vector3d(1.,2.,3.);
+        point.observations.emplace_back().key={raw->id(),0,0};
+        point.observations.emplace_back().key={raw->id()-1,0,1};
+        auto& seed=snapshot->landmarks.emplace_back();
+        seed.metadata.id=LandmarkId(43);
+        seed.observations.emplace_back().key={raw->id(),1,0};
+        auto data=std::make_shared<ViVisualizer::VisualizationData>();
+        data->activeMap=std::make_shared<MapPointVector>();
+        ThreadedSlam::VisualizationJob queued{data,raw,snapshot};
+        snapshot.reset();
+        ThreadedSlam::finishVisualization(queued);
+        Eigen::Vector4d world; bool initialized=false;
+        const auto& result=*data->currentFrames;
+        return result.getLandmark(0,0,world,initialized) && initialized && world==Eigen::Vector4d(1,2,3,1) &&
+            result.landmarkId(0,0)==42 && result.landmarkId(1,0)==43 && !result.landmarkId(0,1) &&
+            raw->landmarkId(0,1)==999 && raw->image(0).data!=result.image(0).data &&
+            data->trackLifecycles.size()==2 && data->windowMature3d==1;
+    }
     static bool isolateBadVisualSeed(ThreadedSlam& slam,const ImuMeasurementDeque& imu) {
         using backend::SensorHealth;
         std::string error;
@@ -114,7 +139,7 @@ struct ThreadedSlamRegressionAccess {
         return slam.pendingAssociation_.trackingPath!="ingestion_failed";
     }
     static bool simulateCommitFailure(ThreadedSlam& slam) {
-        slam.optimizationThread_.join();
+        slam.optimizationTask_.get();
         if (!slam.accepted_) throw std::runtime_error("expected a solved frame");
         // A failed map commit leaves the backend advanced without a history entry.
         slam.localHistory_.erase(StateId(slam.pendingFrame_->id()));
@@ -272,6 +297,8 @@ void featureDebugSnapshotsAndRendering() {
         current.resetKeypoints(c,{cv::KeyPoint(20,20,31),cv::KeyPoint(60,60,31)});
     }
     current.setImageTiming(0,timeAt(2.005),5000000);
+    require(ThreadedSlamRegressionAccess::visualizeAcceptedSnapshot(current),
+        "output consumer uses the captured revision without mutating the input");
     ViVisualizer::FeatureDebugData data; data.current=ViVisualizer::captureFeatures(current);
     data.sources.emplace(1,ViVisualizer::captureFeatures(previous));
     data.matches={{{2,0,0},{2,1,0},10,true},{{2,0,1},{2,1,1},50,false},{{1,0,0},{2,0,0},8,true}};

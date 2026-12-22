@@ -13,7 +13,7 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/Cholesky>
 #include <Eigen/SparseCore>
-#include <opencv2/core/utility.hpp>
+#include <common/TaskPool.hpp>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -52,10 +52,7 @@ bool accumulateNormalEquations(const ::ceres::CRSMatrix& jacobian, const Eigen::
             }
         }
     };
-    if(threadCount==1) work(0);
-    else cv::parallel_for_(cv::Range(0,threadCount),[&](const cv::Range& range) {
-        for(int slot=range.start;slot<range.end;++slot) work(slot);
-    },threadCount);
+    parallelSlots(size_t(threadCount),threadCount,[&](size_t i){work(int(i));});
     result.H=std::move(partial[0].H);
     result.b=std::move(partial[0].b);
     for (int slot=1; slot<threadCount; ++slot) {
@@ -140,10 +137,16 @@ Marginalizer::Marginalizer(const BackendOptions& o) : options_(o),context_(::cer
 // 即使标定/历史状态本轮 constant，也注册成可微块以保留其与待消变量的交叉信息。
 bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& factors,
     bool includePrior, bool applyLoss, LinearizedSystem& out, std::string& error) const {
+    if (!graph.valid(&error)) { out=LinearizedSystem(); return false; }
+    return linearizeValidated(graph,factors,includePrior,applyLoss,out,error);
+}
+
+// compute() has already validated the graph and only collected incident IDs.
+bool Marginalizer::linearizeValidated(BackendGraph& graph, const std::vector<FactorId>& factors,
+    bool includePrior, bool applyLoss, LinearizedSystem& out, std::string& error) const {
     out=LinearizedSystem();
     using Clock=std::chrono::steady_clock;
     const auto setupStarted=Clock::now();
-    if (!graph.valid(&error)) return false;
     std::set<BlockKey> keys;
     // Use deterministic key ordering so Jacobian columns, reference snapshots, and
     // the eventual prior share exactly the same block-to-column correspondence.
@@ -250,8 +253,12 @@ bool Marginalizer::linearize(BackendGraph& graph, const std::vector<FactorId>& f
         out.timing.normalMs=std::chrono::duration<double,std::milli>(Clock::now()-evaluateStarted).count();
         return true;
     }
-    if (!problem.Evaluate(eval,&cost,&residuals,nullptr,&sparse) || !std::isfinite(cost) || sparse.num_cols!=n) {
-        error="Ceres tangent linearization failed"; return false;
+    {
+        ComputeBudget cpu(eval.num_threads);
+        eval.num_threads=cpu.threads();
+        if (!problem.Evaluate(eval,&cost,&residuals,nullptr,&sparse) || !std::isfinite(cost) || sparse.num_cols!=n) {
+            error="Ceres tangent linearization failed"; return false;
+        }
     }
     const auto normalStarted=Clock::now();
     out.timing.evaluateMs=std::chrono::duration<double,std::milli>(normalStarted-evaluateStarted).count();
@@ -383,7 +390,7 @@ MarginalizationResult Marginalizer::compute(BackendGraph& graph, const std::set<
     LinearizedSystem lin;
     const auto linearizeStarted=std::chrono::steady_clock::now();
     // The previous prior is incorporated once, regardless of which victim is selected.
-    if (!linearize(graph,out.consumed,true,true,lin,out.message)) return out;
+    if (!linearizeValidated(graph,out.consumed,true,true,lin,out.message)) return out;
     out.linearization=lin.timing;
     auto& formation=out.formation; formation.evaluated=true;
     formation.robustCost=lin.robustCost; formation.linearizedSquaredNorm=lin.residualSquaredNorm;

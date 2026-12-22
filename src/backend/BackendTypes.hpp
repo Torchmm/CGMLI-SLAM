@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <utility>
 #include "WindowDataTypes.hpp"
+#include "WindowTable.hpp"
 #include "LeftSE3Manifold.hpp"
 #include <common/FrameTypedefs.hpp>
 #include <common/Measurements.hpp>
@@ -164,9 +165,15 @@ class MarginalizationPrior;
 /// and the prior. The previous prior is stored separately to avoid user factor-ID collisions.
 struct BackendGraph {
     std::map<BlockKey,ParameterBlock> blocks;
-    std::map<FactorId,FactorRecord> factors; // Pending and active only; terminal records go to bounded history.
+    WindowTable<FactorId,FactorRecord> factors; // Pending and active only; terminal records go to bounded history.
     std::shared_ptr<MarginalizationPrior> prior;
     bool valid(std::string* why = nullptr) const;
+private:
+    friend class FixedLagBackend;
+    friend class SlidingWindowManager;
+    // Only for a graph whose earlier factor bindings were checked during
+    // private frame staging. Parameter values and prior are always verified.
+    bool validFrom(FactorId firstUnchecked,std::string* why) const;
 };
 
 /// Numeric limits and storage budgets for the common CPU backend core.
@@ -275,6 +282,7 @@ struct SolveReport {
     std::string lineSearchInterpolation="none";
     int passes=0,parameterBlocks=0,residualBlocks=0,residualDimension=0,effectiveParameters=0;
     size_t activeLandmarks=0;
+    size_t peakLandmarks=0; // Maximum free inverse-depth count across passes of this solve.
     // Current-frame observations of variable landmark blocks in the last Ceres pass.
     std::vector<size_t> activeLandmarksByCamera;
     int problemBuilds=0,problemReuses=0;
@@ -368,6 +376,8 @@ struct MarginalizationReport {
     double linearizeMs=0,schurMs=0,priorMs=0;
     LinearizationTiming linearization;
     double topologyCopyMs=0,topologyValidationMs=0;
+    bool incrementalValidation=false,audited=false;
+    size_t checkedTracks=0;
 };
 
 struct FactorEvent {
@@ -396,6 +406,8 @@ struct StepReport {
     bool accepted = false;
     SolveReport solve;
     double marginalizationMs=0,snapshotMs=0;
+    bool incrementalValidation=false,journaled=false;
+    size_t journalFactors=0,journalViews=0;
     double inputValidationMs=0,checkpointMs=0,maintenanceMs=0,outgoingMs=0,receiptMs=0;
     std::optional<MarginalizationReport> marginalization;
     // Differences from the last published snapshot, including optimizer outlier removal.

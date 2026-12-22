@@ -182,6 +182,9 @@
     <ClInclude Include="..\src\common\ViFrontendInterface.hpp">
       <Filter>源文件\common</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\common\TaskPool.hpp">
+      <Filter>源文件\common</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\common\ViInterface.hpp">
       <Filter>源文件\common</Filter>
     </ClInclude>
@@ -279,7 +282,13 @@
     <ClCompile Include="..\src\backend\BackendOptimizer.cpp">
       <Filter>源文件\backend</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\backend\MixedSchur.cpp">
+      <Filter>源文件\backend</Filter>
+    </ClCompile>
     <ClInclude Include="..\src\backend\BackendOptimizer.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\MixedSchur.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
     <ClInclude Include="..\src\backend\BackendProblem.hpp">
@@ -353,6 +362,12 @@
     <ClCompile Include="..\src\backend\LandmarkStore.cpp">
       <Filter>源文件\backend</Filter>
     </ClCompile>
+    <ClInclude Include="..\src\backend\WindowJournal.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\backend\WindowTable.hpp">
+      <Filter>源文件\backend</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\backend\LandmarkStore.hpp">
       <Filter>源文件\backend</Filter>
     </ClInclude>
@@ -553,6 +568,9 @@
       <Filter>源文件\offline</Filter>
     </ClCompile>
     <ClInclude Include="..\src\offline\HiltiDatasetReader.hpp">
+      <Filter>源文件\offline</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\offline\OrderedPrefetch.hpp">
       <Filter>源文件\offline</Filter>
     </ClInclude>
     <ClCompile Include="..\src\app\offline_main.cpp">

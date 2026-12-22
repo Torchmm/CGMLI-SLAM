@@ -5,6 +5,7 @@
  * TrackingOnly 为关联/候选信息，LiveFactor 对应当前非线性残差，Absorbed 表示证据已进入历史先验；锚点可隐式参与残差而没有独立 factorId。
  */
 #include "LandmarkStore.hpp"
+#include "WindowJournal.hpp"
 #include <Eigen/LU>
 #include <cmath>
 #include <algorithm>
@@ -20,6 +21,11 @@ void eraseKey(LandmarkStore::ObservationKeys& keys,const KeypointIdentifier& key
     if(it!=keys.end() && *it==key) keys.erase(it);
 }
 }
+LandmarkStore::ObservationKeys& LandmarkStore::writable(Bucket& bucket) {
+    if(!bucket) bucket=std::make_shared<ObservationKeys>();
+    else if(bucket.use_count()!=1) bucket=std::make_shared<ObservationKeys>(*bucket);
+    return *bucket;
+}
 const WindowLandmark* LandmarkStore::find(LandmarkId id) const {
     auto it=landmarks_.find(id); return it==landmarks_.end()?nullptr:&it->second;
 }
@@ -27,10 +33,10 @@ const WindowObservation* LandmarkStore::find(const KeypointIdentifier& key) cons
     auto it=observations_.find(key); return it==observations_.end()?nullptr:&it->second;
 }
 const LandmarkStore::ObservationKeys& LandmarkStore::inFrame(StateId id) const {
-    auto it=byFrame_.find(id); return it==byFrame_.end()?emptyKeys:it->second;
+    auto it=byFrame_.find(id); return it==byFrame_.end()?emptyKeys:*it->second;
 }
 const LandmarkStore::ObservationKeys& LandmarkStore::ofLandmark(LandmarkId id) const {
-    auto it=byLandmark_.find(id); return it==byLandmark_.end()?emptyKeys:it->second;
+    auto it=byLandmark_.find(id); return it==byLandmark_.end()?emptyKeys:*it->second;
 }
 const WindowObservation* LandmarkStore::inCamera(LandmarkId id,StateId frame,size_t camera) const {
     const auto& keys=ofLandmark(id);
@@ -57,63 +63,122 @@ bool LandmarkStore::insert(WindowObservation observation,std::string& error) {
     if(inCamera(observation.landmark,StateId(observation.key.frameId),observation.key.cameraIndex)) {
         error="landmark already observed in this camera/epoch"; return false;
     }
-    insertKey(byFrame_[StateId(observation.key.frameId)],observation.key);
-    insertKey(byLandmark_[observation.landmark],observation.key);
+    insertKey(writable(byFrame_[StateId(observation.key.frameId)]),observation.key);
+    insertKey(writable(byLandmark_[observation.landmark]),observation.key);
     observations_.emplace(observation.key,std::move(observation)); return true;
 }
 void LandmarkStore::bind(const KeypointIdentifier& key,uint64_t factor) {
     auto& observation=observations_.at(key); observation.factorId=factor;
     observation.use=ObservationUse::LiveFactor; byFactor_[factor]=key;
 }
-void LandmarkStore::eraseObservation(const KeypointIdentifier& key) {
+void LandmarkStore::unbind(uint64_t id,WindowJournal* log) {
+    const auto it=byFactor_.find(id);
+    if(it==byFactor_.end()) return;
+    if(log) WindowJournal::take(byFactor_,it,log->bindings);
+    else byFactor_.erase(it);
+}
+void LandmarkStore::markConsumed(const KeypointIdentifier& key,WindowJournal* log) {
+    if(log) log->consumed.push_back(key);
+    if(!absorbedKeys_.insert(key).second && log) log->consumed.pop_back();
+}
+void LandmarkStore::eraseObservation(KeypointIdentifier key,WindowJournal* log) {
     auto it=observations_.find(key); if(it==observations_.end()) return;
-    auto frame=byFrame_.find(StateId(key.frameId));
-    if(frame!=byFrame_.end()) { eraseKey(frame->second,key); if(frame->second.empty()) byFrame_.erase(frame); }
-    auto landmark=byLandmark_.find(it->second.landmark);
-    if(landmark!=byLandmark_.end()) { eraseKey(landmark->second,key); if(landmark->second.empty()) byLandmark_.erase(landmark); }
-    if(it->second.use==ObservationUse::LiveFactor) byFactor_.erase(it->second.factorId);
-    observations_.erase(it);
+    const auto removeIndex=[&](auto& table,auto id,auto member) {
+        auto bucket=table.find(id);
+        if(bucket==table.end()) return; // bulk removal already unlinked this side
+        if(bucket->second->size()==1) {
+            if(log) WindowJournal::take(table,bucket,log->*member);
+            else table.erase(bucket);
+        } else {
+            auto& keys=writable(bucket->second);
+            // Keep the vector alive via its table or the extracted node.
+            // No new readers may pin the bucket until this transaction ends.
+            if(log) log->indexEdits.push_back({&keys,key});
+            eraseKey(keys,key);
+        }
+    };
+    removeIndex(byFrame_,StateId(key.frameId),&WindowJournal::frames);
+    removeIndex(byLandmark_,it->second.landmark,&WindowJournal::buckets);
+    if(it->second.use==ObservationUse::LiveFactor) unbind(it->second.factorId,log);
+    if(log) WindowJournal::take(observations_,it,log->removed);
+    else observations_.erase(it);
 }
-void LandmarkStore::eraseLandmark(LandmarkId id,bool consumed) {
-    const auto keys=ofLandmark(id);
-    if(consumed) absorbedKeys_.insert(keys.begin(),keys.end());
-    for(const auto& key:keys) eraseObservation(key);
-    landmarks_.erase(id);
+void LandmarkStore::eraseLandmark(LandmarkId id,bool consumed,WindowJournal* log) {
+    auto bucket=byLandmark_.find(id);
+    if(bucket!=byLandmark_.end()) {
+        auto keys=bucket->second;
+        if(log) WindowJournal::take(byLandmark_,bucket,log->buckets);
+        else byLandmark_.erase(bucket);
+        for(const auto& key:*keys) {
+            if(consumed) markConsumed(key,log);
+            eraseObservation(key,log);
+        }
+    }
+    if(log) WindowJournal::take(landmarks_,landmarks_.find(id),log->retired);
+    else landmarks_.erase(id);
 }
-void LandmarkStore::eraseFrame(StateId id) {
-    const auto keys=inFrame(id);
-    // Remove the frame bucket once. Per-observation removal only edits each small
-    // landmark bucket; it must not shift a large frame vector once per key.
-    byFrame_.erase(id);
-    for(const auto& key:keys) eraseObservation(key);
-    // Tombstones use the same frame-major ordering as observations. Erase only
-    // this frame's range, rather than scanning every retained frame's history.
-    auto first=absorbedKeys_.lower_bound(KeypointIdentifier(id.value(),0,0)),last=first;
-    while(last!=absorbedKeys_.end() && last->frameId==id.value()) ++last;
-    absorbedKeys_.erase(first,last);
+void LandmarkStore::eraseFrame(StateId id,WindowJournal* log) {
+    auto bucket=byFrame_.find(id);
+    if(bucket!=byFrame_.end()) {
+        auto keys=bucket->second;
+        if(log) WindowJournal::take(byFrame_,bucket,log->frames);
+        else byFrame_.erase(bucket);
+        for(const auto& key:*keys) eraseObservation(key,log);
+    }
+    auto it=absorbedKeys_.lower_bound(KeypointIdentifier(id.value(),0,0));
+    while(it!=absorbedKeys_.end() && it->frameId==id.value()) {
+        if(log) WindowJournal::take(absorbedKeys_,it++,log->expired);
+        else it=absorbedKeys_.erase(it);
+    }
 }
-// 将因子移除映射回观测状态：absorbed 决定证据是否已进入先验。
-// 索引清理与 consumed 身份保护一起执行，避免活跃 residual ID 与观测引用失配。
-void LandmarkStore::factorRemoved(uint64_t factor,bool absorbed) {
+void LandmarkStore::factorRemoved(uint64_t factor,bool absorbed,WindowJournal* log) {
     auto it=byFactor_.find(factor); if(it==byFactor_.end()) return;
     const auto key=it->second;
-    if(!absorbed) {
-        const auto& obs=observations_.at(key);
-        if(landmarks_.at(obs.landmark).anchor==key) {
-            // A reanchored coordinate ray can remain a reference after its optional
-            // image residual is rejected. Do not leave the geometric anchor dangling.
-            auto& reference=observations_.at(key); reference.use=ObservationUse::TrackingOnly;
-            reference.factorId=0; byFactor_.erase(it); return;
-        }
-        eraseObservation(key); return;
+    auto& view=observations_.at(key);
+    if(!absorbed && !(landmarks_.at(view.landmark).anchor==key)) {
+        eraseObservation(key,log);
+        return;
     }
-    absorbedKeys_.insert(key);
-    observations_.at(key).use=ObservationUse::Absorbed; byFactor_.erase(it);
+    // A rejected reference ray may still be the anchor of a live range.
+    if(log) log->edit(view);
+    if(absorbed) {
+        markConsumed(key,log);
+        view.use=ObservationUse::Absorbed;
+    } else {
+        view.use=ObservationUse::TrackingOnly;
+        view.factorId=0;
+    }
+    unbind(factor,log);
+}
+
+void WindowJournal::restore(BackendGraph& graph,LandmarkStore& store) {
+    const auto putBack=[](auto& table,auto& saved) {
+        for(auto& node:saved) if(!node.empty()) table.insert(std::move(node));
+    };
+    putBack(graph.factors,factors);
+    if(firstNew) graph.factors.erase(graph.factors.lower_bound(firstNew),graph.factors.end());
+    for(auto it=replacements.rbegin();it!=replacements.rend();++it)
+        graph.factors.at(it->id)=std::move(*it);
+    putBack(store.landmarks_,retired);
+    putBack(store.observations_,removed);
+    putBack(store.byFactor_,bindings);
+    putBack(store.byFrame_,frames);
+    putBack(store.byLandmark_,buckets);
+    putBack(store.absorbedKeys_,expired);
+    for(const auto& key:consumed) store.absorbedKeys_.erase(key);
+    // Erase never shrinks capacity. Reverse insertion needs no allocation.
+    for(auto it=indexEdits.rbegin();it!=indexEdits.rend();++it) insertKey(*it->bucket,it->key);
+    for(auto it=views.rbegin();it!=views.rend();++it) {
+        auto& obs=store.observations_.at(it->key);
+        obs.use=it->use;
+        obs.factorId=it->factor;
+    }
+    for(auto it=tracks.rbegin();it!=tracks.rend();++it) store.landmarks_.at(it->id)=*it;
 }
 bool LandmarkStore::valid(std::string& error) const {
     size_t frameCount=0,landmarkCount=0,liveCount=0;
     auto orderedObservation=observations_.begin();
-    for(const auto& item:byFrame_) for(const auto& key:item.second) {
+    for(const auto& item:byFrame_) for(const auto& key:*item.second) {
         // KeypointIdentifier is ordered by frame/camera/key. The concatenated
         // frame index therefore admits one linear merge against the primary map.
         if(orderedObservation==observations_.end() || !(orderedObservation->first==key)
@@ -122,17 +187,18 @@ bool LandmarkStore::valid(std::string& error) const {
     }
     auto orderedLandmark=landmarks_.begin();
     for(const auto& item:byLandmark_) {
-      if(item.second.empty() || orderedLandmark==landmarks_.end() || orderedLandmark->first!=item.first) {
+      const auto& keys=*item.second;
+      if(keys.empty() || orderedLandmark==landmarks_.end() || orderedLandmark->first!=item.first) {
           error="observation has missing landmark or empty index"; return false;
       }
       ++orderedLandmark;
-      for(size_t i=1;i<item.second.size();++i) {
-          const auto& a=item.second[i-1]; const auto& b=item.second[i];
+      for(size_t i=1;i<keys.size();++i) {
+          const auto& a=keys[i-1]; const auto& b=keys[i];
           if(!(a<b) || (a.frameId==b.frameId && a.cameraIndex==b.cameraIndex)) {
               error="unordered/duplicate landmark camera index"; return false;
           }
       }
-      for(const auto& key:item.second) {
+      for(const auto& key:keys) {
         auto obs=find(key); if(!obs || obs->landmark!=item.first) { error="invalid landmark observation index"; return false; } ++landmarkCount;
       }
     }

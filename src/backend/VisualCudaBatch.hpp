@@ -43,11 +43,11 @@ struct DirectVisualLayout {
 struct VisualNormalSystem;
 struct VisualSchurStep {
     const double* increment=nullptr; ///< State tangents followed by inverse-range increments.
-    double cost=0,predictedReduction=0,trialCost=0,maxIncrement=0;
-    bool trialValid=false,hostCholesky=false;
+    double cost=0,predictedReduction=0,trialCost=0,maxIncrement=0,clockIncrement=0;
+    bool trialValid=false,hostCholesky=false,reusedFactor=false;
+    bool paired=false,fromPair=false;
+    int hostDownloads=0;
 };
-// Destructive solve of a row-major upper triangle and a signed RHS.
-bool solveSmallSchur(double* upper,double* rhs,int dimension);
 const char* takeVisualCudaRuntimeError();
 class VisualCudaBatch {
 public:
@@ -66,10 +66,15 @@ public:
     bool linearizeSchur(const std::vector<VisualBatchInput>&,const std::vector<double>& parameters,
         std::size_t jacobianSize,const std::vector<DirectVisualLayout>&,const std::vector<double>& plus,
         int retained,int ranges,bool newTopology);
+    // Queue the small-system download while the caller builds its plane rows.
+    bool prepareMixedSolve();
     bool solveOnline(double lambda,const double* retainedH,const double* retainedG,
-        const std::vector<double>& lower,const std::vector<double>& upper,bool newPoint,VisualSchurStep&);
+        const std::vector<double>& lower,const std::vector<double>& upper,bool newPoint,VisualSchurStep&,bool prepareChord=false);
     bool configureRetained(const GpuRetainedFactors&);
     bool linearizeRetained();
+    /// Consume the immediately preceding accepted host trial exactly once.
+    /// Keeps J and H, refreshes g using the new nonlinear residuals.
+    bool refreshAcceptedGradient();
     bool readNormal(double* upperRowMajor,double* gradient,double& cost,double& residualSquaredNorm);
     bool configureResident(const std::vector<GpuVariable>&,const std::vector<double>& lower,const std::vector<double>& upper);
     bool linearizeResident();

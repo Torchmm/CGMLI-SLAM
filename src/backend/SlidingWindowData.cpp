@@ -7,9 +7,11 @@
  */
 #include "SlidingWindowManager.hpp"
 #include "WindowVisualFactor.hpp"
+#include "WindowJournal.hpp"
 #include <visual/MultiFrame.hpp>
 #include <algorithm>
 #include <cmath>
+#include <common/TaskPool.hpp>
 #include <stdexcept>
 
 namespace cgmli { namespace backend {
@@ -354,8 +356,120 @@ void SlidingWindowManager::synchronizeFrame(StateId id,MultiFrame& target) const
 }
 // 同时校验图与测量仓库之间的契约：帧/观测存在性、路标锚、rho 与 initialized 状态、
 // 活因子绑定及 absorbed 证据保护。仅检查 Ceres 参数维度不足以保证窗口生命周期一致。
+bool SlidingWindowManager::validBinding(const WindowObservation& observation,const WindowLandmark& point,
+    std::string& error) const {
+    auto factor=graph_.factors.find(observation.factorId);
+    unsigned dependencies=0;
+    if(factor!=graph_.factors.end()) for(auto key:factor->second.keys) {
+        if(key==BlockKey::pose(StateId(point.anchor.frameId))) dependencies|=1;
+        if(key==BlockKey::pose(StateId(observation.key.frameId))) dependencies|=2;
+        if(key==BlockKey{BlockKind::CameraExtrinsic,0}) dependencies|=4;
+        if(key==BlockKey{BlockKind::Landmark,observation.landmark.value()}) dependencies|=8;
+    }
+    if(factor==graph_.factors.end() || factor->second.kind!=FactorKind::Visual
+        || factor->second.cost->num_residuals()!=2
+        || factor->second.sensorEpoch.value()!=observation.key.frameId
+        || (factor->second.lifecycle!=FactorLifecycle::Active && factor->second.lifecycle!=FactorLifecycle::Pending)
+        || dependencies!=15) {
+        error="observation/factor binding mismatch"; return false;
+    }
+    return true;
+}
+
+// The input gate checked all bindings. Marginalizer::compute checked every
+// factor again after chart preparation, and selected all incident active
+// factors. After that point this path only erases rows and demotes tracks.
+// Verify the new prior, the outgoing cut, and the closure of edited tracks.
+bool SlidingWindowManager::validateEviction(const WindowJournal& log,MarginalizationReport& report) const {
+    auto& error=report.message;
+    const auto victim=report.removed;
+    const auto fail=[&](const char* text) { error=text; return false; };
+    if(!graph_.validFrom(log.firstNew,&error)) return false;
+    if(order_.size()!=frames_.epochs_.size() || order_.size()!=frames_.records_.size() ||
+       frames_.find(victim) || frames_.epochs_.count(victim) || landmarks_.byFrame_.count(victim) ||
+       graph_.blocks.count(BlockKey::pose(victim)) || graph_.blocks.count(BlockKey::speedBias(victim)))
+        return fail("evicted frame still has live dependencies");
+    auto tomb=landmarks_.absorbedKeys_.lower_bound(KeypointIdentifier(victim.value(),0,0));
+    if(tomb!=landmarks_.absorbedKeys_.end() && tomb->frameId==victim.value())
+        return fail("evicted frame has a consumed view");
+    for(const auto& item:graph_.blocks) if(item.second.owner==victim)
+        return fail("evicted owner retained a parameter");
+    for(const auto& node:log.factors) if(node.mapped().kind==FactorKind::Visual &&
+        landmarks_.byFactor_.count(node.key())) return fail("erased visual factor remains indexed");
+    for(const auto& node:log.bindings) if(landmarks_.byFactor_.count(node.key()))
+        return fail("stale reverse observation binding");
+
+    std::vector<LandmarkId> dirty;
+    dirty.reserve(log.removed.size()+log.tracks.size()+log.views.size());
+    for(const auto& edit:log.tracks) dirty.push_back(edit.id);
+    for(const auto& edit:log.views) dirty.push_back(edit.landmark);
+    for(const auto& node:log.removed) {
+        const auto& key=node.key();
+        const auto& v=node.mapped();
+        dirty.push_back(v.landmark);
+        const auto& frame=landmarks_.inFrame(StateId(key.frameId));
+        const auto& track=landmarks_.ofLandmark(v.landmark);
+        if(landmarks_.find(key) || std::binary_search(frame.begin(),frame.end(),key) ||
+           std::binary_search(track.begin(),track.end(),key)) return fail("erased view remains indexed");
+    }
+    std::sort(dirty.begin(),dirty.end());
+    dirty.erase(std::unique(dirty.begin(),dirty.end()),dirty.end());
+    report.checkedTracks=dirty.size();
+    for(auto id:dirty) {
+        const auto* point=landmarks_.find(id);
+        const auto& keys=landmarks_.ofLandmark(id);
+        const auto rho=graph_.blocks.find({BlockKind::Landmark,id.value()});
+        if(!point) {
+            if(!keys.empty() || rho!=graph_.blocks.end()) return fail("retired landmark retains state");
+            continue;
+        }
+        const auto* anchor=landmarks_.find(point->anchor);
+        if(!anchor || anchor->landmark!=id || !frames_.contains(point->anchor) ||
+           !point->anchorBearing.allFinite() || std::abs(point->anchorBearing.norm()-1)>1e-6 ||
+           point->initialized!=(rho!=graph_.blocks.end()) || keys.empty())
+            return fail("invalid changed landmark anchor");
+        if(point->initialized) {
+            const auto& p=rho->second;
+            if(!p.owner || p.owner->value()!=point->anchor.frameId || p.value.size()!=1 || p.manifold ||
+                p.value[0]<options_.minInverseDepth || p.value[0]>options_.maxInverseDepth)
+                return fail("invalid changed range");
+        }
+        // Deletions preserve the ordering and uniqueness certified at input.
+        for(const auto& key:keys) {
+            const auto* view=landmarks_.find(key);
+            const auto& frame=landmarks_.inFrame(StateId(key.frameId));
+            if(!view || view->landmark!=id || !std::binary_search(frame.begin(),frame.end(),key) ||
+               !frames_.contains(key)) return fail("changed view lost an index");
+            if(view->use==ObservationUse::LiveFactor) {
+                auto binding=landmarks_.byFactor_.find(view->factorId);
+                if(binding==landmarks_.byFactor_.end() || !(binding->second==key) || landmarks_.consumed(key))
+                    return fail("invalid changed live view");
+                if(!validBinding(*view,*point,error)) return false;
+            } else if((view->use==ObservationUse::Absorbed && !landmarks_.consumed(key)) ||
+                      (view->use==ObservationUse::TrackingOnly && view->factorId))
+                return fail("invalid changed view lifecycle");
+        }
+    }
+    return true;
+}
+
 bool SlidingWindowManager::valid(std::string& error) const {
-    if(!graph_.valid(&error) || !landmarks_.valid(error)) return false;
+    // Validate the two independent indexes concurrently before following
+    // any links between them. Keep the same error precedence as serial
+    // validation, and leave small windows on the calling thread.
+    std::string indexError;
+    std::optional<ComputeBudget> quota;
+    JoinedTask<bool> checked;
+    if(options_.numThreads>=3 && graph_.factors.size()>=512 && landmarks_.size()>=128) {
+        try {
+            quota.emplace(2);
+            if(quota->threads()>1) checked=numericWorkers().submit([this,&indexError]{return landmarks_.valid(indexError);});
+        } catch(const std::system_error&) {}
+    }
+    if(!graph_.valid(&error)) return false;
+    if(checked.valid()) {
+        if(!checked.get()) { error=std::move(indexError); return false; }
+    } else if(!landmarks_.valid(error)) return false;
     if(order_.size()!=frames_.epochs_.size() || order_.size()!=frames_.records_.size()) {
         error="window frame cardinality mismatch"; return false;
     }
@@ -397,22 +511,7 @@ bool SlidingWindowManager::valid(std::string& error) const {
             error="observation key is outside attached frame"; return false;
         }
         if(observation.use==ObservationUse::LiveFactor) {
-            auto factor=graph_.factors.find(observation.factorId);
-            const auto& point=landmarks_.landmarks_.at(observation.landmark);
-            unsigned dependencies=0;
-            if(factor!=graph_.factors.end()) for(auto key:factor->second.keys) {
-                if(key==BlockKey::pose(StateId(point.anchor.frameId))) dependencies|=1;
-                if(key==BlockKey::pose(StateId(item.first.frameId))) dependencies|=2;
-                if(key==BlockKey{BlockKind::CameraExtrinsic,0}) dependencies|=4;
-                if(key==BlockKey{BlockKind::Landmark,observation.landmark.value()}) dependencies|=8;
-            }
-            if(factor==graph_.factors.end() || factor->second.kind!=FactorKind::Visual
-                || factor->second.cost->num_residuals()!=2
-                || factor->second.sensorEpoch.value()!=item.first.frameId
-                || (factor->second.lifecycle!=FactorLifecycle::Active && factor->second.lifecycle!=FactorLifecycle::Pending)
-                || dependencies!=15) {
-                error="observation/factor binding mismatch"; return false;
-            }
+            if(!validBinding(observation,landmarks_.landmarks_.at(observation.landmark),error)) return false;
         }
     }
     // Factor IDs have the same order in both indexes, including gaps

@@ -24,6 +24,14 @@
 #include <visual/pose_solver/RelativePoseSolver.hpp>
 #include <visual/pose_solver/RotationPoseSolver.hpp>
 #include <factor/BodyImuFactor.hpp>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 /// \brief cgmli Main namespace of this package.
 namespace cgmli {
     double FrontendAssociationReport::translationConfidence(const Eigen::Vector3d& worldAxis) const {
@@ -48,6 +56,30 @@ namespace cgmli {
         std::string descriptorProfile;
     };
     namespace {
+        // Wall time can include preemption or waits. CPU time covers the
+        // calling thread only, not workers used by a polynomial solver.
+        double threadCpuMs() {
+#ifdef _WIN32
+            FILETIME created,exited,kernel,user;
+            if(GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) {
+                const auto ticks=[](FILETIME t){return (uint64_t(t.dwHighDateTime)<<32)+t.dwLowDateTime;};
+                return double(ticks(kernel)+ticks(user))*1e-4;
+            }
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+            timespec t{};
+            if(!clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)) return t.tv_sec*1000.+t.tv_nsec*1e-6;
+#endif
+            return -1.;
+        }
+        struct PoseTimer {
+            double* output;
+            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            void stop() {
+                if(output) *output+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                output=nullptr;
+            }
+            ~PoseTimer() { stop(); }
+        };
         const char* solverStatusName(pose_solver::SolverStatus status) {
             switch(status) {
             case pose_solver::SolverStatus::Success: return "success";
@@ -144,6 +176,7 @@ namespace cgmli {
     void Frontend::prepareOrb(const cameras::NCameraSystem& rig,bool parallel) {
         const MultiFrame calibration(rig,Time(0,0));
         orbFeatures_.prepare(calibration,parallel);
+        if(numCameras_>1) pose_solver::RelativePoseSolver::prepareGeneralized();
     }
     void Frontend::setOrbMatchingThreshold(int threshold) {
         if (threshold<0 || threshold>kOrbDescriptorBits)
@@ -390,6 +423,8 @@ namespace cgmli {
             }
             auto plan = frontend_association::propose(estimator, options,framesInOut.get(),recovery,&matchingPrediction);
             const auto poseStarted=std::chrono::steady_clock::now();
+            const double cpuStart=threadCpuMs();
+            double absoluteMs=0;
             const auto milliseconds=[](const auto& start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
 // Validate older payloads against this frontend's actual sampling profile, not
 // merely the camera enum. Backend views are const and never edited in place.
@@ -433,6 +468,7 @@ namespace cgmli {
                     (previous->visual==backend::SensorHealth::Valid || (isInitialized_ && trackingLost_));
             }
             const auto solveAbsolute=[&]() {
+                PoseTimer timer{&absoluteMs};
                 decision=PoseDecision{}; decision.T_WB=predicted;
                 if(runRansac3d2d(estimator,plan,decision,false,relativePoseCache.inertialProposals)) {
                     if(consistent(decision)) return true;
@@ -517,7 +553,11 @@ namespace cgmli {
                     addAttemptTiming(failed);
                 }
             }
-            const double poseMs=std::max(0.0,milliseconds(poseStarted)-retryPreparationMs-filteringMs);
+            const double spanMs=milliseconds(poseStarted);
+            const double cpuEnd=threadCpuMs();
+            const double poseMs=std::max(0.0,spanMs-retryPreparationMs-filteringMs);
+            const double otherMs=std::max(0.,poseMs-absoluteMs-relativePoseCache.referenceMs-
+                relativePoseCache.rotationMs-relativePoseCache.generalizedMs);
             if(kfPrior) { keyframeDecision.keyframe=true; keyframeDecision.reason="explicit_prior"; }
             const bool keyframe=keyframeDecision.keyframe;
 // Every accepted frame may keep fresh seed identities. Only promotion
@@ -641,6 +681,11 @@ namespace cgmli {
                     <<" prepare_frames_ms="<<plan.framePreparationMs<<" prepare_map_ms="<<plan.mapPreparationMs
                     <<" prepare_rays_ms="<<plan.rayPreparationMs
                     <<" match_ms="<<plan.matchingMs<<" assign_ms="<<plan.assignmentMs<<" pose_ms="<<poseMs
+                    <<" pose_span_ms="<<spanMs<<" span_thread_cpu_ms="<<(cpuStart>=0 && cpuEnd>=0?cpuEnd-cpuStart:-1.)
+                    <<" absolute_ms="<<absoluteMs<<" reference_ms="<<relativePoseCache.referenceMs
+                    <<" rotation_ms="<<relativePoseCache.rotationMs<<" generalized_ms="<<relativePoseCache.generalizedMs
+                    <<" pose_other_ms="<<otherMs<<" retry_prepare_ms="<<retryPreparationMs
+                    <<" references="<<relativePoseCache.references<<" reference_timeouts="<<relativePoseCache.referenceTimeouts
                     <<" filter_ms="<<filteringMs<<" triangulate_ms="<<triangulationMs<<" commit_ms="<<commitMs
                     <<" jobs="<<plan.matchingJobs<<" cuda_jobs="<<plan.cudaMatchingJobs<<" threads="<<options.matchingThreads
                     <<" device_descriptor_sets="<<plan.residentDescriptorSets
@@ -778,6 +823,7 @@ namespace cgmli {
     bool Frontend::runRansac2d2d(const Estimator& estimator, const frontend_association::Plan& plan,
         PoseDecision& decision, RelativePoseSolveCache* relativeCache) const {
         using Clock=std::chrono::steady_clock;
+        PoseTimer referenceTimer{relativeCache?&relativeCache->referenceMs:nullptr};
         const bool bounded=relativeCache && relativeCache->realtimePolicy;
         if(bounded && relativeCache->deadline==Clock::time_point{}) {
             relativeCache->deadline=Clock::now()+std::chrono::duration_cast<Clock::duration>(
@@ -800,9 +846,17 @@ namespace cgmli {
             return trackTiers.emplace(id,frontend_association::trackEvidence(estimator,id).tier()).first->second;
         };
         double bestScore=-std::numeric_limits<double>::infinity();
+        const auto expired=[&] {
+            if(!bounded || Clock::now()<relativeCache->deadline) return false;
+            ++relativeCache->referenceTimeouts;
+            return true;
+        };
+        if(expired()) return false;
+        const frontend_pose::RelativeRayIndex current(*currentFrame,poseExtrinsics(estimator,*currentFrame));
         for (auto it = plan.sources.rbegin(); it != plan.sources.rend(); ++it) {
-            auto candidate = frontend_pose::relativeInput(*it->second, *currentFrame,
-                poseExtrinsics(estimator, *it->second), poseExtrinsics(estimator, *currentFrame),rank && degraded);
+            if(expired()) return false;
+            if(relativeCache) ++relativeCache->references;
+            auto candidate=current.match(*it->second,poseExtrinsics(estimator,*it->second),rank && degraded);
             double score=static_cast<double>(candidate.data.size());
             if(rank && candidate.data.size()>=poseOptions_.minimumRelativeInliers) {
                 size_t strong=0;
@@ -857,7 +911,7 @@ namespace cgmli {
             return result.success() && result.inliers.size() >= options.minInliers
                 && result.inlierRatio >= poseOptions_.relativeInlierRatio;
         };
-        if(bounded && Clock::now()>=relativeCache->deadline) return false;
+        if(expired()) return false;
         pose_solver::RelativeSolveBudget budget;
         if(bounded) {
             budget.deadline=relativeCache->deadline;
@@ -879,8 +933,11 @@ namespace cgmli {
             && sameRelativeInputExactly(relativeCache->input, input)
             && samePoseExactly(relativeCache->initial, initial)
             && samePoseSolverOptionsExactly(relativeCache->options, options);
+        referenceTimer.stop();
+        PoseTimer rotationTimer{relativeCache?&relativeCache->rotationMs:nullptr};
         const auto rotation = cacheMatches ? relativeCache->rotation :
             pose_solver::RotationPoseSolver(rotationOptions).solve(input.data, &initial,bounded?&budget:nullptr);
+        rotationTimer.stop();
         if(bounded && !cacheMatches) {
             relativeCache->draws+=rotation.iterations;
             relativeCache->verified+=rotation.success() && !rotation.iterations;
@@ -920,8 +977,10 @@ namespace cgmli {
                             rotation.inlierRatio,double(parallax)/input.data.size(),centers.size(),age);
                     }
                 }
-                if (shouldSolve)
+                if (shouldSolve) {
+                    PoseTimer timer{relativeCache?&relativeCache->generalizedMs:nullptr};
                     relative = pose_solver::RelativePoseSolver(options).solve(input.data, &initial,bounded?&budget:nullptr);
+                }
                 if (relativeCache && shouldSolve) {
                     relativeCache->attempted=true;
                     relativeCache->triedReliable.insert(reliable.begin(),reliable.end());

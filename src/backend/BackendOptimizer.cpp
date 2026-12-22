@@ -6,12 +6,15 @@
  * 默认 0.04 秒是后端求解调用预算，不包括装图、统计门控、边缘化和应用回调，也不限制前端局部 refine 的独立预算。
  */
 #include "BackendOptimizer.hpp"
+#include <common/TaskPool.hpp>
 #include "BackendProblem.hpp"
 #include "IncrementalMotion.hpp"
 #include "VisualBatchAudit.hpp"
 #include "GpuRetainedPacking.hpp"
+#include "VisualSphereBatchMath.hpp"
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include <lidar/PointPlaneNormals.hpp>
+#include <lidar/LocalMap.hpp>
 #endif
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
@@ -28,21 +31,12 @@
 namespace cgmli {
     namespace backend {
 #ifdef CGMLI_ENABLE_CUDA_ORB
-        bool detail::solveSmallSchur(double* upper,double* rhs,int dimension) {
-            // Interpret row-major upper as column-major lower, just like cuSOLVER.
-            Eigen::Map<Eigen::MatrixXd> system(upper,dimension,dimension);
-            Eigen::Map<Eigen::VectorXd> step(rhs,dimension);
-            Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(system);
-            if(llt.info()!=Eigen::Success) return false;
-            llt.solveInPlace(step);
-            return step.allFinite();
-        }
         namespace {
             struct OnlineSchurTiming {
                 double cpuNormalMs=0,gpuLaunchMs=0,gpuStepWaitMs=0,gpuTrialMs=0,cpuTrialMs=0;
                 size_t gpuImu=0,gpuPriors=0,cpuFactors=0,directPlanes=0,reusedPlanes=0,rebuiltPlanes=0,historyHits=0;
                 bool resident=false,hostCholesky=false;
-                int linearizations=0;
+                int statusWaits=0,pairedSteps=0,linearizations=0,gradientUpdates=0,refreshRejected=0,hostDownloads=0,factorReuse=0,factorBuilds=0;
             };
             // Only scalar landmarks that appear exclusively in supported visual
             // factors can be eliminated independently. Supported retained
@@ -66,7 +60,11 @@ namespace cgmli {
                 std::vector<double> lifts;
                 int retained=0,dimension=0,ambient=0;
                 ::ceres::Problem::EvaluateOptions cpuOptions;
-                cpuOptions.num_threads=threads;
+                const auto evaluateHost=[&](double* cost,std::vector<double>* residuals,::ceres::CRSMatrix* jacobian) {
+                    ComputeBudget cpu(threads);
+                    cpuOptions.num_threads=cpu.threads();
+                    return problem.Evaluate(cpuOptions,cost,residuals,nullptr,jacobian);
+                };
                 const auto bind=[&](BlockKey key,bool point) {
                     auto& block=graph.blocks.at(key);
                     const auto* manifold=problem.GetManifold(block.value.data());
@@ -159,18 +157,57 @@ namespace cgmli {
                 }
                 if(layout.size()!=cache.batchFactors()) { reason="visual factor outside CUDA batch"; return false; }
                 timing.gpuImu=retainedFactors.imu.size(); timing.gpuPriors=retainedFactors.priors.size();
-                // Direct rows read the accepted/trial host state too. Never enable
-                // a device-resident step merely because the Ceres subset is empty.
                 timing.directPlanes=planes.size();
-                timing.cpuFactors=cpuOptions.residual_blocks.size()+timing.directPlanes;
+                const auto cameraTime=variables.find({BlockKind::CameraTimeOffset,0});
+                const bool canRefresh=timing.directPlanes && timing.gpuImu && timing.gpuPriors &&
+                    !scoped && cpuOptions.residual_blocks.empty() && !pointKeys.empty() &&
+                    std::none_of(variables.begin(),variables.end(),[](const auto& v){
+                        return v.first.isCalibration() && v.first.kind!=BlockKind::CameraTimeOffset;
+                    });
                 std::vector<detail::GpuVariable> gpuVariables;
-                if(!timing.cpuFactors) for(const auto& entry:variables) {
+                if(cpuOptions.residual_blocks.empty() && (!planes.size() || canRefresh)) for(const auto& entry:variables) {
                     detail::GpuVariable v;
                     if(!packBlock(entry.first,v.state)) { gpuVariables.clear(); break; }
                     v.lift=entry.second.lift;
                     gpuVariables.push_back(v);
                 }
+                if(planes.size() && !gpuVariables.empty()) {
+                    retainedFactors.planes.reserve(planes.size());
+                    const bool packed=planes.visitGroups([&](const auto& rows) {
+                        const auto& keys=rows.front().factor->keys;
+                        detail::GpuRetainedBlock pose,speed;
+                        if(!packBlock(keys[0],pose) || !packBlock(keys[1],speed)) return false;
+                        for(size_t i=0;i<rows.size();++i) {
+                            if(i%32==0) retainedFactors.tiles.push_back({pose.offset,speed.offset,pose.column,
+                                speed.column,int(retainedFactors.planes.size()),int(std::min<size_t>(32,rows.size()-i))});
+                            const auto& m=*rows[i].match;
+                            detail::GpuPlane p{};
+                            Eigen::Map<Eigen::Vector3d> n(p.normal),point(p.point);
+                            n=m.invSigma*m.normal;
+                            point=m.pointInBody-m.biasJacobian*m.referenceBias;
+                            p.dt=m.dt;
+                            p.constant=-n.dot(m.center+(.5*m.gravity*m.dt*m.dt)*m.gravityDirection);
+                            Eigen::Map<Eigen::Matrix<double,3,6>> bias(p.bias);
+                            bias=m.biasJacobian;
+                            if(rows[i].loss) {
+                                // PointPlaneNormals accepts only exact Huber losses.
+                                // Outside the quadratic region rho'(s)=delta/sqrt(s).
+                                double rho[3];
+                                rows[i].loss->Evaluate(0x1p40,rho);
+                                p.huber=0x1p20*rho[1];
+                                if(!(rho[1]>0 && rho[1]<1)) return false;
+                            }
+                            retainedFactors.planes.push_back(p);
+                        }
+                        return true;
+                    });
+                    if(!packed) {
+                        retainedFactors.planes.clear(); retainedFactors.tiles.clear();
+                        gpuVariables.clear();
+                    } else if(cameraTime!=variables.end()) retainedFactors.clockColumn=cameraTime->second.column;
+                }
                 timing.resident=!gpuVariables.empty();
+                timing.cpuFactors=cpuOptions.residual_blocks.size()+(timing.resident?0:timing.directPlanes);
 
                 struct TrialState {
                     VisualEvaluationCache& cache;
@@ -205,9 +242,9 @@ namespace cgmli {
                 summary.linear_solver_type_used=scoped ? ::ceres::DENSE_QR : ::ceres::DENSE_SCHUR;
                 const auto started=std::chrono::steady_clock::now();
                 const auto elapsed=[](auto start) { return std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count(); };
-                double lambda=1e-4,increase=2,cost=0,cpuCost=0;
+                double lambda=1e-4,modelLambda=lambda,increase=2,cost=0,cpuCost=0;
                 int acceptedSteps=0;
-                bool newTopology=true,newPoint=true,converged=false;
+                bool newTopology=true,newPoint=true,converged=false,refresh=false;
                 detail::VisualCudaBatch* gpu=nullptr;
                 summary.num_jacobian_evaluations=0;
                 summary.num_residual_evaluations=0;
@@ -216,16 +253,25 @@ namespace cgmli {
                 summary.linear_solver_time_in_seconds=0;
                 for(int i=0;i<maxIterations;++i) {
                     if(i>=minIterations && i>0 && elapsed(started)>=seconds) break;
+                    const bool chord=refresh;
+                    // Freeze the entire curvature, including plane rows and
+                    // damping, for this single chord correction. The ordinary
+                    // LM damping schedule resumes at the next fresh model.
+                    const bool sameSystem=chord && retained<=192;
+                    if(!sameSystem) modelLambda=lambda;
+                    refresh=false;
                     const auto linearStarted=std::chrono::steady_clock::now();
                     bool cpuValid=true;
                     if(newPoint) {
                         if(!timing.resident || newTopology) for(const auto& entry:variables) {
                             const auto& v=entry.second;
-                            if(v.manifold) {
-                                if(!v.manifold->PlusJacobian(v.block->value.data(),lifts.data()+v.lift)) {
-                                    reason="invalid manifold lift"; return false;
-                                }
-                            } else for(int j=0;j<v.width;++j) lifts[v.lift+j*v.width+j]=1;
+                            if(!chord) {
+                                if(v.manifold) {
+                                    if(!v.manifold->PlusJacobian(v.block->value.data(),lifts.data()+v.lift)) {
+                                        reason="invalid manifold lift"; return false;
+                                    }
+                                } else for(int j=0;j<v.width;++j) lifts[v.lift+j*v.width+j]=1;
+                            }
                             for(int j=0;j<v.width;++j) {
                                 const double x=timing.resident?0:v.block->value[j];
                                 lower[v.column+j]=lowerBound(*v.block)-x;
@@ -233,7 +279,10 @@ namespace cgmli {
                             }
                         }
                         const auto launchStarted=std::chrono::steady_clock::now();
-                        if(timing.resident && !newTopology) {
+                        if(chord) {
+                            if(!gpu || !gpu->refreshAcceptedGradient()) { reason="CUDA gradient refresh failed"; return false; }
+                            ++timing.gradientUpdates;
+                        } else if(timing.resident && !newTopology) {
                             if(!gpu->linearizeResident()) { reason="CUDA resident linearization failed"; return false; }
                         } else {
                             gpu=cache.linearizeSchur(layout,lifts,retained,int(pointKeys.size()),newTopology);
@@ -246,12 +295,15 @@ namespace cgmli {
                             }
                             if(!gpu->linearizeRetained()) { reason="CUDA retained normal assembly failed"; return false; }
                         }
+                        if(timing.cpuFactors && !gpu->prepareMixedSolve()) {
+                            reason="CUDA mixed normal download failed"; return false;
+                        }
                         timing.gpuLaunchMs+=1000*elapsed(launchStarted);
                         newTopology=false;
                         // Overlap unsupported host factors with the device linearization.
                         const auto cpuStarted=std::chrono::steady_clock::now();
                         if(!cpuOptions.residual_blocks.empty()) {
-                            cpuValid=problem.Evaluate(cpuOptions,&cpuCost,&cpuResiduals,nullptr,&cpuJacobian) &&
+                            cpuValid=evaluateHost(&cpuCost,&cpuResiduals,&cpuJacobian) &&
                                 cpuJacobian.num_cols==retained;
                             if(cpuValid) {
                                 const Eigen::Map<const Sparse> J(cpuJacobian.num_rows,cpuJacobian.num_cols,
@@ -259,25 +311,36 @@ namespace cgmli {
                                 cpuH=Eigen::MatrixXd(J.transpose()*J);
                                 cpuG=J.transpose()*Eigen::Map<const Eigen::VectorXd>(cpuResiduals.data(),cpuResiduals.size());
                             }
-                        } else if(planes.size()) {
-                            cpuH.setZero(); cpuG.setZero(); cpuCost=0;
+                        } else if(!timing.resident && planes.size()) {
+                            if(!sameSystem) cpuH.setZero();
+                            cpuG.setZero(); cpuCost=0;
                         }
-                        if(cpuValid && planes.size()) {
+                        if(cpuValid && !timing.resident && planes.size()) {
                             const bool first=!planes.reused() && !planes.rebuilt();
-                            cpuValid=planes.accumulate(cpuCost,&cpuH,&cpuG);
+                            cpuValid=planes.accumulate(cpuCost,sameSystem?nullptr:&cpuH,&cpuG);
                             if(first) timing.historyHits=planes.reused();
                         }
                         timing.cpuNormalMs+=1000*elapsed(cpuStarted);
-                        ++summary.num_jacobian_evaluations;
-                        ++timing.linearizations;
+                        if(!chord) {
+                            ++summary.num_jacobian_evaluations;
+                            ++timing.linearizations;
+                        }
                     }
                     detail::VisualSchurStep step;
                     const auto reduceStarted=std::chrono::steady_clock::now();
-                    const bool reduced=cpuValid && gpu->solveOnline(lambda,timing.cpuFactors?cpuH.data():nullptr,
-                        timing.cpuFactors?cpuG.data():nullptr,lower,upper,newPoint,step);
+                    const bool reduced=cpuValid && gpu->solveOnline(modelLambda,timing.cpuFactors?cpuH.data():nullptr,
+                        timing.cpuFactors?cpuG.data():nullptr,lower,upper,newPoint,step,
+                        timing.resident && canRefresh && !chord && retained<=192 && maxIterations-i>=3);
+                    if(timing.resident && !step.fromPair) ++timing.statusWaits;
+                    if(step.fromPair) ++timing.pairedSteps;
                     const double stepSeconds=elapsed(reduceStarted);
                     timing.gpuStepWaitMs+=1000*stepSeconds;
                     timing.hostCholesky=step.hostCholesky;
+                    timing.hostDownloads+=step.hostDownloads;
+                    if(step.hostCholesky || timing.resident) {
+                        if(step.reusedFactor) ++timing.factorReuse;
+                        else ++timing.factorBuilds;
+                    }
                     if(!cpuValid || !reduced) { reason=cpuValid?"CUDA Schur step failed":"retained factor evaluation failed"; return false; }
                     if(newPoint) {
                         const double linearizedCost=step.cost+cpuCost;
@@ -293,7 +356,7 @@ namespace cgmli {
                     const double predicted=step.predictedReduction;
                     double nextCost=0,gain=-1;
                     if(timing.resident) {
-                        if(step.trialValid && step.maxIncrement<1e-10) { converged=true; break; }
+                        if(step.trialValid && step.maxIncrement<1e-10 && !chord) { converged=true; break; }
                         if(step.trialValid && predicted>0 && std::isfinite(predicted)) {
                             nextCost=step.trialCost;
                             gain=(cost-nextCost)/predicted;
@@ -302,7 +365,14 @@ namespace cgmli {
                     } else {
                         const Eigen::Map<const Eigen::VectorXd> delta(step.increment,dimension);
                         if(!delta.allFinite()) { reason="nonfinite CUDA Schur step"; return false; }
-                        if(delta.lpNorm<Eigen::Infinity>()<1e-10) { converged=true; break; }
+                        const bool tiny=delta.lpNorm<Eigen::Infinity>()<1e-10;
+                        if(chord && (tiny || !(predicted>0) || !std::isfinite(predicted))) {
+                            ++timing.refreshRejected;
+                            ::ceres::IterationSummary iteration; iteration.iteration=i+1;
+                            summary.iterations.push_back(iteration);
+                            continue; // rebuild at the accepted point before declaring convergence
+                        }
+                        if(tiny) { converged=true; break; }
                         if(!(predicted>0) || !std::isfinite(predicted)) {
                             lambda*=increase; increase*=2; newPoint=false;
                             ::ceres::IterationSummary iteration; iteration.iteration=i+1;
@@ -328,7 +398,7 @@ namespace cgmli {
                             const auto cpuStarted=std::chrono::steady_clock::now();
                             timing.gpuTrialMs+=1000*elapsed(costStarted);
                             if(visualValid && (cpuOptions.residual_blocks.empty() ||
-                                problem.Evaluate(cpuOptions,&nonvisual,nullptr,nullptr,nullptr)) &&
+                                evaluateHost(&nonvisual,nullptr,nullptr)) &&
                                 (!planes.size() || planes.accumulate(nonvisual))) {
                                 nextCost=visual+nonvisual;
                                 if(std::isfinite(nextCost)) gain=(cost-nextCost)/predicted;
@@ -342,18 +412,30 @@ namespace cgmli {
                     ::ceres::IterationSummary iteration;
                     iteration.iteration=i+1;
                     summary.iterations.push_back(iteration);
-                    if(std::isfinite(gain) && gain>1e-3) {
+                    if(std::isfinite(gain) && gain>(chord?.5:1e-3)) {
                         if(timing.resident) gpu->acceptResident();
                         else accepted.swap(candidate);
                         ++acceptedSteps;
-                        converged=cost-nextCost<=1e-6*std::max(1.0,cost);
+                        converged=!chord && cost-nextCost<=1e-6*std::max(1.0,cost);
+                        // Moving bearings depend on camera time. A larger
+                        // clock correction needs a fresh lift and timed rays.
+                        refresh=canRefresh && !converged &&
+                            (cameraTime==variables.end() || std::abs(timing.resident?step.clockIncrement:step.increment[cameraTime->second.column])<=5e-5) &&
+                            detail::sphere_batch::reuseAfterStep(chord,gain,maxIterations-i-1);
                         cost=nextCost;
                         lambda=std::max(1e-12,lambda*std::max(1.0/3,1-std::pow(2*gain-1,3)));
                         increase=2; newPoint=true;
                         if(converged) break;
                     } else {
                         if(!timing.resident) trial.write(accepted);
-                        lambda*=increase; increase*=2; newPoint=false;
+                        if(chord) {
+                            ++timing.refreshRejected;
+                            newPoint=true; // retry with fresh derivatives, never damp the stale model
+                        } else {
+                            // A speculative correction has overwritten the RHS.
+                            // A rejected first trial must restore the model at the old point.
+                            lambda*=increase; increase*=2; newPoint=step.paired;
+                        }
                     }
                 }
                 if(!acceptedSteps && !converged) { reason="no acceptable CUDA Schur trial"; return false; }
@@ -377,7 +459,7 @@ namespace cgmli {
                 summary.termination_type=converged ? ::ceres::CONVERGENCE : ::ceres::NO_CONVERGENCE;
                 summary.message=timing.resident?"Device-resident CUDA solve":"CUDA solve with host factors";
                 timing.reusedPlanes=planes.reused(); timing.rebuiltPlanes=planes.rebuilt();
-                if(!scoped) planeHistory=planes.history();
+                if(!scoped) planeHistory=timing.resident?nullptr:planes.history();
                 trial.keep=true;
                 result=std::move(summary);
                 return true;
@@ -501,11 +583,8 @@ namespace cgmli {
             std::vector<FactorId>& rejectedLidar) const {
             auto& entries=scratch.entries;
             rejected=0;
-            const size_t count=entries.size()<128?1:std::min<size_t>(size_t(threads),(entries.size()+31)/32);
-            if(scratch.buffers.empty()) {
-                scratch.buffers.reserve(count);
-                for(size_t i=0;i<count;++i) scratch.buffers.emplace_back(scratch.maxResidualSize);
-            }
+            const size_t count=entries.size()<128?1:std::min<size_t>({4,size_t(threads),(entries.size()+31)/32});
+            while(scratch.buffers.size()<count) scratch.buffers.emplace_back(scratch.maxResidualSize);
             std::atomic<size_t> next{0};
             const auto work=[&](size_t workerIndex) {
                 auto& buffer=scratch.buffers[workerIndex];
@@ -531,13 +610,7 @@ namespace cgmli {
                     }
                 }
             };
-            // The MSVC async runtime can reuse its workers. Keep futures local
-            // so outstanding tasks finish before the captured buffers expire.
-            std::vector<std::future<void>> workers;
-            workers.reserve(count-1);
-            for(size_t i=1;i<count;++i) workers.push_back(std::async(std::launch::async,work,i));
-            work(0);
-            for(auto& worker:workers) worker.get();
+            parallelSlots(count,threads,work);
 
             const auto statisticsStarted=std::chrono::steady_clock::now();
             evaluated={}; admitted={};
@@ -1090,6 +1163,7 @@ namespace cgmli {
                         out.schurIndependent=workspace->schur;
                         ++out.problemReuses;
                     }
+                    out.peakLandmarks=std::max(out.peakLandmarks,out.activeLandmarks);
                     const bool schur=workspace->schur;
                     hasResidual=workspace->hasPrior || !workspace->residuals.empty();
                     out.problemBuildMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-buildStarted).count();
@@ -1179,7 +1253,6 @@ namespace cgmli {
                         solver.max_solver_time_in_seconds = minimumRemaining>0
                             ?std::numeric_limits<double>::max():std::max(1e-9,timeRemaining);
                         if(minimumRemaining>0) solver.callbacks.push_back(&timer);
-                        solver.num_threads = numThreads;
                         solver.minimizer_progress_to_stdout = false;
                          solveStarted=std::chrono::steady_clock::now();
                          bool nativeSchur=false,hostCholesky=false;
@@ -1189,6 +1262,9 @@ namespace cgmli {
                             requested.allowOnlineSchur && options_.visualBatchMode==VisualBatchMode::Schur) {
                              std::string reason;
                              OnlineSchurTiming timing;
+                             // The final inlier correction should not inherit a
+                             // pre-rejection plane Jacobian at another pose.
+                             if(pass>0) nextPlanes.reset();
                              nativeSchur=solveVisualSchur(graph,*workspace,options_.visualHuberScale,budget,
                                  minimumRemaining,numThreads,timeRemaining,scoped,nextPlanes,summary,timing,reason);
                              publishPlanes=nativeSchur && !scoped;
@@ -1202,6 +1278,8 @@ namespace cgmli {
                                  LOG(INFO)<<"[OnlineSchur] frame="<<currentFrame.value()<<" accepted="<<nativeSchur
                                      <<" pass="<<pass<<" attempt_ms="<<attempt<<" factors="<<workspace->visualCache.batchFactors()
                                      <<" linearizations="<<timing.linearizations
+                                     <<" host_downloads="<<timing.hostDownloads<<" factor_reuse="<<timing.factorReuse
+                                     <<" factor_builds="<<timing.factorBuilds<<" gradient_updates="<<timing.gradientUpdates<<" refresh_rejected="<<timing.refreshRejected
                                      <<" cpu_normal_ms="<<timing.cpuNormalMs<<" gpu_launch_ms="<<timing.gpuLaunchMs
                                      <<" gpu_step_wait_ms="<<timing.gpuStepWaitMs<<" gpu_trial_ms="<<timing.gpuTrialMs
                                      <<" cpu_trial_ms="<<timing.cpuTrialMs<<" scoped="<<scoped
@@ -1209,6 +1287,7 @@ namespace cgmli {
                                     <<" direct_planes="<<timing.directPlanes
                                     <<" history_plane_rows="<<timing.historyHits<<" reused_plane_rows="<<timing.reusedPlanes
                                     <<" rebuilt_plane_rows="<<timing.rebuiltPlanes
+                                     <<" status_waits="<<timing.statusWaits<<" paired_steps="<<timing.pairedSteps
                                      <<" resident="<<timing.resident<<" host_cholesky="<<timing.hostCholesky
                                      <<" reason="<<(nativeSchur?"accepted":reason);
                              if(!nativeSchur && !minimumRemaining)
@@ -1220,8 +1299,9 @@ namespace cgmli {
                             visualCount && options_.linearSolver==BackendLinearSolver::DenseSchur) {
                              auto candidate=history?history->motion:nullptr;
                              detail::MotionStats stats;
+                             ComputeBudget cpu(numThreads);
                              motionSolved=detail::solveMotion(graph,*workspace,currentFrame,candidate,budget,
-                                 minimumRemaining,numThreads,timeRemaining,summary,stats);
+                                 minimumRemaining,cpu.threads(),timeRemaining,summary,stats);
                              if(motionSolved) nextMotion=std::move(candidate);
                              else if(!minimumRemaining) solver.max_solver_time_in_seconds=std::max(1e-9,
                                  timeRemaining-std::chrono::duration<double>(std::chrono::steady_clock::now()-solveStarted).count());
@@ -1248,6 +1328,8 @@ namespace cgmli {
                              }
 #endif
                              if(scoped) workspace->visualCache.setBatchMode(VisualBatchMode::Reference);
+                             ComputeBudget cpu(numThreads);
+                             solver.num_threads=cpu.threads();
                              ::ceres::Solve(solver, &problem, &summary);
                          }
                         out.ceresMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-solveStarted).count();

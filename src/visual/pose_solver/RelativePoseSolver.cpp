@@ -8,8 +8,10 @@
 #include <visual/pose_solver/RelativePoseSolver.hpp>
 #include "PoseEstimatorAdapter.hpp"
 #include "BudgetedRansac.hpp"
-#include <opencv2/core/utility.hpp>
+#include <common/TaskPool.hpp>
 #include <array>
+#include <mutex>
+#include <glog/logging.h>
 #include <PoseLib/solvers/gen_relpose_6pt.h>
 #include <PoseLib/solvers/relpose_5pt.h>
 #include <PoseLib/robust/ransac_impl.h>
@@ -52,10 +54,9 @@ namespace cgmli {
                                 job.sample=drawMinimalSample();
                                 job.models.clear();
                             }
-                            cv::parallel_for_(cv::Range(0,int(batch_.size())),[&](const cv::Range& r) {
-                                for(int i=r.start;i<r.end;++i)
-                                    if(!budget_->expired()) solveSample(batch_[i].sample,&batch_[i].models);
-                            },double(batch_.size()));
+                            parallelSlots(batch_.size(),4,[&](size_t i) {
+                                if(!budget_->expired()) solveSample(batch_[i].sample,&batch_[i].models);
+                            });
                             batchCursor_=0;
                         }
                         models->swap(batch_[batchCursor_++].models);
@@ -267,6 +268,31 @@ namespace cgmli {
                 Eigen::Vector3d centre1_, centre2_;
                 const RelativeSolveBudget* budget_;
             };
+        }
+        void RelativePoseSolver::prepareGeneralized() {
+            static std::once_flag once;
+            std::call_once(once,[] {
+                const auto start=std::chrono::steady_clock::now();
+                // Local non-central rays. Do not draw samples from the live
+                // estimator or touch camera calibration, frame IDs or tracks.
+                const Eigen::Vector3d points[]={{.3,-.4,2.1},{-.6,.2,3.2},{.1,.7,4.5},
+                    {.9,.5,2.8},{-.5,-.9,3.7},{.8,-.1,5.1}};
+                const Eigen::Matrix3d R=Eigen::AngleAxisd(.08,Eigen::Vector3d::UnitY()).toRotationMatrix();
+                const Eigen::Vector3d t(.13,-.02,.05);
+                std::vector<Eigen::Vector3d> p1(6),p2(6),x1(6),x2(6);
+                for(int i=0;i<6;++i) {
+                    p1[i]=Eigen::Vector3d(.2*(i%2),0.,0.);
+                    p2[i]=Eigen::Vector3d(.2*((i/2)%2),0.,0.);
+                    x1[i]=(points[i]-p1[i]).normalized();
+                    x2[i]=(R*points[i]+t-p2[i]).normalized();
+                }
+                parallelSlots(4,4,[&](size_t) {
+                    std::vector<poselib::CameraPose> unused;
+                    poselib::gen_relpose_6pt(p1,x1,p2,x2,&unused);
+                });
+                LOG(INFO)<<"[Timing][SixPointWarmup] total_ms="<<
+                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            });
         }
         PoseSolverResult RelativePoseSolver::solve(const RelativePoseCorrespondences& correspondences,
             const kinematics::Transformation* initialT_S1S2) const {

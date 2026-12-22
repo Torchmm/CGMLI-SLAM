@@ -32,6 +32,11 @@ public:
     size_t rebuilt() const { return rebuilt_; }
     bool add(const backend::FactorRecord&,Block pose,Block speed);
     size_t size() const { return count_; }
+    // Export only rows that passed the direct-factor eligibility checks.
+    template<class Visitor> bool visitGroups(Visitor visit) const {
+        for(const auto& group:groups_) if(!visit(group.second.rows)) return false;
+        return true;
+    }
     // Add to the other CPU factors. A trial needs only the robust cost.
     bool accumulate(double& cost,Matrix* H=nullptr,Eigen::VectorXd* g=nullptr) const;
     // Marginalization also needs the robustified row norm (not twice the

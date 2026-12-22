@@ -269,6 +269,10 @@ int runReplay(const fs::path& config,bool headless,bool forceViewer,bool offscre
     cgmli::ViParameters parameters{};
     cgmli::ViParametersReader reader(config.u8string());
     if(!reader.getParameters(parameters)) throw std::runtime_error("Cannot read estimator configuration");
+    // This executable owns OpenCV startup. Explicit camera/matching jobs
+    // already run in parallel. Avoid a second team inside each resize/blur.
+    // Do not change process-wide OpenCV state in the embeddable pipeline.
+    cv::setNumThreads(1);
     auto& display=parameters.output;
     if(headless) display.display_matches=display.display_overhead=display.display_lidar=false;
     if(forceViewer) {

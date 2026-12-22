@@ -160,6 +160,16 @@ void pointPlaneNormalParity() {
     const auto saved=assemble(batch,false,0);
     // Reusing a group may change robust weights, including crossing Huber's knee.
     speed[1][0]+=150.;
+    {
+        double shiftedCost=0,referenceCost=0;
+        auto shift=Eigen::VectorXd::Zero(30).eval(),reference=shift;
+        Batch::Matrix normal=Batch::Matrix::Zero(30,30);
+        const auto previous=saved.history();
+        require(saved.accumulate(shiftedCost,nullptr,&shift) && previous==saved.history()
+            && batch.accumulate(referenceCost,&normal,&reference) && shift.isApprox(reference,1.e-10)
+            && shiftedCost==referenceCost,"point-plane chord must update Huber gradient without changing curvature");
+        require(!batch.accumulate(shiftedCost,nullptr,&shift),"a gradient refresh needs a cached plane model");
+    }
     assemble(saved,true,64);
     speed[1][0]-=150.;
     const auto oldPose=pose[0][0];

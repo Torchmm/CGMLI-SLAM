@@ -148,6 +148,29 @@ void pooledRelativeAndLoopFrames() {
     Fixture f; const auto truth=f.first*f.relative;
     const auto first=f.frame(1,f.first),second=f.frame(2,truth);
     const auto input=fp::relativeInput(*first,*second,f.extrinsics,f.extrinsics);
+    const fp::RelativeRayIndex current(*second,f.extrinsics);
+    require(current.match(*second,f.extrinsics,false).data.empty(),"a frame cannot reference itself");
+    // Insert an unrelated history candidate between two lookups. Only
+    // landmark 1 overlaps and none of its keys may leak into the next match.
+    const auto sparse=f.frame(3,f.first);
+    for(size_t c=0;c<sparse->numFrames();++c)
+        for(size_t k=0;k<sparse->numKeypoints(c);++k)
+            if(sparse->landmarkId(c,k)!=1) sparse->setLandmarkId(c,k,1000+c*100+k);
+    const auto intersection=current.match(*sparse,f.extrinsics,false);
+    require(intersection.data.size()==1 && intersection.observations.size()==1 &&
+        intersection.observations.front().landmark==LandmarkId(1) &&
+        intersection.observations.front().first.frameId==3 &&
+        intersection.observations.front().second.frameId==2,"history must intersect the current landmark set");
+    const auto cached=current.match(*first,f.extrinsics,false);
+    require(cached.data.size()==input.data.size() && cached.observations.size()==input.observations.size(),
+        "reusable current rays preserve support");
+    for(size_t i=0;i<input.data.size();++i)
+        require(cached.observations[i].first==input.observations[i].first &&
+            cached.observations[i].second==input.observations[i].second &&
+            cached.observations[i].landmark==input.observations[i].landmark &&
+            cached.data[i].ray_S1.direction==input.data[i].ray_S1.direction &&
+            cached.data[i].ray_S2.direction==input.data[i].ray_S2.direction,
+            "relative ray cache must preserve pair identity, direction and order");
     std::set<LandmarkId> unique; std::set<std::pair<size_t,size_t>> pairs;
     for(const auto& observation:input.observations) {
         require(unique.insert(observation.landmark).second,"one independent pair per landmark");

@@ -265,6 +265,15 @@ void HiltiBinReader::index() {
         << " source="<<(reused?"index.csv":"binary_scan")<<" elapsed_ms="
         <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
 }
+// Called after the delivery thread and all decoders have joined.
+void HiltiBinReader::stopReadAhead() {
+    streamingReadAhead_=false;
+    for(auto& cursor:cursors_) {
+        cursor.pages.reset();
+        cursor.buffer.reset();
+        cursor.nextOffset=0;
+    }
+}
 // 按索引 seek 后核对实际头和长度，受互斥保护的 seek/read 不能与另一线程共享文件游标竞争。
 HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
     const auto& expected=records_.at(record);
@@ -273,21 +282,62 @@ HiltiBinReader::RawRecord HiltiBinReader::load(size_t record,bool readPayload) {
     std::unique_lock<std::mutex> lock(cursor.mutex);
     const auto previous=cursor.nextOffset;
     cursor.nextOffset=0; // A failed read must force a seek on the next call.
-    if(previous!=expected.offset) seek(input,expected.offset);
-    std::array<uint8_t,32> bytes; readExact(input,bytes.data(),bytes.size());
+    const auto fileBytes=fileSizes_.at(expected.fileId);
+    if(expected.offset>fileBytes || fileBytes-expected.offset<32) fail("invalid indexed record offset");
+    const auto& fileTopic=fileTopics_[expected.fileId];
+    const bool sequential=streamingReadAhead_ && readPayload && !fileTopic.empty();
+    // A page worker owns the stream until it is joined. A seek, a skipped
+    // payload, or recovery from a failed read invalidates the entire queue.
+    if(previous!=expected.offset || (!sequential && cursor.pages)) {
+        cursor.pages.reset();
+        cursor.buffer.reset();
+        cursor.position=cursor.available=cursor.page=0;
+        seek(input,expected.offset);
+    }
+    const bool inertial=fileTopic==topics_.imu;
+    const size_t pageSize=inertial?128u<<10:2u<<20;
+    if(sequential && !cursor.pages) {
+        // Store compressed bytes ahead of decoding. At most 24 MiB queued
+        // per image/scan file and 1 MiB for IMU, plus one current page each.
+        const auto remaining=fileBytes-expected.offset;
+        const auto pages=size_t(1+(remaining-1)/pageSize);
+        cursor.pages=std::make_unique<Cursor::Pages>(0,pages,inertial?8:12,
+            [&input,remaining,pageSize](size_t i) {
+                const auto size=size_t(std::min<uint64_t>(remaining-uint64_t(i)*pageSize,pageSize));
+                std::unique_ptr<char[]> bytes(new char[size]);
+                readExact(input,bytes.get(),size);
+                return bytes;
+            });
+    }
+    uint64_t offset=expected.offset;
+    const auto read=[&](void* destination,size_t count) {
+        if(!sequential) { readExact(input,destination,count); return; }
+        auto* out=static_cast<char*>(destination);
+        while(count) {
+            if(cursor.position==cursor.available) {
+                if(offset>=fileBytes) fail("truncated record");
+                cursor.buffer=cursor.pages->take(cursor.page++).value;
+                cursor.available=size_t(std::min<uint64_t>(fileBytes-offset,pageSize));
+                cursor.position=0;
+            }
+            const size_t part=std::min(count,cursor.available-cursor.position);
+            std::memcpy(out,cursor.buffer.get()+cursor.position,part);
+            cursor.position+=part; out+=part; count-=part; offset+=part;
+        }
+    };
+    std::array<uint8_t,32> bytes; read(bytes.data(),bytes.size());
     RawRecord result; result.index=header(bytes,expected.offset);
     result.index.fileId=expected.fileId;
     if(result.index.kind!=expected.kind || result.index.sensorNs!=expected.sensorNs || result.index.bagNs!=expected.bagNs
         || (!expected.deferredHeader && (result.index.metadataBytes!=expected.metadataBytes || result.index.payloadBytes!=expected.payloadBytes))) fail("container changed after indexing");
-    const auto& item=result.index; const auto fileBytes=fileSizes_.at(expected.fileId);
-    if(expected.offset>fileBytes || fileBytes-expected.offset<32) fail("invalid indexed record offset");
+    const auto& item=result.index;
     const uint64_t remaining=fileBytes-expected.offset-32;
     if(item.metadataBytes>limits_.maximumMetadataBytes || item.payloadBytes>limits_.maximumPayloadBytes
         || item.metadataBytes>remaining || item.payloadBytes>remaining-item.metadataBytes
         || (expected.deferredHeader && expected.recordBytes!=32+uint64_t(item.metadataBytes)+item.payloadBytes)) fail("invalid/changed indexed record size");
     result.index.camera=expected.camera;
-    std::string json(item.metadataBytes,'\0'); readExact(input,json.data(),json.size());
-    if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); readExact(input,result.payload.data(),result.payload.size()); }
+    std::string json(item.metadataBytes,'\0'); read(json.data(),json.size());
+    if(readPayload) { result.payload.resize(size_t(item.payloadBytes)); read(result.payload.data(),result.payload.size()); }
     cursor.nextOffset=expected.offset+32+item.metadataBytes+(readPayload?item.payloadBytes:0);
     lock.unlock();
     result.metadata=YAML::Load(json);

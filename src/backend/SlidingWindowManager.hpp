@@ -154,7 +154,9 @@ namespace cgmli {
             // Only FixedLagBackend::step can supply an independent rollback
             // checkpoint. Public marginalize() always protects its own inputs.
             MarginalizationReport marginalizeImpl(MarginalizationPolicy policy,
-                const LandmarkReanchorHook& reanchor,bool checkpointed);
+                const LandmarkReanchorHook& reanchor,bool checkpointed,WindowJournal* log=nullptr);
+            bool validateEviction(const WindowJournal& log,MarginalizationReport& report) const;
+            bool validBinding(const WindowObservation& observation,const WindowLandmark& point,std::string& error) const;
             /// Adopt already-private topology while copying only the small frame/
             /// order/history shell. Avoid cloning the original graph a second time.
             SlidingWindowManager(const SlidingWindowManager& source,BackendGraph&& graph,LandmarkStore&& landmarks,FrameStore&& frames);
@@ -165,7 +167,7 @@ namespace cgmli {
             /// Retry queued factors after inserting dependencies or updating health.
             void activatePending();
             /// Release terminal cost/loss ownership after recording a lightweight event.
-            void collectTerminalFactors(std::vector<KeypointIdentifier>* rejectedVisual=nullptr);
+            void collectTerminalFactors(std::vector<KeypointIdentifier>* rejectedVisual=nullptr,WindowJournal* log=nullptr);
             void record(const FactorRecord& f);
             bool ready(const FactorRecord& f) const;
             bool healthy(const FactorRecord& f) const;
@@ -193,7 +195,7 @@ namespace cgmli {
             /// edges are replaced, never both replayed and absorbed into the prior.
             bool prepareEviction(MarginalizationReport& report,BackendGraph& graph,LandmarkStore& landmarks,
                 FrameStore& frames,std::vector<FactorEvent>& discarded,
-                std::map<LandmarkId,std::string>& reasons,std::string& error);
+                std::map<LandmarkId,std::string>& reasons,std::string& error,WindowJournal* log);
             BackendOptions options_;
             Marginalizer marginalizer_;
             BackendGraph graph_; // Owns parameter buffers, live measurements, and the current prior.

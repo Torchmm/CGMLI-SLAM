@@ -1,11 +1,13 @@
 // Standalone regression source. Not part of the application target and NOT executed
 // in the static-only implementation task. Link backend + project camera/time sources.
 #include <debug/ModuleDebug.hpp>
+#include <common/TaskPool.hpp>
 #include <debug/ModuleDebugArtifacts.hpp>
 #include <backend/ViSlamBackend.hpp>
 #include <backend/BackendFactors.hpp>
 #include <backend/BackendOptimizer.hpp>
 #include <backend/WindowVisualFactor.hpp>
+#include <backend/VisualSphereBatchMath.hpp>
 #ifdef CGMLI_ENABLE_CUDA_ORB
 #include <cuda_runtime_api.h>
 #endif
@@ -24,6 +26,13 @@
 #include <thread>
 #include <cstdlib>
 
+namespace cgmli { namespace backend {
+struct WindowTransactionRegression {
+    static void blockPublication(FixedLagBackend& backend) {
+        backend.revision_=std::numeric_limits<uint64_t>::max();
+    }
+};
+} }
 using namespace cgmli;
 using namespace cgmli::backend;
 namespace {
@@ -486,7 +495,16 @@ void redundantFrameKeepsTracksSparse() {
         && window.addObservation(LandmarkId(2),{9,0,1},error)
         && window.addObservation(LandmarkId(2),{9,1,1},error)
         && window.addObservation(LandmarkId(3),{9,0,2},error),"mixed-policy views");
-    const auto oldest=window.marginalize(MarginalizationPolicy::MARGIN_OLD);
+    const auto checkEviction=[&](MarginalizationPolicy policy) {
+        const auto previous=window.landmarks().observations();
+        auto result=window.marginalize(policy);
+        std::vector<KeypointIdentifier> removed;
+        for(const auto& entry:previous) if(!window.landmarks().find(entry.first)) removed.push_back(entry.first);
+        require(!removed.empty() && removed==result.removedObservations,
+            "eviction receipt must match ordered observation difference without duplicates");
+        return result;
+    };
+    const auto oldest=checkEviction(MarginalizationPolicy::MARGIN_OLD);
     require(oldest.success && oldest.priorLandmarks==0 && window.graph().prior,
         "oldest track elimination produces a state/calibration prior, without retained rho");
     require(!window.landmarks().find(LandmarkId(1)) && window.landmarks().find(LandmarkId(2))
@@ -495,7 +513,7 @@ void redundantFrameKeepsTracksSparse() {
     require(window.addObservation(LandmarkId(2),{10,0,1},error)
         && window.addObservation(LandmarkId(2),{10,1,1},error)
         && window.addObservation(LandmarkId(3),{10,0,2},error),"post-prior views");
-    const auto second=window.marginalize(MarginalizationPolicy::MARGIN_SECOND_NEW);
+    const auto second=checkEviction(MarginalizationPolicy::MARGIN_SECOND_NEW);
     require(second.success && second.priorLandmarks==0 && second.resetPriorUnchanged && second.resetPriorProtectedBlocks>0
         && window.landmarks().find(LandmarkId(2))
         && window.valid(error),"prior-only pose elimination must not couple retained landmarks");
@@ -649,6 +667,19 @@ void oldestSchurKeepsIdentityWithoutReusingEvidence() {
     require(window.landmarks().find(LandmarkId(1))->initialized && window.graph().factors.at(retained).cost==retainedCost
         && window.landmarks().find(LandmarkId(1))->initializationCount==2 && window.valid(error),
         "fresh mature range and its live stereo factor survive consumed-only incidence");
+}
+void schurGradientRefresh() {
+    namespace sb=cgmli::backend::detail::sphere_batch;
+    // A Huber row initially had raw norm 8, scale 2, and stored J/2.
+    // At norm 10 its refreshed robust gradient must be J' r / 5.
+    require(std::abs(.5*sb::gradientScale(2.,16.,100.)-.2)<1e-14,"Huber gradient outside cutoff");
+    require(std::abs(.5*sb::gradientScale(2.,16.,1.)-1.)<1e-14,"old outlier became inlier");
+    require(std::abs(sb::gradientScale(2.,0.,25.)-.4)<1e-14,"old inlier became outlier");
+    require(sb::gradientScale(0.,0.,0.)==1.,"ordinary least squares at zero");
+    require(sb::reuseAfterStep(false,1.,3) && !sb::reuseAfterStep(true,1.,3) &&
+        !sb::reuseAfterStep(false,.1,3) && !sb::reuseAfterStep(false,1.,1) &&
+        !sb::reuseAfterStep(false,std::numeric_limits<double>::quiet_NaN(),3),
+        "reuse needs agreement, a fresh model and room for exact correction");
 }
 void visualPoseCacheMatchesUncachedTrials() {
     Fixture f; FixedLagBackend backend; initialize(backend,f); std::string error;
@@ -1163,6 +1194,318 @@ void conditionedMotionAndRollback() {
     require(full.accepted && backend.window().estimate(StateId(2))->speedBias[0]>.49,
         "joint solve failed to refine the previously frozen history");
 }
+void copyOnWriteObservationIndexes() {
+    Fixture f;
+    FixedLagBackend live;
+    initialize(live,f);
+    append(live,f,1); append(live,f,2);
+    std::string error;
+    const LandmarkId a(1),b(2);
+    require(live.addLandmark(a,{1,0,0},std::nullopt,error) &&
+        live.addLandmark(b,{1,0,1},std::nullopt,error) &&
+        live.addObservation(b,{2,0,1},error),"seed COW indexes");
+    auto staged=live;
+    const auto& original=live.window().landmarks();
+    const auto& copy=staged.window().landmarks();
+    require(&copy.ofLandmark(a)==&original.ofLandmark(a) && &copy.inFrame(StateId(2))==&original.inFrame(StateId(2)),
+        "window copies must share immutable index buckets");
+    require(staged.addObservation(a,{2,0,0},error),"detach changed indexes");
+    require(original.inFrame(StateId(2)).size()==1 && copy.inFrame(StateId(2)).size()==2 &&
+        &copy.ofLandmark(a)!=&original.ofLandmark(a) && &copy.ofLandmark(b)==&original.ofLandmark(b) &&
+        &copy.inFrame(StateId(1))==&original.inFrame(StateId(1)),"detach only modified buckets");
+    require(staged.retireLandmark(b,error) && original.find(b) && !copy.find(b) &&
+        live.window().valid(error) && staged.window().valid(error),"retirement must isolate shared indexes");
+}
+
+void timedOldestSchurAndRollback() {
+    Fixture f; BackendOptions options; options.windowSize=3; options.maxSolverTimeSeconds=5;
+    FixedLagBackend backend(options); initialize(backend,f); std::string error;
+    append(backend,f,1); poseConstraints(backend,StateId(1));
+    const LandmarkId id(1),shortTrack(2);
+    require(backend.addLandmark(id,{1,0,0},f.rho(1,0),error),"timed anchor");
+    for(uint64_t i=1;i<=4;++i) for(size_t c=0;c<2;++c) {
+        if(i==1 && !c) continue;
+        if(!c) { append(backend,f,i); poseConstraints(backend,StateId(i)); }
+        ObservationOptions timing;
+        WindowObservation measured;
+        require(backend.window().frames().observation({i,c,0},1,measured,error),"timed bearing");
+        timing.bearingVelocity=measured.bearing.cross(Eigen::Vector3d(.01,0,0));
+        timing.referenceTimeOffset=.001;
+        require(backend.addObservation(id,{i,c,0},error,timing),"timed observation");
+    }
+    require(backend.addLandmark(shortTrack,{1,0,1},f.rho(1,0,1),error) &&
+        backend.addObservation(shortTrack,{4,1,1},error),"short track");
+    auto supported=backend.window();
+    const auto ordinary=supported.marginalize(MarginalizationPolicy::MARGIN_OLD);
+    require(ordinary.success && ordinary.reanchoredLandmarks.empty() &&
+        ordinary.formation.visualFactors==8 && supported.valid(error),"strong scan preserves all visual evidence");
+    require(backend.setHealth(StateId(3),SensorHealth::Valid,SensorHealth::Degraded),"degraded scan anchor");
+    SolveBudget budget; budget.allowOnlineSchur=true;
+    auto rejected=backend;
+    WindowTransactionRegression::blockPublication(rejected);
+    const auto fail=rejected.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},{},budget);
+    require(!fail.accepted && fail.journaled && fail.marginalization && fail.marginalization->success &&
+        fail.marginalization->formation.visualFactors==8 && rejected.window().valid(error),"timed Schur rollback");
+    for(const auto& [k,v]:backend.window().landmarks().observations()) {
+        const auto* old=rejected.window().landmarks().find(k);
+        require(old && v.factorId==old->factorId && v.use==old->use,"recover original ray ownership");
+        if(v.factorId) require(backend.window().graph().factors.at(v.factorId).cost==
+            rejected.window().graph().factors.at(v.factorId).cost,"recover original chart");
+    }
+    auto motion=backend;
+    auto conditional=budget;
+    conditional.conditionOnHistory=true;
+    auto edge=makeParameterPrior(motion.window().graph().blocks.at(BlockKey::speedBias(StateId(4))),
+        Eigen::Matrix<double,9,9>::Identity());
+    edge.kind=FactorKind::Imu;
+    require(motion.addFactor(std::move(edge)).accepted(),"conditional Schur fixture");
+    const auto local=motion.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},{},conditional);
+    require(local.accepted && local.marginalization && local.marginalization->reanchoredLandmarks.empty() &&
+        local.marginalization->formation.visualFactors==8 && motion.window().valid(error),
+        "motion-only solve must not split a frozen range");
+    auto detached=backend.window();
+    auto full=detached.marginalize(MarginalizationPolicy::MARGIN_OLD);
+    require(full.success && full.formation.visualFactors==8 && full.reanchoredLandmarks.empty() &&
+        detached.valid(error),"degraded scan preserves the whole cut");
+    const auto done=backend.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},{},budget);
+    require(done.accepted && done.journaled && done.marginalization && done.marginalization->priorLandmarks==0 &&
+        done.marginalization->reanchoredLandmarks.empty() && done.marginalization->formation.visualFactors==8 &&
+        backend.window().valid(error),"full Schur absorbs each active visual factor once");
+    const auto& store=backend.window().landmarks();
+    for(auto track:{id,shortTrack}) {
+        const auto* seed=store.find(track);
+        require(seed && !seed->initialized && seed->anchor.frameId==4 &&
+            !backend.window().graph().blocks.count({BlockKind::Landmark,track.value()}),
+            "retain identity without silently migrating a depth");
+        for(const auto& k:store.ofLandmark(track)) {
+            const auto* v=store.find(k);
+            require(v && store.consumed(k) && v->use==ObservationUse::Absorbed &&
+                !backend.window().graph().factors.count(v->factorId),"absorbed rays must not remain live");
+        }
+    }
+}
+void degradedScanKeepsStereoInliers() {
+    Fixture f; f.points.clear();
+    for(size_t i=0;i<32;++i) f.points.emplace_back(i<8?.25:.9,.02*(i%6),4.+.05*i);
+    FixedLagBackend b; initialize(b,f); std::string error;
+    append(b,f,1); append(b,f,2);
+    for(size_t j=0;j<f.points.size();++j)
+        require(b.addLandmark(LandmarkId(j+1),{1,0,j},f.rho(1,0,j),error) &&
+            b.addObservation(LandmarkId(j+1),{2,0,j},error),"mature stereo track");
+    append(b,f,3);
+    for(size_t j=0;j<f.points.size();++j) {
+        const LandmarkId id(j+1);
+        require(b.addObservation(id,{3,0,j},error) &&
+            b.addObservation(id,{3,1,j},error),"axial fixture");
+    }
+    require(b.setHealth(StateId(2),SensorHealth::Valid,SensorHealth::Degraded),"weak scan fixture");
+    for(uint64_t i=1;i<=3;++i) poseConstraints(b,StateId(i));
+    const auto done=b.step();
+    require(done.accepted && b.window().valid(error),"solve with all mature stereo rays");
+    const auto& store=b.window().landmarks();
+    for(size_t j=0;j<f.points.size();++j) {
+        const auto* left=store.find({3,0,j});
+        const auto* right=store.find({3,1,j});
+        require(left && right && left->landmark==right->landmark && left->factorId!=right->factorId,
+            "preserve the stereo pair on both axial and off-axis tracks");
+        for(auto* view:{left,right}) require(view->use==ObservationUse::LiveFactor &&
+            b.window().graph().factors.at(view->factorId).participates(),"both current inliers remain active");
+    }
+}
+void fixedPoolBudgetRecovery() {
+    TaskPool worker(1);
+    const int n=ComputeBudget::capacity();
+    const auto borrow=[&] { return ComputeBudget(n).threads(); };
+    {
+        ComputeBudget occupied(n);
+        require(worker.submit(borrow).get()==1,"a busy CPU budget must not expand on another worker");
+    }
+    require(worker.submit(borrow).get()==n,"restored capacity is available on the same worker");
+}
+
+void sharedComputeBudget() {
+    std::array<std::atomic<int>,32> calls{};
+    for(auto& value:calls) value.store(0);
+    parallelSlots(8,4,[&](size_t group) {
+        const auto worker=std::this_thread::get_id();
+        parallelSlots(4,4,[&](size_t i) {
+            require(std::this_thread::get_id()==worker,"nested parallelism must run inline");
+            ++calls[4*group+i];
+        });
+    });
+    for(auto& value:calls) require(value.load()==1,"each slot must run exactly once");
+    bool caught=false;
+    try { parallelSlots(8,4,[](size_t i){ if(i==0) throw std::runtime_error("worker"); }); }
+    catch(const std::runtime_error&) { caught=true; }
+    ComputeBudget first(ComputeBudget::capacity());
+    require(caught && first.threads()==ComputeBudget::capacity(),"exception must release CPU capacity");
+    require(ComputeBudget(4).threads()==1,"nested Ceres call must not expand");
+}
+
+void persistentWorkerLifetime() {
+    TaskPool pool(1);
+    const auto id=pool.submit([]{return std::this_thread::get_id();}).get();
+    bool caught=false;
+    try { pool.submit([]{throw std::runtime_error("task rejected");}).get(); }
+    catch(const std::runtime_error&) { caught=true; }
+    require(caught && id!=std::this_thread::get_id(),"worker exception propagation");
+    auto nested=pool.submit([&]{return pool.submit([]{return std::this_thread::get_id();}).get();});
+    require(nested.get()==id,"nested tasks must not block a single worker");
+    int marker=0;
+    { auto job=pool.submit([&]{marker=1;}); }
+    require(marker==1,"destroyed ticket must join captured inputs");
+    auto drained=pool.submit([]{return std::this_thread::get_id();});
+    pool.shutdown();
+    require(drained.get()==id,"shutdown must drain the same worker");
+}
+
+void contiguousWindowTables() {
+    WindowTable<uint64_t,FactorRecord> rows;
+    for(uint64_t id=1;id<=800;++id) {
+        FactorRecord f; f.id=id;
+        rows.emplace(id,std::move(f));
+    }
+    auto saved=rows.extract(rows.find(350));
+    require(!rows.count(350) && rows.lower_bound(350)->first==351 && saved.mapped().id==350,"detached factor");
+    for(auto it=rows.begin();it!=rows.end();) {
+        if(it->first%3==0) it=rows.erase(it);
+        else ++it;
+    }
+    const auto* kept=&rows.at(1);
+    rows.emplacePinned(801,FactorRecord{});
+    require(&rows.at(1)==kept,"bridge insertion must preserve retained addresses");
+    rows.insert(std::move(saved));
+    require(rows.at(350).id==350 && rows.rbegin()->first==801,"restore after growth");
+    auto copy=rows;
+    require(copy.storageSize()==copy.size() && copy.size()==rows.size(),"copy skips holes");
+    copy.at(350).id=1;
+    require(rows.at(350).id==350,"copy isolates edits");
+    WindowTable<KeypointIdentifier,WindowObservation> views;
+    std::map<KeypointIdentifier,WindowObservation> ordered;
+    for(uint64_t f=1;f<=80;++f) {
+        for(size_t i=0;i<79;++i) {
+            const KeypointIdentifier k(f,i%2,(i*29)%79);
+            WindowObservation v; v.key=k;
+            views.emplace(k,v); ordered.emplace(k,v);
+        }
+        if(f>4) {
+            while(ordered.begin()->first.frameId<=f-4) {
+                views.erase(ordered.begin()->first);
+                ordered.erase(ordered.begin());
+            }
+        }
+        auto it=views.begin();
+        for(const auto& kv:ordered) {
+            require(it!=views.end() && it->first==kv.first && it->second.key==kv.first,"observation order");
+            ++it;
+        }
+        require(it==views.end() && views.size()==ordered.size() && views.storageSize()<900,"bounded live storage");
+    }
+}
+
+void rollbackJournalEdits() {
+    for(auto policy:{MarginalizationPolicy::MARGIN_OLD,MarginalizationPolicy::MARGIN_SECOND_NEW}) {
+        Fixture f;
+        BackendOptions settings; settings.windowSize=3; settings.maxSolverTimeSeconds=3;
+        FixedLagBackend candidate(settings); initialize(candidate,f); std::string error;
+        for(uint64_t id=1;id<=4;++id) { append(candidate,f,id); poseConstraints(candidate,StateId(id)); }
+        const uint64_t victim=policy==MarginalizationPolicy::MARGIN_OLD?1:3;
+        for(size_t i=0;i<3;++i) {
+            const LandmarkId id(i+1);
+            require(candidate.addLandmark(id,{victim,0,i},i==0?std::optional<double>{}:f.rho(victim,0,i),error),
+                "journal anchor");
+            if(i<2) require(candidate.addObservation(id,{4,0,i},error),"journal surviving view");
+            if(i==1) require(candidate.addObservation(id,{2,0,i},error),"journal second surviving view");
+        }
+        auto reference=candidate;
+        auto acceptedCopy=candidate;
+        const auto& original=reference.window();
+        SolveBudget online; online.allowOnlineSchur=true;
+        WindowTransactionRegression::blockPublication(candidate);
+        auto failed=candidate.step(policy,{},{},{},{},online);
+        const auto& window=candidate.window();
+        require(!failed.accepted && failed.journaled && failed.marginalization && failed.marginalization->success &&
+            failed.message=="snapshot revision exhausted" && !candidate.snapshot(),"force rollback after destructive eviction");
+        require(window.valid(error) && window.order()==original.order() && window.history().size()==original.history().size()
+            && window.graph().prior==original.graph().prior && window.graph().factors.size()==original.graph().factors.size() &&
+            window.landmarks().observations().size()==original.landmarks().observations().size() &&
+            window.remainingObservationCapacity()==original.remainingObservationCapacity(),"restore window and tombstones");
+        for(const auto& [id,factor]:original.graph().factors) {
+            const auto& live=window.graph().factors.at(id);
+            require(live.cost==factor.cost && live.keys==factor.keys && live.epochs==factor.epochs &&
+                live.lifecycle==factor.lifecycle && live.reason==factor.reason,"restore extracted and rebuilt factors");
+        }
+        for(const auto& [key,obs]:original.landmarks().observations()) {
+            const auto* view=window.landmarks().find(key);
+            require(view && view->factorId==obs.factorId && view->use==obs.use && view->landmark==obs.landmark &&
+                window.landmarks().consumed(key)==original.landmarks().consumed(key) &&
+                window.landmarks().ofLandmark(obs.landmark)==original.landmarks().ofLandmark(obs.landmark) &&
+                window.landmarks().find(obs.landmark)->anchor==original.landmarks().find(obs.landmark)->anchor,
+                "restore observation and anchor");
+        }
+        const auto expected=reference.step(policy);
+        const auto actual=acceptedCopy.step(policy,{},{},{},{},online);
+        require(expected.accepted && actual.accepted && actual.journaled && actual.marginalization->incrementalValidation &&
+            actual.marginalization->removedObservations==expected.marginalization->removedObservations &&
+            actual.marginalization->retiredLandmarks==expected.marginalization->retiredLandmarks &&
+            actual.marginalization->priorRank==expected.marginalization->priorRank &&
+            acceptedCopy.window().valid(error),"delta eviction must agree with audited eviction");
+    }
+}
+
+void parallelWindowRollback() {
+    Fixture f;
+    f.points.clear();
+    for(int i=0;i<130;++i) f.points.emplace_back(.06*(i%13)-.32,.07*(i/13)-.35,4.+.01*i);
+    BackendOptions options; options.windowSize=4; options.numThreads=3; options.maxSolverTimeSeconds=3.;
+    FixedLagBackend backend(options); initialize(backend,f); std::string error;
+    for(uint64_t id=1;id<=5;++id) { append(backend,f,id); poseConstraints(backend,StateId(id)); }
+    for(size_t i=0;i<f.points.size();++i) {
+        const LandmarkId id(i+1);
+        require(backend.addLandmark(id,{1,0,i},f.rho(1,0,i),error),"parallel checkpoint anchor");
+        for(uint64_t frame=2;frame<=5;++frame)
+            require(backend.addObservation(id,{frame,0,i},error),"parallel checkpoint view");
+    }
+    const auto original=backend.window().graph().factors;
+    const auto count=original.size();
+    SolveBudget concurrent;
+    concurrent.allowOnlineSchur=true;
+    const auto unchanged=[&]() {
+        const auto& factors=backend.window().graph().factors;
+        for(const auto& [key,before]:original) {
+            const auto it=factors.find(key);
+            if(it==factors.end()) return false;
+            const auto& after=it->second;
+            if(before.keys!=after.keys || before.epochs!=after.epochs || before.reason!=after.reason ||
+               before.lifecycle!=after.lifecycle || before.cost!=after.cost || before.loss!=after.loss ||
+               before.imuReplay!=after.imuReplay || before.nisThreshold!=after.nisThreshold ||
+               before.solveEnabled!=after.solveEnabled || before.sensorEpoch!=after.sensorEpoch ||
+               before.id!=after.id || before.kind!=after.kind) return false;
+        }
+        return !backend.snapshot() && backend.window().size()==5 && backend.window().valid(error) &&
+            backend.window().graph().factors.size()==count && backend.window().landmarks().size()==130 &&
+            backend.window().landmarks().observations().size()==650;
+    };
+    require(count>=512 && unchanged(),"large valid window");
+    const auto reject=[](const BackendGraph&,std::string& reason){reason="reject candidate";return false;};
+    auto invalid=concurrent;
+    invalid.conditionOnHistory=true;
+    invalid.latestTwoPoseVelocityOnly=true;
+    require(!backend.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},{},invalid).accepted &&
+            unchanged(),"abandoned copy must not touch input");
+    const auto deny=[](BlockKey,const BackendGraph&)->bool { throw std::runtime_error("calibration veto"); };
+    require(!backend.step(MarginalizationPolicy::MARGIN_OLD,deny,{},{},{},concurrent).accepted &&
+            unchanged(),"early failure must restore the journal");
+    auto failed=backend.step(MarginalizationPolicy::MARGIN_OLD,{},reject,{},{},concurrent);
+    require(!failed.accepted && unchanged(),"rejected solve must restore the staged indexes");
+    const auto failEviction=[](StateId,BackendGraph&,std::string& reason){reason="reject eviction";return false;};
+    failed=backend.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},failEviction,concurrent);
+    require(!failed.accepted && failed.marginalization && unchanged(),"late failure must restore staged observations");
+    auto accepted=backend.step(MarginalizationPolicy::MARGIN_OLD,{},{},{},{},concurrent);
+    require(accepted.accepted && accepted.snapshot->revision==1 && backend.window().size()==4 &&
+        backend.window().valid(error),"retry must publish exactly once");
+}
+
 void windowPoliciesAndRollback() {
     Fixture f; BackendOptions options; options.windowSize=2; options.maxSolverTimeSeconds=3.0;
     options.preserveSchurTrackIds=false;
@@ -1288,8 +1631,11 @@ void seedRetirementAndFacade() {
 }
 void priorCoupledRetirement() {
     class ExternalAnchorCost final : public ::ceres::SizedCostFunction<1,7,1> {
+        const double target_;
+    public:
+        explicit ExternalAnchorCost(double target):target_(target) {}
         bool Evaluate(double const* const* x,double* r,double** J) const override {
-            r[0]=x[0][0]+x[1][0];
+            r[0]=x[0][0]+x[1][0]-target_;
             if(J && J[0]) { std::fill(J[0],J[0]+7,0.0); J[0][0]=1; }
             if(J && J[1]) J[1][0]=1;
             return true;
@@ -1297,27 +1643,40 @@ void priorCoupledRetirement() {
     };
     Fixture f; BackendOptions options; options.windowSize=2; options.maxSolverTimeSeconds=3.0;
     options.autoReanchorLandmarks=true; options.preserveOldestVisualInformation=false;
-    FixedLagBackend backend(options); initialize(backend,f); std::string error;
-    for(uint64_t id=1;id<=3;++id) { append(backend,f,id); poseConstraints(backend,StateId(id)); }
-    require(backend.addLandmark(LandmarkId(1),{2,0,0},f.rho(2,0),error),"surviving anchor");
-    require(backend.addObservation(LandmarkId(1),{1,1,0},error),"old observation creates rho prior coupling");
-    // Managed outgoing image observations are now deliberately dropped. Use a
-    // real external incident cost to exercise the conservative coupled-prior path.
-    FactorRecord external; external.keys={BlockKey::pose(StateId(1)),{BlockKind::Landmark,1}};
-    external.cost=std::make_shared<ExternalAnchorCost>();
-    require(backend.addFactor(std::move(external)).accepted(),"external rho/old-state coupling");
-    auto first=backend.step(MarginalizationPolicy::MARGIN_OLD);
-    require(first.accepted && backend.window().graph().prior,"historical prior created");
-    const auto& keys=backend.window().graph().prior->keys();
-    require(std::find(keys.begin(),keys.end(),BlockKey{BlockKind::Landmark,1})!=keys.end(),"rho is referenced by prior");
-    append(backend,f,4); poseConstraints(backend,StateId(4));
-    require(backend.addObservation(LandmarkId(1),{4,1,0},error),"new live measurement");
-    auto retired=backend.step(MarginalizationPolicy::MARGIN_OLD);
-    require(retired.accepted && retired.marginalization->reanchoredLandmarks.empty()
-        && retired.marginalization->retiredLandmarks.size()==1,"prior-coupled outgoing point is not silently reparameterized");
-    require(retired.marginalization->retirements.front().reason=="historical_prior_coupled",
-        "prior-coupled retirement reason must be distinguishable from absent support");
-    require(backend.window().landmarks().consumed({4,1,0}) && backend.window().valid(error),"retirement keeps historical-evidence and domain invariants");
+    // A zero target pulls the estimated inverse distance away from the
+    // fixture geometry, making the final image an outlier. Exercise both
+    // this original case and a consistent external measurement.
+    for(bool consistent:{false,true}) {
+        FixedLagBackend backend(options); initialize(backend,f); std::string error;
+        for(uint64_t id=1;id<=3;++id) { append(backend,f,id); poseConstraints(backend,StateId(id)); }
+        require(backend.addLandmark(LandmarkId(1),{2,0,0},f.rho(2,0),error),"surviving anchor");
+        require(backend.addObservation(LandmarkId(1),{1,1,0},error),"old observation creates rho prior coupling");
+        // Managed outgoing image observations are now deliberately dropped. Use a
+        // real external incident cost to exercise the conservative coupled-prior path.
+        FactorRecord external; external.keys={BlockKey::pose(StateId(1)),{BlockKind::Landmark,1}};
+        external.cost=std::make_shared<ExternalAnchorCost>(consistent?f.rho(2,0):0.);
+        require(backend.addFactor(std::move(external)).accepted(),"external rho/old-state coupling");
+        auto first=backend.step(MarginalizationPolicy::MARGIN_OLD);
+        require(first.accepted && backend.window().graph().prior,"historical prior created");
+        const auto& keys=backend.window().graph().prior->keys();
+        require(std::find(keys.begin(),keys.end(),BlockKey{BlockKind::Landmark,1})!=keys.end(),"rho is referenced by prior");
+        append(backend,f,4); poseConstraints(backend,StateId(4));
+        require(backend.addObservation(LandmarkId(1),{4,1,0},error),"new live measurement");
+        auto retired=backend.step(MarginalizationPolicy::MARGIN_OLD);
+        require(retired.accepted && retired.marginalization->reanchoredLandmarks.empty()
+            && retired.marginalization->retiredLandmarks.size()==1,"prior-coupled outgoing point is not silently reparameterized");
+        require(retired.marginalization->retirements.front().reason=="historical_prior_coupled",
+            "prior-coupled retirement reason must be distinguishable from absent support");
+        require(backend.window().valid(error),"retired prior-coupled domain");
+        if(consistent) {
+            require(backend.window().landmarks().consumed({4,1,0}) && retired.rejectedVisualObservations.empty() &&
+                retired.marginalization->formation.visualFactors==1,"retirement must absorb the surviving inlier once");
+        } else {
+            require(!backend.window().landmarks().consumed({4,1,0}) &&
+                retired.rejectedVisualObservations==std::vector<KeypointIdentifier>{{4,1,0}} &&
+                retired.marginalization->formation.visualFactors==0,"a rejected view cannot also enter the prior");
+        }
+    }
 }
 void perStepBudgetAndHistory() {
     Fixture f; BackendOptions options; options.windowSize=3;
@@ -2016,6 +2375,7 @@ void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& c
     cases.push_back({"jacobian","factorGeometryAndJacobians",[]() { factorGeometryAndJacobians(); }});
     cases.push_back({"jacobian","analyticSphereDerivativeAgreement",[]() { analyticSphereDerivativeAgreement(); }});
     cases.push_back({"backend","cachedVisualGateMatchesReference",[]() { cachedVisualGateMatchesReference(); }});
+    cases.push_back({"jacobian","schurGradientRefresh",[]() { schurGradientRefresh(); }});
     cases.push_back({"jacobian","visualPoseCacheMatchesUncachedTrials",[]() { visualPoseCacheMatchesUncachedTrials(); }});
     cases.push_back({"backend","onlineSchurMatchesJointCpuSolve",[]() { onlineSchurMatchesJointCpuSolve(); }});
     cases.push_back({"backend","ownershipAndIndices",[]() { ownershipAndIndices(); }});
@@ -2040,6 +2400,15 @@ void cgmli::debug::registerBackendCases(std::vector<cgmli::debug::ModuleCase>& c
     cases.push_back({"marginalization","incrementalPriorMatchesCeres",[]() { incrementalPriorMatchesCeres(); }});
     cases.push_back({"marginalization","parallelNormalEquationsPreservePrior",[]() { parallelNormalEquationsPreservePrior(); }});
     cases.push_back({"marginalization","untouchedPriorAndDiagonalKernel",[]() { untouchedPriorAndDiagonalKernel(); }});
+    cases.push_back({"marginalization","copyOnWriteObservationIndexes",[]() { copyOnWriteObservationIndexes(); }});
+    cases.push_back({"backend","contiguousWindowTables",[]() { contiguousWindowTables(); }});
+    cases.push_back({"marginalization","timedOldestSchurAndRollback",[]() { timedOldestSchurAndRollback(); }});
+    cases.push_back({"backend","degradedScanKeepsStereoInliers",[]() { degradedScanKeepsStereoInliers(); }});
+    cases.push_back({"backend","fixedPoolBudgetRecovery",[]() { fixedPoolBudgetRecovery(); }});
+    cases.push_back({"backend","sharedComputeBudget",[]() { sharedComputeBudget(); }});
+    cases.push_back({"backend","persistentWorkerLifetime",[]() { persistentWorkerLifetime(); }});
+    cases.push_back({"marginalization","rollbackJournalEdits",[]() { rollbackJournalEdits(); }});
+    cases.push_back({"marginalization","parallelWindowRollback",[]() { parallelWindowRollback(); }});
     cases.push_back({"marginalization","redundantFrameKeepsTracksSparse",[]() { redundantFrameKeepsTracksSparse(); }});
     cases.push_back({"marginalization","oldestFrameRetainsPriorFreeTracks",[]() { oldestFrameRetainsPriorFreeTracks(); }});
     cases.push_back({"marginalization","oldestSchurKeepsIdentityWithoutReusingEvidence",[]() { oldestSchurKeepsIdentityWithoutReusingEvidence(); }});
@@ -2056,7 +2425,7 @@ int main() {
         incrementalMotionShiftsAndInvalidates(); incrementalPriorMatchesCeres(); parallelNormalEquationsPreservePrior();
         untouchedPriorAndDiagonalKernel(); redundantFrameKeepsTracksSparse();
         oldestFrameRetainsPriorFreeTracks();
-        oldestSchurKeepsIdentityWithoutReusingEvidence(); cachedVisualGateMatchesReference(); visualPoseCacheMatchesUncachedTrials();
+        oldestSchurKeepsIdentityWithoutReusingEvidence(); cachedVisualGateMatchesReference(); schurGradientRefresh(); visualPoseCacheMatchesUncachedTrials();
         onlineSchurMatchesJointCpuSolve();
         constraintGradientBalanceIsRobustAndReadOnly();
         rigRotationSolvePreservesTranslationAndPriorCoordinates();

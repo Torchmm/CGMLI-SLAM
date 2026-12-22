@@ -11,6 +11,22 @@
 namespace cgmli::backend::detail {
 namespace sphere_batch {
 
+// Stored tangent rows already contain sqrt(rho'_old). For an outlier
+// ||white_old|| / scale is its reciprocal. Undo that factor and apply
+// rho'_new to the exact trial residual before forming the new gradient.
+EIGEN_DEVICE_FUNC inline double gradientScale(double scale,double oldWhiteSquared,double newSquared) {
+    if(!(scale>0)) return 1.;
+    const double cutoff=scale*scale;
+    const double undo=oldWhiteSquared>cutoff ? ::sqrt(oldWhiteSquared)/scale : 1.;
+    return newSquared>cutoff ? undo*(scale/::sqrt(newSquared)) : undo;
+}
+
+// Only one chord step between full models. Leave room for a fresh
+// linearization and do not reuse a model with poor prediction agreement.
+inline bool reuseAfterStep(bool reused,double gain,int remaining) {
+    return !reused && remaining>=2 && std::abs(gain-1.)<=.25;
+}
+
 using V3=Eigen::Vector3d;
 using M3=Eigen::Matrix3d;
 using M23=Eigen::Matrix<double,2,3>;

@@ -230,7 +230,9 @@ namespace cgmli {
         poseOptions.adaptiveAbsoluteBudget=false;
         poseOptions.solver.ransac.max_iterations=50;poseOptions.solver.ransac.min_iterations=50;
         if(visual) frontend_->setPoseSolverOptions(poseOptions);
-        LOG(INFO)<<"[LandmarkBudget] policy=okvis promotions_per_frame=0 active_initialized_soft_limit=0"
+        LOG(INFO)<<"[LandmarkBudget] policy=metric_tracking promotions_per_frame="<<parameters_.frontend.max_promotions_per_frame
+            <<" active_initialized_soft_limit="<<parameters_.frontend.max_active_initialized
+            <<" landmark_capacity="<<options_.maxLandmarks<<" observation_capacity="<<options_.maxObservations
             <<" max_tracking_seeds="<<parameters_.frontend.max_tracking_seeds;
         LOG(INFO)<<"[Pose] analytic_absolute_jacobians="<<poseOptions.solver.analyticAbsoluteJacobians
             <<" policy=okvis absolute_ransac_max_iterations=50 normal_relative_ransac=0 wide_appearance_recovery=0"
@@ -275,6 +277,7 @@ namespace cgmli {
         catch (...) { visualizationQueue_.Shutdown(); if (visualizationThread_.joinable()) visualizationThread_.join(); throw; }
         LOG(INFO) << "[SLAM] Ready; mode="<<slamModeName(parameters_.mode)<<" cameras=" << parameters_.nCameraSystem.numCameras()
             << " imu=" << imu.use << " window_capacity=" << options_.windowSize
+            << " cpu_capacity=" << ComputeBudget::capacity() << " opencv_threads=" << cv::getNumThreads()
             << " solver_iterations=" << options_.maxIterations << " solver_threads=" << options_.numThreads
             << " visual_jacobian="<<(options_.analyticVisualJacobians?"analytic":"numerical")
             << " backend_retries=" << health.backend_max_retries << " image_delay_s=" << parameters_.camera.image_delay
@@ -479,7 +482,7 @@ namespace cgmli {
         // a newer calibration from the running writer with an older pose seed.
         const auto snapshot = extractionSnapshot_;
         const auto live = snapshot ? pipeline::cameraExtrinsics(*snapshot, parameters_.nCameraSystem, parameters_.imu.T_BS) : AlignedVector<kinematics::Transformation>();
-        std::vector<std::exception_ptr> errors(frame->numFrames()); std::vector<std::thread> workers;
+        std::vector<std::exception_ptr> errors(frame->numFrames());
         const auto run = [&](size_t c) { try {
             const auto extrinsic = snapshot ? live.at(c) : *parameters_.nCameraSystem.T_SC(c);
             auto cameraPose=state.T_WS*extrinsic;
@@ -492,13 +495,17 @@ namespace cgmli {
             frontend_->detectAndDescribe(c, frame, cameraPose, nullptr);
         }
         catch (...) { errors[c] = std::current_exception(); } };
-        try {
-            if (parameters_.frontend.parallelise_detection) for (size_t c = 1; c < frame->numFrames(); ++c) workers.emplace_back(run, c);
-            else for (size_t c = 1; c < frame->numFrames(); ++c) run(c);
-            run(0);
+        std::vector<JoinedTask<void>> workers;
+        for(size_t c=1;c<frame->numFrames();++c) {
+            if(parameters_.frontend.parallelise_detection) {
+                try { workers.push_back(features_.submit([&,c]{run(c);})); continue; }
+                catch(const std::system_error&) {} // fall back if thread creation failed
+            }
+            run(c);
         }
-        catch (...) { for (auto& t : workers) if (t.joinable()) t.join(); throw; }
-        for (auto& t : workers) t.join(); for (const auto& e : errors) if (e) std::rethrow_exception(e);
+        run(0);
+        for(auto& task:workers) task.get();
+        for(const auto& e:errors) if(e) std::rethrow_exception(e);
         if (parameters_.output.display_matches && visualizationOutput_ && visualizationOutput_->wantsFeatureDebug())
             try { cacheFeatureDebug(frame); }
         catch (const std::exception& e) { LOG(WARNING) << "[Debug] Feature snapshot skipped: " << e.what(); }
@@ -537,17 +544,44 @@ namespace cgmli {
         // Frontend diagnostics are visible even if the following solve is rejected.
         // They are explicitly labelled as staged associations, before backend acceptance.
         auto data=std::make_shared<ViVisualizer::VisualizationData>(); data->featureDebug=std::move(debug);
-        visualizationQueue_.PushNonBlockingDroppingIfFull(data,2);
+        visualizationQueue_.PushNonBlockingDroppingIfFull(VisualizationJob{data,{},{}},2);
     }
     // 构造当前帧的私有候选估计器，插入图像/IMU并调用视觉前端，必要时加入 ZUPT/LiDAR。
     // 候选成功后交给联合后端；stagedCheckpoint_ 保留插入前恢复点，最终失败时使用，未接受前不能发布。
     bool ThreadedSlam::stage(const MultiFramePtr& frame, const State& sensor) {
-        const auto state = pipeline::bodyPrediction(sensor, parameters_.imu.T_BS); auto candidate = estimator_; std::string error;
+        const auto state = pipeline::bodyPrediction(sensor, parameters_.imu.T_BS);
+        const auto candidateStarted=std::chrono::steady_clock::now();
+        pendingPrefetched_=false;
+        auto candidate=[&]() -> ViSlamBackend {
+            if(nextCandidate_.valid()) {
+                try {
+                    auto next=nextCandidate_.get();
+                    if(next.snapshot()==estimator_.snapshot()) {
+                        pendingPrefetched_=true;
+                        return next;
+                    }
+                } catch(const std::exception&) {} // staging can still copy inline
+            }
+            return estimator_;
+        }();
+        pendingCandidateMs_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-candidateStarted).count();
+        std::string error;
         const bool visualMode=usesVision(parameters_.mode);
         const bool first = candidate.numFrames() == 0;
         const auto previous = first ? std::optional<backend::StateEstimate>() : candidate.window().estimate(candidate.currentStateId());
-        if (!(visualMode?candidate.addStates(*frame,state,imuBuffer_,error):candidate.addState(state,error))) { setError(error); return false; }
         backend::FactorId currentImu=0;
+        const auto insertPrediction=[&]() {
+            if (!(visualMode?candidate.addStates(*frame,state,imuBuffer_,error):candidate.addState(state,error))) {
+                setError(error); return false;
+            }
+            if(previous && parameters_.imu.use) {
+                const auto added=candidate.addFactor(factor::makeBodyImuRecord(imuBuffer_,parameters_.imu,*previous,state));
+                if(!added.accepted()) { setError(added.message); return false; }
+                currentImu=added.id;
+            }
+            return true;
+        };
+        if(!insertPrediction()) return false;
         const bool sampleImu=VLOG_IS_ON(1) || frame->id()%30==0;
         const auto imuNis=[&]() {
             if(!currentImu || !sampleImu) return -1.0;
@@ -556,11 +590,6 @@ namespace cgmli {
             Eigen::Matrix<double,15,1> r;
             return f.cost->Evaluate(x.data(),r.data(),nullptr) && r.allFinite()?r.squaredNorm():-1.0;
         };
-        if (previous && parameters_.imu.use) {
-            const auto added = candidate.addFactor(factor::makeBodyImuRecord(imuBuffer_, parameters_.imu, *previous, state));
-            if (!added.accepted()) { setError(added.message); return false; }
-            currentImu=added.id;
-        }
         const double predictedImuNis=imuNis();
         // 第一状态没有上一条 IMU 边可固定参考，因此添加初始 pose/speed/bias 先验和启用的标定先验。
         // 这里矩阵按因子接口解释为平方根信息，不能把数值直接当作协方差或信息矩阵。
@@ -616,19 +645,30 @@ namespace cgmli {
         // Virtual scans end at this image and are anchored strictly in the
         // preceding accepted window. Visual ingestion can only reseed the new
         // epoch, so the two read/write sets are disjoint until factor insertion.
+        // estimator_ stays untouched until the whole stage succeeds. The first
+        // frame also creates priors, so retain its standalone transaction.
+        const bool disposable=visualMode && previous.has_value();
+        candidate.disposableFrontend_=disposable;
         const auto associate=[&]() {
             return visualMode && frontend_->dataAssociationAndInitialization(candidate,parameters_,frame,false,&keyframe);
         };
-        std::future<bool> associationTask;
+        JoinedTask<bool> associationTask;
         if(lidarMap_ && visualMode && previous) {
-            try { associationTask=std::async(std::launch::async,associate); }
+            try { associationTask=features_.submit(associate); }
             catch(const std::system_error&) {} // Serial fallback on thread exhaustion.
         }
         const bool prepared=!lidarMap_ || prepareLidar(previous,sensor);
         const bool associated=associationTask.valid()?associationTask.get():associate();
+        candidate.disposableFrontend_=false;
         if(!prepared) {
             if(frontend_)frontend_->resetTrackingState(frontendWasInitialized);
             return false;
+        }
+        // A rejected batch may already have changed tracks and factors. Never
+        // inspect or reuse that candidate, even for diagnostics or IMU recovery.
+        if(disposable && !associated) {
+            candidate=estimator_;
+            if(!insertPrediction()) return false;
         }
         pendingAssociation_ = visualMode?frontend_->lastAssociationReport():FrontendAssociationReport{};
         if(currentImu && sampleImu) {
@@ -1008,7 +1048,7 @@ namespace cgmli {
                         catch(const std::exception& e) { LOG(WARNING)<<"[Debug] Map snapshot skipped: "<<e.what(); }
                     }
                 };
-                try { lidarCommit_=std::async(std::launch::async,insert); }
+                try { lidarCommit_=background_.submit(insert); }
                 catch(const std::system_error&) { insert(); }
             } else insertLidar(update,retired,live);
         }
@@ -1105,7 +1145,8 @@ namespace cgmli {
 
     void ThreadedSlam::resetSegment() {
         if(!finishLidarCommit()) throw Exception("LiDAR commit failed before segment reset");
-        if(staged_ || optimizationThread_.joinable()) throw Exception("Cannot restart an active solve");
+        if(staged_ || optimizationTask_.valid()) throw Exception("Cannot restart an active solve");
+        nextCandidate_={}; // join before replacing the source on recovery
         estimator_=ViSlamBackend(options_);
         configureRig();
         if(frontend_) {
@@ -1147,6 +1188,7 @@ namespace cgmli {
     // 顺序为准备输入/IMU预测→提取可重叠→等待上一写事务→重预测→关联插入→启动异步求解。
     // 调用者应结合 hasPendingImages/hasPendingWork 排空工作，不能把一次 true 当成已发布一帧。
     bool ThreadedSlam::processFrame() {
+        ComputeBudget::Lane control;
         if (shutdown_) return false;
         const auto processStarted=std::chrono::steady_clock::now();
         const auto milliseconds=[](const auto& start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
@@ -1161,7 +1203,7 @@ namespace cgmli {
             // A failed solve owns the sole insertion slot until it succeeds or
             // the retry limit explicitly restores its pre-insertion checkpoint.
             // Keep any already extracted next frame separate while retrying it.
-            if (staged_ && !optimizationThread_.joinable()) {
+            if (staged_ && !optimizationTask_.valid()) {
                 launchOptimization();
                 return true;
             }
@@ -1239,6 +1281,7 @@ namespace cgmli {
                 // 这里允许当前帧提取与上一帧联合优化重叠：提取只读已接受缓存，尚不访问关联图。
                 if(usesVision(parameters_.mode)) extract(frame,prediction);
                 preparedFrame_ = frame;
+                preparedStarted_=processStarted;
                 preparedPrediction_ = prediction;
                 preparedFromState_ = latestLocal_.id;
             }
@@ -1324,6 +1367,9 @@ namespace cgmli {
             }
             preparedFrame_.reset();
             const double stageMs=milliseconds(stageStarted);
+            pendingStarted_=preparedStarted_;
+            pendingStageMs_=stageMs;
+            pendingWaitMs_=waitMs;
 
             pendingBudget_.maxIterations = options_.maxIterations;
             pendingBudget_.minIterations = parameters_.estimator.realtime_min_iterations;
@@ -1349,11 +1395,11 @@ namespace cgmli {
     // 转移本轮估计器写权限给优化工作线程；控制线程此后仅能做不触碰图的准备工作。
     // 异常在工作线程内捕获，由 finishOptimization 在控制线程统一处理。
     void ThreadedSlam::launchOptimization() {
-        if (!staged_ || !pendingFrame_ || !stagedCheckpoint_ || optimizationThread_.joinable()) throw Exception("Invalid native optimization launch order");
+        if (!staged_ || !pendingFrame_ || !stagedCheckpoint_ || optimizationTask_.valid()) throw Exception("Invalid native optimization launch order");
         accepted_ = false; optimizationRetryable_=true;
         optimizationError_ = nullptr; 
         ++optimizationAttempts_;
-        try { optimizationThread_ = std::thread(&ThreadedSlam::optimizeAndPublish, this); }
+        try { optimizationTask_=writer_.submit([this]{optimizeAndPublish();}); }
         catch (...) {
             // Thread-creation failures must obey the same retry limit as solves.
             optimizationError_=std::current_exception();
@@ -1366,8 +1412,8 @@ namespace cgmli {
     bool ThreadedSlam::waitForOptimization() {
         // This is the only normal processing barrier. No worker-written fields
         // (including accepted_, histories or estimator state) are read before join.
-        if (!optimizationThread_.joinable()) return true;
-        optimizationThread_.join();
+        if (!optimizationTask_.valid()) return true;
+        optimizationTask_.get();
         return finishOptimization();
     }
     // 收回写权限，区分已接受、可重试和不可重试失败。
@@ -1454,7 +1500,7 @@ namespace cgmli {
     // 恢复 staging 前的估计器副本，移除失败帧的临时状态并重置前端跟踪缓存。
     // 保留 IMU 缓冲以便下一图像从最后接受状态重新跨接；失败预测不进入输出历史。
     void ThreadedSlam::rollbackPendingFrame() {
-        if (optimizationThread_.joinable() || !stagedCheckpoint_ || !pendingFrame_)
+        if (optimizationTask_.valid() || !stagedCheckpoint_ || !pendingFrame_)
             throw Exception("Invalid failed-frame rollback order");
         const StateId failed(pendingFrame_->id());
         const auto cause=lastError();
@@ -1950,7 +1996,6 @@ namespace cgmli {
                 const auto policy=lidarMap_ && (parameters_.mode==SlamMode::Lio || forceOldest || !lidarMap_->ready() || pendingPenultimate)
                     ? std::optional<backend::MarginalizationPolicy>(backend::MarginalizationPolicy::MARGIN_OLD) : std::nullopt;
                 lostVisualSupport=false; // A rejected conditional step is not the joint verdict.
-                lostVisualSupport=false;
                 step=estimator_.optimize(policy,calibration,quality,{},fullBudget);
                 accepted_=step.accepted;
                 if(step.accepted) consecutiveLightweightFrames_=0;
@@ -2027,6 +2072,19 @@ namespace cgmli {
                 setError("Backend rejected solve; same staged packet retained: " + step.message);
                 return;
             }
+            // Clone the accepted state once for the next insertion. The old
+            // checkpoint only serves rollback and can retire independently.
+            if(step.marginalization && options_.numThreads>1 && usesVision(parameters_.mode)) {
+                try { nextCandidate_=background_.submit([this]{return estimator_;}); }
+                catch(const std::exception&) {} // stage() can copy synchronously
+            }
+            if(stagedCheckpoint_ && options_.numThreads>1 && step.marginalization &&
+               (!stagingRetirement_.valid() || stagingRetirement_.ready())) {
+                try {
+                    stagingRetirement_=background_.submit(
+                        [old=std::move(stagedCheckpoint_)]() mutable { old.reset(); });
+                } catch(const std::exception&) {} // finishOptimization retires inline
+            }
             if(step.solve.termination!=backend::SolveTermination::SolverFinished && (step.solve.unrefittedOutliers || VLOG_IS_ON(1)))
                 LOG(INFO)<<"[Backend][Limited] frame="<<pendingFrame_->id()<<" accepted=1 termination="
                     <<backend::solveTerminationName(step.solve.termination)<<" unrefitted_outliers="<<step.solve.unrefittedOutliers
@@ -2046,6 +2104,20 @@ namespace cgmli {
                     << (marginal.policy==backend::MarginalizationPolicy::MARGIN_OLD?"MARGIN_OLD":"MARGIN_SECOND_NEW")
                     << " interval_ms=" << intervalMs << " step_ms=" << elapsed
                     << " solve_mode=" << (conditional?"motion":lightweight?"lightweight":"full")
+                    << " processing_ms=" << std::chrono::duration<double,std::milli>(now-pendingStarted_).count()
+                    << " active_landmarks=" << step.solve.activeLandmarks << " residual_blocks=" << step.solve.residualBlocks
+                    << " peak_landmarks=" << step.solve.peakLandmarks << " cpu_limited_total=" << ComputeBudget::limited()
+                    << " stage_ms=" << pendingStageMs_ << " backend_wait_ms=" << pendingWaitMs_
+                    << " candidate_ms=" << pendingCandidateMs_ << " prefetched=" << pendingPrefetched_
+                    << " marginalize_ms=" << step.marginalizationMs
+                    << " marginalize_validate_ms=" << marginal.topologyValidationMs
+                    << " marginalize_schur_ms=" << marginal.schurMs
+                    << " incremental_validation=" << step.incrementalValidation
+                    << " eviction_audit=" << marginal.audited
+                    << " journal=" << step.journaled << " journal_factors=" << step.journalFactors
+                    << " journal_views=" << step.journalViews << " eviction_delta=" << marginal.incrementalValidation
+                    << " checked_tracks=" << marginal.checkedTracks
+                    << " window_checkpoint_ms=" << step.checkpointMs << " input_validation_ms=" << step.inputValidationMs
                     << " solve_ms=" << step.solve.ceresMs << " removed=" << marginal.removed.value() << " consumed_factors=" << marginal.consumedFactors
                     << " discarded_lidar_factors=" << marginal.discardedLidarFactors
                     << " eliminated_dim=" << marginal.eliminatedDimension << " retained_dim=" << marginal.retainedDimension
@@ -2269,7 +2341,7 @@ namespace cgmli {
             lastMotionSupport_=lastLidarSupport_;
         latestTracking_ = tracking;
         queuePublication(publication);
-        try { prepareVisualization(publication, snapshot, step.solve); }
+        try { prepareVisualization(publication, step); }
         catch (const std::exception& e) { setError(std::string("Visualization failed: ") + e.what()); }
     }
     // 把完整接受结果交给发布消费者；消费者不能再访问正在被下一轮修改的图。
@@ -2291,9 +2363,9 @@ namespace cgmli {
         if(ms>20 || VLOG_IS_ON(1)) LOG(INFO)<<"[Timing][MapView] snapshot_ms="<<ms<<" points="<<lidarMapView_->size();
     }
 
-    void ThreadedSlam::prepareVisualization(const Publication& publication, const backend::BackendSnapshot& snapshot,
-        const backend::SolveReport& solve) {
+    void ThreadedSlam::prepareVisualization(const Publication& publication, const backend::StepReport& step) {
         if (!visualizationOutput_) return;
+        const auto& snapshot=*step.snapshot;
         auto data = std::make_shared<ViVisualizer::VisualizationData>();
         data->acceptedFrame=publication.state.id.value(); data->T_WS=publication.state.T_WS;
         data->timestamp = publication.state.timestamp;
@@ -2325,30 +2397,51 @@ namespace cgmli {
             for(const auto& state:snapshot.states)
                 data->window.push_back({state.id.value(),(state.T_WB*parameters_.imu.T_BS).r(),state.keyframe});
         }
-        if (!parameters_.output.display_matches) { visualizationQueue_.PushNonBlockingDroppingIfFull(data,2); return; }
-        data->activeLandmarksByCamera=solve.activeLandmarksByCamera;
-        auto frame = backend::FrameStore::copyMeasurements(*pendingFrame_, true);
-        data->featureDebug=pendingFeatureDebug_;
-        estimator_.synchronizeFrame(publication.state.id,*frame);
-        data->currentFrames = std::move(frame);
+        VisualizationJob job{data,{},{}};
+        if(parameters_.output.display_matches) {
+            data->activeLandmarksByCamera=step.solve.activeLandmarksByCamera;
+            data->featureDebug=pendingFeatureDebug_;
+            data->T_SCi=pipeline::cameraExtrinsics(snapshot,parameters_.nCameraSystem,parameters_.imu.T_BS);
+            job.frame=pendingFrame_;
+            job.snapshot=step.snapshot;
+        }
+        visualizationQueue_.PushNonBlockingDroppingIfFull(job,2);
+    }
+    // The bounded consumer owns its image/feature copy. Use the same accepted
+    // revision for local landmark coordinates, even after the writer advances.
+    void ThreadedSlam::finishVisualization(const VisualizationJob& job) {
+        if(!job.frame) return;
+        auto& data=job.data;
+        const auto& snapshot=*job.snapshot;
+        auto frame=backend::FrameStore::copyMeasurements(*job.frame,true);
+        for(size_t c=0;c<frame->numFrames();++c) for(size_t k=0;k<frame->numKeypoints(c);++k) {
+            frame->setLandmarkId(c,k,0);
+            frame->setLandmark(c,k,Eigen::Vector4d::Zero(),false);
+        }
         std::map<uint64_t,const MapPoint*> points;
         for(const auto& point:*data->activeMap) points.emplace(point.id,&point);
         for(const auto& landmark:snapshot.landmarks) {
             const auto& m=landmark.metadata;
+            Eigen::Vector4d local=Eigen::Vector4d::Zero();
+            if(landmark.pointWorld) { local.head<3>()=*landmark.pointWorld; local[3]=1; }
+            for(const auto& view:landmark.observations) if(view.key.frameId==frame->id()) {
+                const auto& key=view.key;
+                frame->setLandmarkId(key.cameraIndex,key.keypointIndex,m.id.value());
+                frame->setLandmark(key.cameraIndex,key.keypointIndex,local,m.initialized);
+            }
             if (m.initialized && landmark.pointWorld && landmark.pointWorld->allFinite()) ++data->windowMature3d;
             data->trackLifecycles.emplace(m.id.value(),ViVisualizer::VisualizationData::TrackLifecycle{
                 m.initializationCount,m.resetCount,m.demotionCount,m.lastResetFrame});
         }
-        data->T_SCi = pipeline::cameraExtrinsics(snapshot, parameters_.nCameraSystem, parameters_.imu.T_BS);
-        for (size_t c = 0; c < pendingFrame_->numFrames(); ++c) for (size_t k = 0; k < pendingFrame_->numKeypoints(c); ++k) {
-            Observation observation{}; observation.classification = -1; observation.frameId = pendingFrame_->id(); observation.cameraIdx = c; observation.keypointIdx = k;
-            pendingFrame_->getKeypoint(c, k, observation.keypointMeasurement); pendingFrame_->getKeypointSize(c, k, observation.keypointSize);
+        data->currentFrames=frame;
+        for (size_t c = 0; c < frame->numFrames(); ++c) for (size_t k = 0; k < frame->numKeypoints(c); ++k) {
+            Observation observation{}; observation.classification = -1; observation.frameId = frame->id(); observation.cameraIdx = c; observation.keypointIdx = k;
+            frame->getKeypoint(c, k, observation.keypointMeasurement); frame->getKeypointSize(c, k, observation.keypointSize);
             observation.landmarkId = data->currentFrames->landmarkId(c, k); observation.landmark_W.setZero(); observation.isInitialized = false;
             const auto point = points.find(observation.landmarkId);
             if (point != points.end()) { observation.landmark_W = point->second->point; observation.isInitialized = true; }
             data->observations.push_back(std::move(observation));
         }
-        visualizationQueue_.PushNonBlockingDroppingIfFull(data, 2);
     }
     // 独立消费接受结果并调用用户回调；回调配置应在运行前完成，异常由流水线保存处理。
     void ThreadedSlam::publishingLoop() {
@@ -2368,28 +2461,38 @@ namespace cgmli {
             catch (const std::exception& e) { setError(std::string("Visualization output failed: ") + e.what()); }
             catch (...) { setError("Unknown visualization output exception"); }
         };
-        ViVisualizer::VisualizationData::ConstPtr data;
+        VisualizationJob job;
         // The accepted snapshot may be queued just before shutdown.
-        while (visualizationQueue_.PopBlocking(&data) || visualizationQueue_.PopNonBlocking(&data)) {
-            present(visualizationOutput_.get(), *data);
+        while (visualizationQueue_.PopBlocking(&job) || visualizationQueue_.PopNonBlocking(&job)) {
+            try {
+                finishVisualization(job);
+                present(visualizationOutput_.get(), *job.data);
+            } catch(const std::exception& e) { setError(std::string("Visualization failed: ")+e.what()); }
+            catch(...) { setError("Unknown visualization preparation exception"); }
+            job={};
         }
     }
     // 关闭顺序必须同时考虑阻塞的生产者、优化工作线程和两个输出消费者。
     // 先设 stopping_ 拒绝新增输入，排空并等待优化，再 Shutdown 各队列唤醒阻塞者，最后 join 输出消费者。
     void ThreadedSlam::stopThreading() {
         const auto self = std::this_thread::get_id();
-        if ((publishingThread_.joinable() && publishingThread_.get_id() == self) || (optimizationThread_.joinable() && optimizationThread_.get_id() == self)
+        if ((publishingThread_.joinable() && publishingThread_.get_id() == self) || writer_.onWorker()
             || (visualizationThread_.joinable() && visualizationThread_.get_id() == self)) throw Exception("Stop/export must run on the control thread");
         if (stopping_.exchange(true)) return;
         LOG(INFO) << "[VIO] Stopping input and draining processing workers";
         try {
             while (processFrame()) {}
-            if (optimizationThread_.joinable()) { optimizationThread_.join(); finishOptimization(); }
+            if (optimizationTask_.valid()) { optimizationTask_.get(); finishOptimization(); }
         }
         catch (const std::exception& e) { setError(e.what()); }
         catch (...) { setError("Unknown exception while stopping the pipeline"); }
-        if (optimizationThread_.joinable()) optimizationThread_.join();
+        if (optimizationTask_.valid()) optimizationTask_.get();
+        if(stagingRetirement_.valid()) stagingRetirement_.wait();
+        nextCandidate_={};
         finishLidarCommit();
+        writer_.shutdown();
+        features_.shutdown();
+        background_.shutdown();
         shutdown_ = true; epochQueue_.Shutdown(); imuQueue_.Shutdown();
         publicationQueue_.Shutdown(); visualizationQueue_.Shutdown();
         if (publishingThread_.joinable()) publishingThread_.join();

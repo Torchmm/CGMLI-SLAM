@@ -40,6 +40,7 @@ find_library(DBoW2_LIBRARY NAMES DBoW2 dbow2 REQUIRED)
 add_library(cgmli_core STATIC
     src/backend/BackendFactors.cpp
     src/backend/BackendOptimizer.cpp
+    src/backend/MixedSchur.cpp
     src/backend/BackendTypes.cpp
     src/backend/FixedLagBackend.cpp
     src/backend/FrameStore.cpp
@@ -158,6 +159,16 @@ if(CGMLI_BUILD_LIDAR_CUDA_REFERENCE_TESTS AND NOT CGMLI_ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
 endif()
 if(BUILD_TESTING)
+    add_executable(cgmli_mixed_schur_test src/backend/tests/MixedSchurTest.cpp)
+    target_link_libraries(cgmli_mixed_schur_test PRIVATE cgmli_core)
+    add_test(NAME cgmli_mixed_schur COMMAND cgmli_mixed_schur_test)
+    if(CGMLI_ENABLE_CUDA)
+        add_executable(cgmli_schur_gradient_test src/backend/tests/SchurGradientTest.cpp)
+        target_link_libraries(cgmli_schur_gradient_test PRIVATE cgmli_core CUDA::cudart)
+        add_test(NAME cgmli_schur_gradient COMMAND cgmli_schur_gradient_test)
+        set_tests_properties(cgmli_schur_gradient PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     add_executable(cgmli_selected_restoration_test src/backend/tests/SelectedRestorationTest.cpp
         src/backend/tests/ManagedWindowRegression.cpp src/frontend/tests/FrontendBackendRegression.cpp
         src/frontend/tests/FrontendPoseRegression.cpp

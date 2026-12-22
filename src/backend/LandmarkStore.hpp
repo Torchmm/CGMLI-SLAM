@@ -6,12 +6,15 @@
  */
 #pragma once
 #include "WindowDataTypes.hpp"
+#include "WindowTable.hpp"
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 
 namespace cgmli { namespace backend {
 class SlidingWindowManager;
+struct WindowJournal;
 
 /// Authoritative geometric identities and observation table. No optimized coordinate
 /// values are duplicated here; graph rho and live camera poses produce world estimates.
@@ -20,8 +23,8 @@ public:
     /// Sorted unique keys. Small per-track vectors keep window checkpoints contiguous
     /// instead of allocating a red-black-tree node for every reverse-index entry.
     using ObservationKeys=std::vector<KeypointIdentifier>;
-    const std::map<LandmarkId,WindowLandmark>& landmarks() const { return landmarks_; }
-    const std::map<KeypointIdentifier,WindowObservation>& observations() const { return observations_; }
+    const WindowTable<LandmarkId,WindowLandmark>& landmarks() const { return landmarks_; }
+    const WindowTable<KeypointIdentifier,WindowObservation>& observations() const { return observations_; }
     const WindowLandmark* find(LandmarkId id) const;
     const WindowObservation* find(const KeypointIdentifier& key) const;
     const ObservationKeys& inFrame(StateId frame) const;
@@ -32,18 +35,26 @@ public:
     bool valid(std::string& error) const;
 private:
     friend class SlidingWindowManager;
+    friend struct WindowJournal;
+    friend class FixedLagBackend;
     bool insert(WindowLandmark landmark,std::string& error);
     bool insert(WindowObservation observation,std::string& error);
-    void eraseObservation(const KeypointIdentifier& key);
-    void eraseLandmark(LandmarkId id,bool consumed = false);
-    void eraseFrame(StateId id);
+    void eraseObservation(KeypointIdentifier key,WindowJournal* log=nullptr);
+    void eraseLandmark(LandmarkId id,bool consumed=false,WindowJournal* log=nullptr);
+    void eraseFrame(StateId id,WindowJournal* log=nullptr);
     void bind(const KeypointIdentifier& key,uint64_t factorId);
-    void factorRemoved(uint64_t factorId,bool absorbed);
-    std::map<LandmarkId,WindowLandmark> landmarks_;
-    std::map<KeypointIdentifier,WindowObservation> observations_;
-    std::map<StateId,ObservationKeys> byFrame_;
-    std::map<LandmarkId,ObservationKeys> byLandmark_;
-    std::map<uint64_t,KeypointIdentifier> byFactor_;
+    void factorRemoved(uint64_t factorId,bool absorbed,WindowJournal* log=nullptr);
+    void unbind(uint64_t factorId,WindowJournal* log);
+    void markConsumed(const KeypointIdentifier& key,WindowJournal* log);
+    WindowTable<LandmarkId,WindowLandmark> landmarks_;
+    WindowTable<KeypointIdentifier,WindowObservation> observations_;
+    // Immutable to readers. A checkpoint shares the sorted key arrays;
+    // writes detach just the two affected buckets, never the entire index.
+    using Bucket=std::shared_ptr<ObservationKeys>;
+    static ObservationKeys& writable(Bucket& bucket);
+    std::map<StateId,Bucket> byFrame_;
+    WindowTable<LandmarkId,Bucket> byLandmark_;
+    WindowTable<uint64_t,KeypointIdentifier> byFactor_;
     // Tombstones are scoped to active frames, not an unbounded history. They prevent
     // an erased historical observation from being recycled into another independent cost.
     std::set<KeypointIdentifier> absorbedKeys_;

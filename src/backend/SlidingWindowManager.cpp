@@ -6,6 +6,7 @@
  */
 #include "SlidingWindowManager.hpp"
 #include "WindowVisualFactor.hpp"
+#include "WindowJournal.hpp"
 #include <factor/BodyImuFactor.hpp>
 #include <visual/MultiFrame.hpp>
 #include <algorithm>
@@ -29,15 +30,15 @@ namespace cgmli {
             // queue is diagnostic only and is never replayed as optimization evidence.
             recordEvent({f.id,f.kind,f.lifecycle,f.reason});
         }
-        void SlidingWindowManager::collectTerminalFactors(std::vector<KeypointIdentifier>* rejectedVisual) {
+        void SlidingWindowManager::collectTerminalFactors(std::vector<KeypointIdentifier>* rejectedVisual,WindowJournal* log) {
             for (auto it = graph_.factors.begin(); it != graph_.factors.end();) {
                 if (it->second.lifecycle == FactorLifecycle::Rejected || it->second.lifecycle == FactorLifecycle::Marginalized) {
                     if(rejectedVisual && it->second.lifecycle==FactorLifecycle::Rejected) {
                         const auto observation=landmarks_.byFactor_.find(it->first);
                         if(observation!=landmarks_.byFactor_.end()) rejectedVisual->push_back(observation->second);
                     }
-                    landmarks_.factorRemoved(it->first,it->second.lifecycle==FactorLifecycle::Marginalized);
-                    record(it->second); it = graph_.factors.erase(it);
+                    landmarks_.factorRemoved(it->first,it->second.lifecycle==FactorLifecycle::Marginalized,log);
+                    record(it->second); it = WindowJournal::erase(graph_.factors,it,log);
                 }
                 else ++it;
             }
@@ -215,7 +216,10 @@ namespace cgmli {
                     f.lifecycle = FactorLifecycle::Rejected; f.reason = "sensor became invalid";
                 }
             }
-            if(!deferPendingActivation_) { collectTerminalFactors(); activatePending(); } return true;
+            // Health alone never supplies a missing epoch or parameter.
+            // Pending activation runs at insertion and at batch completion.
+            if(invalidated && !deferPendingActivation_) collectTerminalFactors();
+            return true;
         }
         bool SlidingWindowManager::setKeyframe(StateId id, bool keyframe) {
             auto e = frames_.epochs_.find(id); if (e == frames_.epochs_.end()) return false;
@@ -321,7 +325,7 @@ namespace cgmli {
         // 这里仅改候选图，稍后 Schur 才把要退出的变量与关联历史信息真正消元。
         bool SlidingWindowManager::prepareEviction(MarginalizationReport& out,BackendGraph& graph,
             LandmarkStore& store,FrameStore& frames,std::vector<FactorEvent>& discarded,
-            std::map<LandmarkId,std::string>& reasons,std::string& error) {
+            std::map<LandmarkId,std::string>& reasons,std::string& error,WindowJournal* log) {
             const bool redundant=out.policy==MarginalizationPolicy::MARGIN_SECOND_NEW;
             // Chart resets may replace ONLY live measurement costs. Freeze every
             // block used by the incoming FEJ prior until the later Schur step.
@@ -351,23 +355,32 @@ namespace cgmli {
                     frames.records_.at(right).imuSamples=std::make_shared<const ImuMeasurementDeque>(merged.imuReplay->samples);
                     discarded.push_back({a,FactorKind::Imu,FactorLifecycle::Rejected,"replaced by concatenated IMU interval"});
                     discarded.push_back({b,FactorKind::Imu,FactorLifecycle::Rejected,"replaced by concatenated IMU interval"});
-                    graph.factors.erase(a); graph.factors.erase(b);
+                    WindowJournal::erase(graph.factors,a,log); WindowJournal::erase(graph.factors,b,log);
                     const bool enabled=merged.solveEnabled;
                     const bool appended=merged.imuReplay->integrationMode=="incremental";
                     if(enabled) { if(appended) ++out.incrementalImuMerges; else ++out.fullImuMerges; }
-                    graph.factors.emplace(merged.id,std::move(merged));
+                    graph.factors.emplacePinned(merged.id,std::move(merged));
                     out.replacedImuFactors=2; out.imuMode=!enabled?"suppressed_duration":appended?"incremental":"reintegrated";
                 }
             }
             // 建立不能随意更换深度坐标的路标集合：未知来源因子或非活动依赖可能隐含旧 rho 的约束。
             // 随后逐个处理以退出帧为锚的路标，种子可换参考，成熟点需按策略审计/消元/迁移。
             std::set<LandmarkId> externalLandmarks;
-            for(const auto& item:graph.factors) if(!store.byFactor_.count(item.first)
-                || item.second.lifecycle!=FactorLifecycle::Active)
-                for(auto key:item.second.keys) if(key.kind==BlockKind::Landmark) externalLandmarks.insert(LandmarkId(key.id));
+            // Information-preserving OLD and VINS never reset a mature chart
+            // here. Otherwise merge the two ordered id indexes in one pass.
+            if(!options_.vinsLandmarkMigration && (redundant ||
+                (!options_.preserveOldestVisualInformation && options_.resetOldestLandmarks && !options_.autoReanchorLandmarks))) {
+                auto bound=store.byFactor_.begin();
+                for(const auto& [id,f]:graph.factors) {
+                    while(bound!=store.byFactor_.end() && bound->first<id) ++bound;
+                    if(bound!=store.byFactor_.end() && bound->first==id && f.lifecycle==FactorLifecycle::Active) continue;
+                    for(auto key:f.keys) if(key.kind==BlockKind::Landmark) externalLandmarks.insert(LandmarkId(key.id));
+                }
+            }
             for(auto& item:store.landmarks_) {
                 auto& landmark=item.second;
                 if(landmark.anchor.frameId!=out.removed.value()) continue;
+                if(log) log->tracks.push_back(landmark);
                 const BlockKey rho{BlockKind::Landmark,item.first.value()};
                 const auto oldAnchor=store.find(landmark.anchor);
                 std::vector<KeypointIdentifier> surviving;
@@ -419,8 +432,9 @@ namespace cgmli {
                     const auto keys=store.ofLandmark(item.first);
                     for(const auto& key:keys) {
                         auto& observation=store.observations_.at(key);
+                        if(log) log->edit(observation);
                         if(observation.factorId) {
-                            const auto id=observation.factorId; graph.factors.erase(id); store.byFactor_.erase(id);
+                            const auto id=observation.factorId; WindowJournal::erase(graph.factors,id,log); store.unbind(id,log);
                             discarded.push_back({id,FactorKind::Visual,FactorLifecycle::Rejected,"outgoing anchor lost multi-view range support"});
                             ++out.droppedVisualFactors;
                         }
@@ -501,9 +515,14 @@ namespace cgmli {
                 for(const auto& key:keys) {
                     auto& observation=store.observations_.at(key);
                     if(!observation.factorId) continue;
-                    if(rebuilt.count(observation.factorId)) graph.factors.at(observation.factorId)=std::move(rebuilt.at(observation.factorId));
+                    if(log) log->edit(observation);
+                    if(rebuilt.count(observation.factorId)) {
+                        auto& previous=graph.factors.at(observation.factorId);
+                        if(log) log->replacements.push_back(std::move(previous));
+                        previous=std::move(rebuilt.at(observation.factorId));
+                    }
                     else {
-                        const auto id=observation.factorId; graph.factors.erase(id); store.byFactor_.erase(id);
+                        const auto id=observation.factorId; WindowJournal::erase(graph.factors,id,log); store.unbind(id,log);
                         observation.factorId=0; observation.use=ObservationUse::TrackingOnly;
                         discarded.push_back({id,FactorKind::Visual,FactorLifecycle::Rejected,"outgoing anchor/chart observation removed"});
                         ++out.droppedVisualFactors;
@@ -515,16 +534,19 @@ namespace cgmli {
             // Redundant frames (and the optional legacy OLD reset) discard their
             // image measurements. Information-preserving OLD leaves them intact
             // for joint elimination of the outgoing state and incident ranges.
-            const auto outgoing=store.inFrame(out.removed);
-            for(const auto& key:outgoing) {
-                if(!redundant && options_.preserveOldestVisualInformation && !options_.vinsLandmarkMigration) continue;
-                const auto& observation=*store.find(key);
-                if(store.landmarks_.at(observation.landmark).anchor.frameId==out.removed.value()) continue;
-                if(observation.use==ObservationUse::LiveFactor) {
-                    discarded.push_back({observation.factorId,FactorKind::Visual,FactorLifecycle::Rejected,"outgoing image observation removed"});
-                    graph.factors.erase(observation.factorId); ++out.droppedVisualFactors;
+            if(redundant || !options_.preserveOldestVisualInformation || options_.vinsLandmarkMigration) {
+                // Do not pin a journaled writable vector during subsequent edits.
+                const auto outgoing=store.inFrame(out.removed);
+                for(const auto& key:outgoing) {
+                    const auto& observation=*store.find(key);
+                    if(store.landmarks_.at(observation.landmark).anchor.frameId==out.removed.value()) continue;
+                    if(observation.use==ObservationUse::LiveFactor) {
+                        discarded.push_back({observation.factorId,FactorKind::Visual,FactorLifecycle::Rejected,"outgoing image observation removed"});
+                        WindowJournal::erase(graph.factors,observation.factorId,log);
+                        ++out.droppedVisualFactors;
+                    }
+                    store.eraseObservation(key,log);
                 }
-                store.eraseObservation(key);
             }
             if(graph.prior!=incomingPrior) { error="chart preparation replaced the frozen prior"; return false; }
             if(incomingPrior) for(size_t i=0;i<incomingPrior->keys().size();++i) {
@@ -558,7 +580,7 @@ namespace cgmli {
             return marginalizeImpl(policy,reanchor,false);
         }
         MarginalizationReport SlidingWindowManager::marginalizeImpl(MarginalizationPolicy policy,
-            const LandmarkReanchorHook& reanchor,bool checkpointed) {
+            const LandmarkReanchorHook& reanchor,bool checkpointed,WindowJournal* log) {
             // Phase 1: select the victim without editing the live graph. OLD is the
             // chronological front; SECOND_NEW is index size()-2, never the latest state.
             MarginalizationReport out; out.policy = policy;
@@ -572,21 +594,28 @@ namespace cgmli {
             out.landmarksBefore=landmarks_.size(); out.removedKeyframe=frames_.epochs_.at(out.removed).keyframe;
             const auto stageMs=[](auto start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
             const auto copyStarted=std::chrono::steady_clock::now();
-            // IMU replay reads the original blocks. Inside a checkpointed step,
-            // transfer the observation trees and keep only their ordered keys
-            // for the removal receipt. Public eviction and hooks retain isolation.
-            BackendGraph candidate;
-            candidate.blocks=graph_.blocks;
-            candidate.prior=graph_.prior;
-            if(checkpointed && !reanchor) candidate.factors.swap(graph_.factors);
-            else candidate.factors=graph_.factors;
-            std::vector<KeypointIdentifier> previousKeys;
-            previousKeys.reserve(landmarks_.observations_.size());
-            for(const auto& item:landmarks_.observations_) previousKeys.push_back(item.first);
-            LandmarkStore candidateLandmarks;
-            if(checkpointed && !reanchor) candidateLandmarks=std::move(landmarks_);
-            else candidateLandmarks=landmarks_;
-            FrameStore candidateFrames=frames_;
+            // In a journaled step the private writer retains the same nodes.
+            // Public calls, custom reanchoring and VINS migration stay isolated.
+            BackendGraph detached;
+            LandmarkStore detachedStore;
+            FrameStore detachedFrames;
+            const auto& departing=landmarks_.inFrame(out.removed);
+            out.removedObservations.assign(departing.begin(),departing.end());
+            if(!log) {
+                detached.blocks=graph_.blocks;
+                detached.prior=graph_.prior;
+                if(checkpointed && !reanchor) {
+                    detached.factors.swap(graph_.factors);
+                    detachedStore=std::move(landmarks_);
+                } else {
+                    detached.factors=graph_.factors;
+                    detachedStore=landmarks_;
+                }
+                detachedFrames=frames_;
+            }
+            auto& candidate=log?graph_:detached;
+            auto& candidateLandmarks=log?landmarks_:detachedStore;
+            auto& candidateFrames=log?frames_:detachedFrames;
             out.topologyCopyMs=stageMs(copyStarted);
             // Parameter vectors are copied, while immutable cost/manifold/prior objects
             // are shared. Hooks must replace costs rather than mutate shared objects.
@@ -694,7 +723,7 @@ namespace cgmli {
                 else reanchorReasons[item.first]="vins_insufficient_surviving_views";
             }
             std::vector<FactorEvent> discarded;
-            if(!prepareEviction(out,candidate,candidateLandmarks,candidateFrames,discarded,reanchorReasons,out.message)) return out;
+            if(!prepareEviction(out,candidate,candidateLandmarks,candidateFrames,discarded,reanchorReasons,out.message,log)) return out;
             std::set<LandmarkId> outgoingTracks;
             for(const auto& key:candidateLandmarks.inFrame(out.removed)) {
                 const auto* view=candidateLandmarks.find(key);
@@ -726,7 +755,8 @@ namespace cgmli {
                     const auto why=reanchorReasons.find(item.first);
                     detail.reason=why!=reanchorReasons.end()?why->second:!options_.autoReanchorLandmarks
                         ?"anchor_evicted_reanchor_disabled":"anchor_evicted_sensor_invalid";
-                    if(!detail.survivingLive && !detail.survivingAbsorbed && !detail.survivingTracking) detail.reason="no_surviving_observation";
+                    if(why==reanchorReasons.end() && !detail.survivingLive && !detail.survivingAbsorbed &&
+                        !detail.survivingTracking) detail.reason="no_surviving_observation";
                 }
                 out.retirements.push_back(std::move(detail));
             }
@@ -782,7 +812,7 @@ namespace cgmli {
                         discarded.push_back({it->first,FactorKind::Lidar,FactorLifecycle::Rejected,
                             "LiDAR information discarded at eviction: preserve_lidar_information=false"});
                         ++out.discardedLidarFactors;
-                        it=candidate.factors.erase(it);
+                        it=WindowJournal::erase(candidate.factors,it,log);
                     } else ++it;
                 }
             }
@@ -803,11 +833,15 @@ namespace cgmli {
             // 被 Schur 消费的非线性残差必须移除，同时将相应观测标成已吸收，
             // 否则下一次优化会同时使用原测量与其先验摘要，造成重复计数。
             for (auto id : result.consumed) {
-                candidateLandmarks.factorRemoved(id,true); candidate.factors.erase(id);
+                candidateLandmarks.factorRemoved(id,true,log); WindowJournal::erase(candidate.factors,id,log);
             }
             for (auto it = candidate.factors.begin(); it != candidate.factors.end();) {
                 bool touches = std::find(it->second.epochs.begin(), it->second.epochs.end(), out.removed) != it->second.epochs.end();
-                for (auto k : it->second.keys) touches = touches || eliminate.count(k) != 0;
+                // compute() already selected and consumed every participating
+                // row incident on eliminate. Only inactive rows still need
+                // the key lookup. Epoch-only dependencies remain mandatory.
+                if(!touches && !it->second.participates())
+                    for(auto k:it->second.keys) if(eliminate.count(k)) { touches=true; break; }
                 if (touches && it->second.participates()) {
                     // An active metadata dependency without an eliminated graph connection
                     // indicates an inconsistent factor contract; fail rather than lose it.
@@ -816,7 +850,7 @@ namespace cgmli {
                 if (touches) {
                     if(it->second.lifecycle==FactorLifecycle::Pending)
                         pendingEvents.push_back({it->first,it->second.kind,FactorLifecycle::Rejected,"dependency evicted before activation"});
-                    it = candidate.factors.erase(it);
+                    it = WindowJournal::erase(candidate.factors,it,log);
                 } else ++it;
             }
             // 先移除所有旧坐标，再调用 VINS 迁移。即使新 rho 复用同一逻辑 track ID，
@@ -841,12 +875,15 @@ namespace cgmli {
                     event.previousTransitionFrame=p.lastTransitionFrame; event.survivingViews=surviving.size();
                     // 严格保留信息模式下可留下轨迹身份作为休眠种子，旧优化坐标已消失。
                     // 所有旧观测（包括隐式锚）记为 Absorbed，未来需要真正新视图才能重新初始化深度。
+                    if(log) log->tracks.push_back(p);
                     p.initialized=false; p.anchor=newest; p.anchorBearing=candidateLandmarks.find(newest)->bearing;
                     for(const auto& view:candidateLandmarks.ofLandmark(p.id)) {
                         // The old anchor ray was implicit in every consumed
                         // reprojection factor, even though it had no own residual.
-                        candidateLandmarks.absorbedKeys_.insert(view);
-                        candidateLandmarks.observations_.at(view).use=ObservationUse::Absorbed;
+                        auto& v=candidateLandmarks.observations_.at(view);
+                        if(log) log->edit(v);
+                        candidateLandmarks.markConsumed(view,log);
+                        v.use=ObservationUse::Absorbed;
                     }
                     p.lastTransitionFrame=order_.back().value(); ++p.demotionCount;
                     event.initializations=p.initializationCount; event.resets=p.resetCount; event.demotions=p.demotionCount;
@@ -887,24 +924,29 @@ namespace cgmli {
                     out.retirements.push_back(std::move(detail));
                 }
             }
+            // Drop the outgoing bucket first. Cross-frame removals no longer
+            // detach and repeatedly compact that same departing array.
+            candidateLandmarks.eraseFrame(out.removed,log);
             for(auto id:retired) {
-                candidateLandmarks.eraseLandmark(id,candidateLandmarks.landmarks_.at(id).initialized);
+                const auto& keys=candidateLandmarks.ofLandmark(id);
+                out.removedObservations.insert(out.removedObservations.end(),keys.begin(),keys.end());
+                candidateLandmarks.eraseLandmark(id,candidateLandmarks.landmarks_.at(id).initialized,log);
                 out.retiredLandmarks.push_back(id);
             }
-            candidateLandmarks.eraseFrame(out.removed);
             out.landmarksAfter=candidateLandmarks.size();
-            auto current=candidateLandmarks.observations_.begin();
-            const auto end=candidateLandmarks.observations_.end();
-            for(const auto& key:previousKeys) {
-                while(current!=end && current->first<key) ++current;
-                if(current==end || !(current->first==key)) out.removedObservations.push_back(key);
-                else ++current;
-            }
-            SlidingWindowManager staged(*this,std::move(candidate),std::move(candidateLandmarks),std::move(candidateFrames));
+            if(!retired.empty()) std::sort(out.removedObservations.begin(),out.removedObservations.end());
+            std::optional<SlidingWindowManager> isolated;
+            if(!log) isolated.emplace(SlidingWindowManager(*this,std::move(candidate),std::move(candidateLandmarks),std::move(candidateFrames)));
+            auto& staged=log?*this:*isolated;
             staged.frames_.erase(out.removed);
             staged.order_.erase(std::find(staged.order_.begin(),staged.order_.end(),out.removed));
             const auto validationStarted=std::chrono::steady_clock::now();
-            if(!staged.valid(out.message)) return out;
+            if(log) {
+                if(!staged.validateEviction(*log,out)) return out;
+                out.incrementalValidation=true;
+            }
+            out.audited=log && log->audit;
+            if((!log || out.audited) && !staged.valid(out.message)) return out;
             out.topologyValidationMs=stageMs(validationStarted);
             // Phase 4: publish terminal events, then replace topology and chronological
             // membership. No Ceres Problem may still reference the replaced value buffers.
@@ -913,7 +955,7 @@ namespace cgmli {
             for(auto& event:discarded) staged.recordEvent(std::move(event));
             for(auto& event:consumedEvents) staged.recordEvent(std::move(event));
             for(auto& event:pendingEvents) staged.recordEvent(std::move(event));
-            *this=std::move(staged);
+            if(!log) *this=std::move(staged);
             idGuard.committed=true;
             out.consumedFactors = result.consumed.size(); out.eliminatedDimension = result.eliminatedDimension;
             out.retainedDimension = result.retainedDimension; out.priorRank = result.priorRank;

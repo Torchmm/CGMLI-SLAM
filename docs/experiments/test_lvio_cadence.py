@@ -42,6 +42,99 @@ class CadenceTest(unittest.TestCase):
             self.assertEqual(stats["image_read_ms"]["epoch"], 57)
             self.assertEqual(stats["image_wait_ms"]["over_1s"], 0)
 
+    def test_window_costs_are_paired_per_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "window.log"
+            log.write_text("I1221 11:00:00.000000 [Window] frame=10 policy=MARGIN_OLD solve_mode=full step_ms=52 solve_ms=29 processing_ms=115 "
+                           "marginalize_ms=7 marginalize_validate_ms=2 marginalize_schur_ms=0.3\n"
+                           "I1221 11:00:00.060000 [Window] frame=11 solve_mode=motion step_ms=20 solve_ms=4 processing_ms=81\n",
+                           encoding="utf-8")
+            report = summarize(log, 10, 10)
+            timing = report["window_timing"]
+            eviction = report["window_marginalization"]["full"]["MARGIN_OLD"]
+            self.assertEqual(eviction["p50_ms"], 7)
+            self.assertEqual(eviction["median_step_percent"], 13.46)
+            self.assertNotIn("motion", report["window_marginalization"])
+            self.assertEqual(timing["all_processing"]["count"], 2)
+            self.assertEqual(timing["all_processing"]["over_period"], 1)
+            self.assertEqual(timing["full_processing"]["p99_ms"], 115)
+            self.assertEqual(timing["full_non_solve"]["p50_ms"], 23)
+            self.assertEqual(timing["full_marginalize"]["p50_ms"], 7)
+            self.assertEqual(timing["full_marginalize_validate"]["max_ms"], 2)
+            self.assertEqual(timing["full_marginalize_schur"]["max_ms"], 0.3)
+            self.assertNotIn("motion_marginalize", timing)
+
+    def test_predecessor_wait_requires_adjacent_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "adjacent.log"
+            log.write_text("I1221 11:00:00.000000 [Window] frame=10 solve_mode=full incremental_validation=1 backend_wait_ms=10\n"
+                           "I1221 11:00:00.070000 [Window] frame=11 solve_mode=motion incremental_validation=0 backend_wait_ms=35 processing_ms=110\n"
+                           "I1221 11:00:00.140000 [Window] frame=13 solve_mode=full backend_wait_ms=50\n"
+                           "I1221 11:00:00.210000 [Window] frame=14 solve_mode=full incremental_validation=1 backend_wait_ms=41 processing_ms=87\n",
+                           encoding="utf-8")
+            report = summarize(log, 10, 10)
+            self.assertEqual(report["validation"], {"incremental": 2, "full": 1})
+            timing = report["window_timing"]
+            self.assertEqual(timing["after_full_backend_wait"]["count"], 2)
+            self.assertEqual(timing["after_full_processing"]["over_period"], 1)
+            self.assertEqual(timing["full_to_full_processing"]["max_ms"], 87)
+            self.assertNotIn("after_motion_backend_wait", timing)
+
+    def test_free_depth_counts_exclude_tracking_seeds_and_frozen_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "depths.log"
+            log.write_text("I1221 11:00:00.000000 [Window] frame=10 solve_mode=full landmarks_before=1800 peak_landmarks=310 active_landmarks=284 solve_ms=28 step_ms=45\n"
+                           "I1221 11:00:00.060000 [Window] frame=11 solve_mode=motion peak_landmarks=0 active_landmarks=0 solve_ms=3 step_ms=15\n"
+                           "I1221 11:00:00.140000 [Window] frame=12 solve_mode=full peak_landmarks=453 active_landmarks=453 solve_ms=33 step_ms=52\n",
+                           encoding="utf-8")
+            report = summarize(log, 10, 10)["window_landmarks"]
+            self.assertEqual(report["motion"]["peak_landmarks"]["max"], 0)
+            self.assertEqual(report["full"]["peak_landmarks"]["max"], 453)
+            self.assertEqual(report["full"]["active_landmarks"]["p50"], 368.5)
+            self.assertEqual(report["full"]["by_peak"]["300-399"]["step"]["p50_ms"], 45)
+
+    def test_transaction_telemetry_distinguishes_full_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "transactions.log"
+            log.write_text("I1221 11:00:00.000000 [Window] frame=10 solve_mode=motion journal=1 eviction_delta=1 checked_tracks=30 journal_factors=130 journal_views=40 recycled=1 eviction_audit=1\n"
+                           "I1221 11:00:00.060000 [Window] frame=11 solve_mode=full journal=1 eviction_delta=1 checked_tracks=40 journal_factors=200 journal_views=60\n"
+                           "I1221 11:00:00.140000 [Window] frame=12 solve_mode=motion journal=0 eviction_delta=0 checked_tracks=0\n",
+                           encoding="utf-8")
+            report = summarize(log, 10, 10)["transactions"]
+            self.assertEqual((report["journal"], report["copy"], report["delta"], report["audit"]), (2, 1, 2, 1))
+            self.assertEqual(report["recycled"], 1)
+            self.assertEqual(report["median_checked_tracks"], 35)
+            self.assertEqual(report["median_journal_factors"], 165)
+            self.assertEqual(report["median_journal_views"], 50)
+
+    def test_selection_and_load_count_only_instrumented_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "selection.log"
+            log.write_text(
+                "I1221 11:00:00.000000 [Window] frame=9 solve_mode=full reanchored=4 reserved_rays=14\n"
+                "I1221 11:00:00.050000 [Window] frame=10 solve_mode=motion reanchored=8\n"
+                "I1221 11:00:00.110000 [Window] frame=11 solve_mode=full reanchored=2 reserved_rays=7 "
+                "pruned_rays=4 prior_landmarks=0 cpu_limit=6 host_match=1\n"
+                "I1221 11:00:00.170000 [Window] frame=12 solve_mode=motion reanchored=0 reserved_rays=0 "
+                "pruned_rays=0 prior_landmarks=0 cpu_limit=0 host_match=0\n", encoding="utf-8")
+            stats = summarize(log, 10, 10)["selection_and_load"]
+            self.assertEqual(stats, dict(windows=2, reanchored=2, reserved_rays=7, pruned_rays=4,
+                                         reanchor_windows=1, screened_windows=1, prior_depth_windows=0,
+                                         pressure_windows=1, host_match_windows=1))
+
+    def test_processing_overruns_split_on_missing_frames_or_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "overrun.log"
+            rows = [(10, 101), (11, 147), (13, 125), (14, None), (15, 120),
+                    (16, 151), (17, 101), (18, 100), (19, 105)]
+            lines = [f"I1221 11:00:00.{frame}0000 [Window] frame={frame} solve_mode=motion"
+                     + (f" processing_ms={ms}" if ms else "") for frame, ms in rows]
+            log.write_text("\n".join(lines), encoding="utf-8")
+            self.assertEqual(summarize(log, 10, 10)["processing_overruns"],
+                             {"adjacent_pairs": 3, "longest_run": 3, "first_frame": 15, "last_frame": 17})
+            self.assertEqual(summarize(log, 10, 5)["processing_overruns"],
+                             {"adjacent_pairs": 0, "longest_run": 0})
+
     def test_retry_window_counts_first_failed_attempt_in_wall_time(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "recover.log"
@@ -55,6 +148,48 @@ class CadenceTest(unittest.TestCase):
             self.assertEqual(report["window_timing"]["motion_step"]["over_period"], 0)
             self.assertEqual(report["visual_retry"]["step"]["max_ms"], 14)
             self.assertEqual(report["visual_retry"]["window"]["max_ms"], 120)
+
+    def test_mixed_schur_and_input_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "mixed.log"
+            log.write_text("I1221 11:00:00.000000 [Window] frame=29 interval_ms=50\n"
+                           "[Timing][Input] epoch=30 image_wait_ms=2 imu_wait_ms=3 lidar_wait_ms=4 prefetch_wait_ms=9\n"
+                           "[Timing][FrontendCommit] frame=30 copy_ms=0.003 apply_ms=1 validate_ms=2 outer_checkpoint=1\n"
+                           "[Timing][FrontendCommit] frame=31 copy_ms=21 apply_ms=3 validate_ms=4 outer_checkpoint=1\n"
+                           "[OnlineSchur] frame=30 accepted=1 pass=0 host_cholesky=1 direct_planes=2 linearizations=5 "
+                           "host_downloads=9 factor_builds=6 factor_reuse=3 gpu_step_wait_ms=7\n"
+                           "[OnlineSchur] frame=30 accepted=1 pass=1 host_cholesky=1 attempt_ms=3 factor_builds=1\n"
+                           "I1221 11:00:00.120000 [Window] frame=30 interval_ms=120\n", encoding="utf-8")
+            result = summarize(log, 29, 10)
+            self.assertEqual(stage_peaks(log)["prefetch_wait_ms"]["max_ms"], 9)
+            self.assertEqual(result["periodic_frontend_copy"]["count"], 1)
+            self.assertEqual(result["sampled_schur"]["factor_builds"], 6)
+            self.assertEqual(result["sampled_schur"]["factor_reuse"], 3)
+            self.assertEqual(result["sampled_schur"]["host_downloads"], 9)
+            self.assertEqual(result["sampled_schur"]["joint_step_wait"]["p50_ms"], 7)
+
+    def test_pose_attribution_and_chord_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "latency.log"
+            log.write_text("I1221 11:00:00.000000 [Window] frame=1 interval_ms=50\n"
+                           "[Timing][Frontend] frame=2 pose_ms=89 reference_ms=78 rotation_ms=4 "
+                           "generalized_ms=0 absolute_ms=5 pose_other_ms=2 span_thread_cpu_ms=12 pose_span_ms=98\n"
+                           "[Timing][Frontend] frame=3 pose_ms=50 reference_ms=3 rotation_ms=3 generalized_ms=40\n"
+                           "[OnlineSchur] frame=2 accepted=1 pass=0 host_cholesky=0 direct_planes=40 "
+                           "resident=1 status_waits=5 paired_steps=4 "
+                           "linearizations=5 gradient_updates=4 refresh_rejected=1\n"
+                           "[OnlineSchur] frame=2 accepted=1 pass=1 host_cholesky=1 attempt_ms=3 linearizations=1\n"
+                           "I1221 11:00:00.120000 [Window] frame=2 interval_ms=120\n", encoding="utf-8")
+            report = summarize(log, 1, 10)
+            self.assertEqual(report["sampled_pose"]["slowest"]["frame"], 2)
+            self.assertEqual(report["sampled_pose"]["slowest"]["reference_ms"], 78)
+            self.assertEqual(report["sampled_pose"]["slowest"]["span_thread_cpu_ms"], 12)
+            self.assertEqual(report["sampled_schur"]["joint_linearizations_median"], 5)
+            self.assertEqual(report["sampled_schur"]["gradient_updates"], 4)
+            self.assertEqual(report["sampled_schur"]["refresh_rejected"], 1)
+            self.assertEqual(report["sampled_schur"]["resident"], 1)
+            self.assertEqual(report["sampled_schur"]["status_waits"], 5)
+            self.assertEqual(report["sampled_schur"]["paired_steps"], 4)
 
     def test_sampled_motion_and_plane_history(self):
         with tempfile.TemporaryDirectory() as directory:
