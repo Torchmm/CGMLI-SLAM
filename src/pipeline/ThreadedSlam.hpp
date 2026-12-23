@@ -195,7 +195,6 @@ private:
         ImuMeasurementDeque imu;
         std::optional<lidar::MapUpdate> prepared;
         std::vector<backend::FactorId> factorIds;
-        lidar::PendingMapCommit::Wall wall;
     };
     bool lidarSupportedThisStep_=false;
     std::deque<LidarInterval> lidarIntervals_;

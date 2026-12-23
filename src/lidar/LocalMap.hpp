@@ -104,7 +104,6 @@ struct MapUpdate {
 // 退休前的有界几何包：移动拥有点、协方差和一阶标定运动，不再拥有原扫描/IMU/可求值匹配。
 // qualityPassed 是接受状态下的质量快照；factorIds/informationRows 供流水线维护幸存因子质量。
 struct PendingMapCommit {
-    struct Wall { double radius=0, scatter=0; } wall;
     std::vector<MapUpdate::BiasJacobian> cloudBias;
     int64_t rawBeginNs=0;
     std::vector<Point> cloud;

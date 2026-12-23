@@ -52,6 +52,45 @@ struct ThreadedSlamRegressionAccess {
             raw->landmarkId(0,1)==999 && raw->image(0).data!=result.image(0).data &&
             data->trackLifecycles.size()==2 && data->windowMature3d==1;
     }
+    static void checkCylinderFactors(ThreadedSlam& slam) {
+        // Three aligned scans with a small real lateral velocity. The geometry
+        // alone cannot justify adding a zero-lateral-velocity measurement.
+        auto& estimator=slam.estimator_;
+        for(uint64_t i=1;i<=4;++i) {
+            backend::StateEstimate state;
+            state.id=StateId(i);
+            state.timestamp.fromNSec(100000000ULL*i);
+            state.speedBias.head<3>()=Eigen::Vector3d(.6,.02,0);
+            std::string error;
+            if(!estimator.addState(state,error)) throw std::runtime_error(error);
+            if(i==1) continue;
+            auto& interval=slam.lidarIntervals_.emplace_back();
+            interval.id=StateId(i-1);
+            auto& scan=interval.prepared.emplace();
+            scan.seed=estimator.window().estimate(interval.id).value();
+            interval.begin=scan.seed.timestamp;
+            interval.end=state.timestamp;
+            scan.rank=4;
+            scan.translation.axis=Eigen::Vector3d::UnitX();
+            for(int j=0;j<32;++j) {
+                const double angle=j*std::acos(-1.)/16;
+                auto& m=scan.matches.emplace_back();
+                m.normal=Eigen::Vector3d(0,std::cos(angle),std::sin(angle));
+                m.pointInBody=m.center=2.*m.normal+.12*j*scan.translation.axis;
+                m.invSigma=50.;
+            }
+            const auto before=estimator.window().graph().factors.size();
+            if(!slam.stageLidar(estimator) || interval.factorIds.size()!=32)
+                throw std::runtime_error("expected all cylinder point-plane factors");
+            if(estimator.window().graph().factors.size()!=before+32)
+                throw std::runtime_error("unexpected extra factor on cylinder scan "+std::to_string(i-1));
+            backend::StepReport step;
+            step.accepted=true;
+            slam.commitLidar(step);
+            if(slam.pendingLidarMap_.size()!=i-1 || slam.lidarSupportedThisStep_)
+                throw std::runtime_error("keep weak scans pending without claiming full motion support");
+        }
+    }
     static bool isolateBadVisualSeed(ThreadedSlam& slam,const ImuMeasurementDeque& imu) {
         using backend::SensorHealth;
         std::string error;
@@ -1285,6 +1324,12 @@ void historicalLoopClosesMetricDrift() {
     require(closed,"historical ORB/GP3P candidate must pass temporal consistency and close a loop");
     require(graph.estimates().back().T_WB.r().norm()<0.1,"independent pose graph corrects the injected metric drift");
 }
+void cylinderScansUseOnlyPointPlanes() {
+    auto p=parameters(); p.mode=SlamMode::Lvio; p.lidar.emplace();
+    p.lidar->enforce_full_rank_for_mapping=false; // Retain rank-four scans for the next interval.
+    ThreadedSlam slam(p,"");
+    ThreadedSlamRegressionAccess::checkCylinderFactors(slam);
+}
 void visualFailureRestagesOnlyLidarImu() {
     auto p=parameters(); p.mode=SlamMode::Lvio; p.lidar.emplace();
     p.estimator.enforce_realtime=true; p.estimator.realtime_time_limit=1.; p.estimator.backend_max_retries=1;
@@ -1444,6 +1489,7 @@ void runtimeZuptRetainsImuHistory() {
 }
 #ifdef CGMLI_EMBED_MODULE_TESTS
 void cgmli::debug::registerPipelineCases(std::vector<cgmli::debug::ModuleCase>& cases) {
+    cases.push_back({"backend","cylinderScansUseOnlyPointPlanes",[]() { cylinderScansUseOnlyPointPlanes(); }});
     cases.push_back({"backend","visualFailureRestagesOnlyLidarImu",[]() { visualFailureRestagesOnlyLidarImu(); }});
     cases.push_back({"backend","okvisBackendKeepsChosenSupportPolicy",[]() { okvisBackendKeepsChosenSupportPolicy(); }});
     cases.push_back({"backend","runtimeZuptRetainsImuHistory",[]() { runtimeZuptRetainsImuHistory(); }});
@@ -1488,7 +1534,7 @@ int main() {
         failedSolveRollbackPreservesNextFrame(); imuGapStopsCurrentSegment();
         failedCommitIsTerminal(); unaidedTimeoutStopsPropagation();
         stationaryReinitializationAfterLoss(); stationaryLidarReinitializationAfterLoss();
-        visualFailureRestagesOnlyLidarImu();
+        cylinderScansUseOnlyPointPlanes(); visualFailureRestagesOnlyLidarImu();
         nativeSecondNewestImuReplay();
         automaticEvictionKeepsImuChain();
         windowImuMedianRejectsBeforeCommit();

@@ -10,7 +10,6 @@
 #include <pipeline/ThreadedSlam.hpp>
 #include <pipeline/VisualRecovery.hpp>
 #include <lidar/StationaryScan.hpp>
-#include <lidar/PipeMotion.hpp>
 #include <backend/BackendFactors.hpp>
 #include <backend/FrameStore.hpp>
 #include <backend/GravityDirection.hpp>
@@ -851,33 +850,6 @@ namespace cgmli {
                 if(estimate->visual==SensorHealth::Invalid && lidarMap_->hasMappingSupport(prepared)
                     && !candidate.setKeyframe(it->id,true)) return false;
                 auto loss=std::make_shared<::ceres::HuberLoss>(1.5);
-                if(weak && parameters_.imu.use) {
-                    it->wall=lidar::fitPipeWall(prepared);
-                    auto last=pendingLidarMap_.lower_bound(it->id);
-                    if(it->wall.radius>0 && last!=pendingLidarMap_.begin() && --last!=pendingLidarMap_.begin()) {
-                        const auto older=std::prev(last);
-                        const auto b=candidate.window().estimate(last->first);
-                        const auto a=candidate.window().estimate(older->first);
-                        if(a && b) {
-                            const auto rows=lidar::pipeVelocityRows(prepared,it->wall,*estimate,
-                                last->second,*b,older->second,*a,parameters_.imu.zupt.velocity_sigma_mps);
-                            if(rows) {
-                                auto target=candidate.window().graph().blocks.at(backend::BlockKey::speedBias(it->id));
-                                target.value.head<3>().setZero();
-                                Eigen::Matrix<double,2,9> S=Eigen::Matrix<double,2,9>::Zero();
-                                S.leftCols<3>()=*rows;
-                                auto motion=backend::makeParameterPrior(target,S);
-                                motion.epochs={it->id};
-                                motion.loss=loss;
-                                motion.nisThreshold=9.210340371976184; // chi-square(2), 99%
-                                // Do not count motion assumptions towards map rank or sensor health.
-                                const auto added=candidate.addFactor(std::move(motion));
-                                if(!added.accepted()) { setError(added.message); return false; }
-                                VLOG(1)<<"[LiDAR][Pipe] anchor="<<it->id.value()<<" radius="<<it->wall.radius;
-                            }
-                        }
-                    }
-                }
                 for(const auto& match:prepared.matches) {
                     backend::FactorRecord factor;
                     factor.kind=backend::FactorKind::Lidar; factor.sensorEpoch=it->id;
@@ -990,7 +962,6 @@ namespace cgmli {
                 // factor cannot contribute to the rank or reset the watchdog.
                 const bool mapping=update.bootstrap || lidarMap_->hasMappingSupport(update);
                 auto pending=lidarMap_->pending(std::move(update),*final,live);
-                pending.wall=it->wall;
                 pending.factorIds=std::move(it->factorIds);
                 removeRejected(pending);
                 if(lidarViewThisStep_ && lidarViewThisStep_->anchor==it->id.value())

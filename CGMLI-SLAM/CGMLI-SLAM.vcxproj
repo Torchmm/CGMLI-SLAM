@@ -354,7 +354,6 @@
     <ClCompile Include="..\src\lidar\LocalMap.cpp" />
     <ClInclude Include="..\src\lidar\LidarFrontend.hpp" />
     <ClInclude Include="..\src\lidar\StationaryScan.hpp" />
-    <ClInclude Include="..\src\lidar\PipeMotion.hpp" />
     <ClInclude Include="..\src\lidar\LocalMap.hpp" />
     <ClCompile Include="..\src\lidar\PointCloud.cpp" />
     <ClInclude Include="..\src\lidar\PointCloud.hpp" />

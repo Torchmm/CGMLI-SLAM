@@ -1,6 +1,5 @@
 #include <lidar/LidarFrontend.hpp>
 #include <lidar/LocalMap.hpp>
-#include <lidar/PipeMotion.hpp>
 #include <lidar/PointPlaneNormals.hpp>
 #include <lidar/StationaryScan.hpp>
 #include <backend/LeftSE3Manifold.hpp>
@@ -25,8 +24,6 @@ void require(bool passed,const char* message) {
     if(!passed) throw std::runtime_error(message);
 }
 
-// Compare the host contribution sent to CUDA with Ceres' robust, local-coordinate
-// system. Two interleaved anchors deliberately have nonadjacent pose/speed columns.
 void tunnelObservability() {
     const Eigen::Matrix3d R=Eigen::AngleAxisd(.92,Eigen::Vector3d(1,2,3).normalized()).toRotationMatrix();
     const Eigen::Matrix3d info=R*Eigen::Vector3d(.01,1.,1.).asDiagonal()*R.transpose();
@@ -34,50 +31,6 @@ void tunnelObservability() {
     require(tube.weak() && std::abs(tube.axis.dot(R.col(0)))>.999999,"rotated pipe axis missed");
     require(tube.huberScale(R.col(1),1.)==1.5 && tube.huberScale(R.col(0),1.)<tube.huberScale(R.col(0),0.),
         "good metric vision must temper ambiguous axial returns, preserving walls");
-    MapUpdate scan;
-    // A perfectly smooth tube also lacks rotation about its own axis:
-    // two translations and two rotations are all a point-plane scan sees.
-    scan.rank=4; scan.translation=tube;
-    for(int i=0;i<32;++i) {
-        const double a=i*std::acos(-1.)/16.;
-        PlaneMatch m{};
-        m.normal=std::cos(a)*R.col(1)+std::sin(a)*R.col(2);
-        m.center=2.*m.normal+.12*i*R.col(0)+.2*R.col(2);
-        if(i%2) m.normal=-m.normal;
-        m.invSigma=50.;
-        scan.matches.push_back(m);
-    }
-    const auto wall=fitPipeWall(scan);
-    require(std::abs(wall.radius-2.)<1e-8,"rotated cylinder, unordered normal signs");
-    PendingMapCommit p;
-    p.rank=4; p.translation=tube; p.admitted=p.survivors=32; p.wall=wall;
-    auto older=p; older.translation.axis=-tube.axis;
-    backend::StateEstimate a,b,c;
-    a.timestamp.fromNSec(100000000); b.timestamp.fromNSec(200000000); c.timestamp.fromNSec(300000000);
-    for(auto state:{&a,&b,&c}) state->speedBias.head<3>()=-.6*R.col(0);
-    const auto constraint=[&] {return pipeVelocityRows(scan,wall,c,p,b,older,a,.03);};
-    auto rows=constraint();
-    require(rows && ((*rows)*R.col(0)).norm()<1e-10 && ((*rows)*R.col(1)).norm()>0 &&
-            ((*rows)*R.col(2)).norm()>0,"reverse travel must retain the axial nullspace");
-    c.speedBias.head<3>()*=-1;
-    require(!constraint(),"reversal must suspend motion model");
-    c.speedBias.setZero();
-    require(!constraint(),"stop must suspend motion model");
-    c.speedBias=b.speedBias;
-    c.T_WB.set(Eigen::Vector3d::Zero(),Eigen::Quaterniond(Eigen::AngleAxisd(.25,R.col(1))));
-    require(!constraint(),"turn must suspend motion model");
-    c.T_WB=b.T_WB;
-    older.survivors=12;
-    require(!constraint(),"rejected scan must break continuity");
-    older.survivors=32; older.wall.radius=1.;
-    require(!constraint(),"radius discontinuity must break continuity");
-    scan.matches.front().normal=R.col(0);
-    require(fitPipeWall(scan).radius>0,"a seam normal should not invalidate the entire wall");
-    scan.rank=3;
-    require(fitPipeWall(scan).radius==0,"insufficient transverse support");
-    scan.rank=4;
-    for(auto& m:scan.matches) m.normal=R.col(1);
-    require(fitPipeWall(scan).radius==0,"one wall is not a pipe");
     require(!translationSupport(Eigen::Matrix3d::Identity()).weak(),"isotropic support misclassified");
     const auto empty=translationSupport(Eigen::Matrix3d::Zero());
     require(empty.weak() && empty.axis.isZero(),"empty scan invented an axis");
@@ -86,6 +39,8 @@ void tunnelObservability() {
         "an ideal pipe must retain transverse information");
 }
 
+// Compare the host contribution sent to CUDA with Ceres' robust, local-coordinate
+// system. Two interleaved anchors deliberately have nonadjacent pose/speed columns.
 void pointPlaneNormalParity() {
     using Batch = cgmli::lidar::detail::PointPlaneNormals;
     backend::LeftSE3Manifold manifold;

@@ -499,7 +499,6 @@
     <ClCompile Include="..\src\lidar\LocalMap.cpp"><Filter>源文件\offline</Filter></ClCompile>
     <ClInclude Include="..\src\lidar\LidarFrontend.hpp"><Filter>源文件\offline</Filter></ClInclude>
     <ClInclude Include="..\src\lidar\StationaryScan.hpp"><Filter>源文件\offline</Filter></ClInclude>
-    <ClInclude Include="..\src\lidar\PipeMotion.hpp"><Filter>源文件\offline</Filter></ClInclude>
     <ClInclude Include="..\src\lidar\LocalMap.hpp"><Filter>源文件\offline</Filter></ClInclude>
     <ClCompile Include="..\src\lidar\PointCloud.cpp"><Filter>源文件\offline</Filter></ClCompile>
     <ClInclude Include="..\src\lidar\PointCloud.hpp"><Filter>源文件\offline</Filter></ClInclude>
